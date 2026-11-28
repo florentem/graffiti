@@ -1,0 +1,681 @@
+package dev.graffiti.net;
+
+import dev.graffiti.config.GraffitiConfig;
+import dev.graffiti.i18n.GraffitiText;
+import net.minecraft.client.Minecraft;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.WebSocket;
+import java.nio.ByteBuffer;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * WebSocket-клиент подключения к Go-серверу Graffiti.
+ * Управляет рукопожатием, Mojang-аутентификацией и переиспользованием in-memory токена сессии.
+ */
+public final class GraffitiWsClient {
+    private static final Logger LOGGER = LoggerFactory.getLogger("GraffitiWs");
+    private static final long TOKEN_SAFETY_MARGIN_MS = 30_000L;
+
+    /**
+     * Абстракция Mojang-аутентификации (выделена для тестируемости).
+     */
+    public interface MojangAuthenticator {
+        record SessionCredentials(UUID uuid, String username, String accessToken) {
+        }
+
+        SessionCredentials currentPlayer(Minecraft minecraft);
+
+        void joinServer(Minecraft minecraft, SessionCredentials credentials, String serverId) throws Exception;
+    }
+
+    /**
+     * Обработчик событий от Go-сервера Graffiti.
+     */
+    public interface Listener {
+        void onAuthenticated(UUID uuid, String username, long expiresAtUnixMs, long maxValidUntilUnixMs, boolean isAdmin);
+
+        void onContextAck(GraffitiProtocol.ContextAck ack);
+
+        void onServerError(int requestId, int code, String message);
+
+        void onDisconnected(String reason);
+
+        default void onCreateAck(int requestId, GraffitiProtocol.CreateAck ack) {
+        }
+
+        default void onSnapshot(GraffitiProtocol.SnapshotBatch batch) {
+        }
+
+        default void onUpdatePush(List<GraffitiProtocol.WireLayer> layers) {
+        }
+
+        default void onRoleUpdated(boolean isAdmin) {
+        }
+
+        default void onDeleteAck(int requestId, long drawingId) {
+        }
+
+        default void onDeletePush(long drawingId) {
+        }
+    }
+
+    public enum ConnectionState {
+        DISCONNECTED,
+        CONNECTING,
+        AUTHENTICATING,
+        AUTHENTICATED,
+        ERROR
+    }
+
+    private record CachedSession(UUID uuid, String username, String token, long expiresAtUnixMs, long maxValidUntilUnixMs) {
+        boolean isReusableFor(UUID targetUuid, long nowUnixMs) {
+            return uuid.equals(targetUuid)
+                    && token != null
+                    && !token.isEmpty()
+                    && nowUnixMs + TOKEN_SAFETY_MARGIN_MS < expiresAtUnixMs
+                    && nowUnixMs + TOKEN_SAFETY_MARGIN_MS < maxValidUntilUnixMs;
+        }
+    }
+
+    private final GraffitiConfig config;
+    private final String clientModVersion;
+    private final MojangAuthenticator authenticator;
+    private final Listener listener;
+    private final HttpClient httpClient;
+    private final ScheduledExecutorService executor;
+    private final AtomicInteger requestIdGen = new AtomicInteger(1);
+
+    private final Object lock = new Object();
+    private volatile ConnectionState state = ConnectionState.DISCONNECTED;
+    private volatile boolean isAdmin = false;
+    private volatile String lastStatusMessage = GraffitiText.tr("graffiti.ws.status.disconnected");
+    private volatile boolean autoReconnectEligible = true;
+    private WebSocket activeSocket;
+    private int connectionGeneration;
+    private boolean usedTokenAuthInAttempt;
+    private boolean retriedAfterStaleToken;
+    private CachedSession cachedSession;
+    private MojangAuthenticator.SessionCredentials currentCredentials;
+    private ScheduledFuture<?> pingTask;
+
+    /** Буфер фрагментированных входящих binary-сообщений WebSocket. */
+    private final List<byte[]> partialBinaryChunks = new ArrayList<>();
+    private int partialBinaryLength = 0;
+
+    public GraffitiWsClient(
+            GraffitiConfig config,
+            String clientModVersion,
+            MojangAuthenticator authenticator,
+            Listener listener) {
+        this.config = Objects.requireNonNull(config, "config");
+        this.clientModVersion = Objects.requireNonNull(clientModVersion, "clientModVersion");
+        this.authenticator = Objects.requireNonNull(authenticator, "authenticator");
+        this.listener = Objects.requireNonNull(listener, "listener");
+        this.executor = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "graffiti-ws");
+            t.setDaemon(true);
+            return t;
+        });
+        this.httpClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofMillis(config.getConnectTimeoutMs()))
+                .executor(this.executor)
+                .build();
+    }
+
+    /**
+     * Запускает подключение к Go-серверу, если оно ещё не активно.
+     */
+    public void connect(Minecraft minecraft) {
+        if (!config.isAutoConnect()) {
+            synchronized (lock) {
+                state = ConnectionState.DISCONNECTED;
+                lastStatusMessage = GraffitiText.tr("graffiti.ws.status.autoconnect_disabled");
+            }
+            return;
+        }
+
+        MojangAuthenticator.SessionCredentials creds;
+        try {
+            creds = authenticator.currentPlayer(minecraft);
+        } catch (Exception e) {
+            synchronized (lock) {
+                state = ConnectionState.ERROR;
+                lastStatusMessage = GraffitiText.tr("graffiti.ws.status.profile_failed", e.getMessage());
+            }
+            return;
+        }
+
+        synchronized (lock) {
+            if (state == ConnectionState.CONNECTING
+                    || state == ConnectionState.AUTHENTICATING
+                    || state == ConnectionState.AUTHENTICATED) {
+                return;
+            }
+            retriedAfterStaleToken = false;
+            startConnectLocked(minecraft, creds);
+        }
+    }
+
+    private void startConnectLocked(Minecraft minecraft, MojangAuthenticator.SessionCredentials creds) {
+        URI uri;
+        try {
+            uri = config.parsedServerUri();
+        } catch (IllegalArgumentException e) {
+            state = ConnectionState.ERROR;
+            lastStatusMessage = e.getMessage();
+            return;
+        }
+
+        cancelPingLocked();
+        if (activeSocket != null) {
+            try {
+                activeSocket.abort();
+            } catch (Exception ignored) {
+            }
+            activeSocket = null;
+        }
+        partialBinaryChunks.clear();
+        partialBinaryLength = 0;
+
+        currentCredentials = creds;
+        usedTokenAuthInAttempt = false;
+        autoReconnectEligible = true;
+        isAdmin = false;
+        state = ConnectionState.CONNECTING;
+        lastStatusMessage = GraffitiText.tr("graffiti.ws.status.connecting", uri);
+        final int gen = ++connectionGeneration;
+
+        LOGGER.info("Connecting to Graffiti server {}", uri);
+        httpClient.newWebSocketBuilder()
+                .connectTimeout(Duration.ofMillis(config.getConnectTimeoutMs()))
+                .buildAsync(uri, new WsSocketListener(minecraft, gen))
+                .whenComplete((ws, err) -> {
+                    if (err != null) {
+                        handleConnectFailure(gen, GraffitiText.tr("graffiti.ws.status.connect_failed", uri, unwrapMessage(err)));
+                    } else {
+                        synchronized (lock) {
+                            if (gen != connectionGeneration) {
+                                ws.abort();
+                                return;
+                            }
+                            activeSocket = ws;
+                            state = ConnectionState.AUTHENTICATING;
+                            lastStatusMessage = GraffitiText.tr("graffiti.ws.status.authenticating");
+                        }
+                        sendBytes(gen, GraffitiProtocol.encodeHello(nextReqId(), clientModVersion));
+                    }
+                });
+    }
+
+    /**
+     * Закрывает текущее WebSocket-подключение (in-memory токен сохраняется до истечения TTL).
+     */
+    public void disconnect(String reason) {
+        WebSocket toClose;
+        synchronized (lock) {
+            connectionGeneration++;
+            cancelPingLocked();
+            toClose = activeSocket;
+            activeSocket = null;
+            partialBinaryChunks.clear();
+            partialBinaryLength = 0;
+            autoReconnectEligible = false;
+            isAdmin = false;
+            state = ConnectionState.DISCONNECTED;
+            lastStatusMessage = reason == null ? GraffitiText.tr("graffiti.ws.status.disconnected_default") : reason;
+        }
+        if (toClose != null) {
+            try {
+                toClose.sendClose(WebSocket.NORMAL_CLOSURE, "disconnect");
+            } catch (Exception e) {
+                toClose.abort();
+            }
+        }
+        listener.onDisconnected(reason);
+    }
+
+    /**
+     * Полностью останавливает клиент при закрытии игры.
+     */
+    public void shutdown() {
+        synchronized (lock) {
+            cachedSession = null;
+        }
+        disconnect(GraffitiText.tr("graffiti.ws.disconnect.shutdown"));
+        executor.shutdownNow();
+    }
+
+    public boolean isAuthenticated() {
+        return state == ConnectionState.AUTHENTICATED;
+    }
+
+    public boolean isAdmin() {
+        return state == ConnectionState.AUTHENTICATED && isAdmin;
+    }
+
+    public boolean isAutoReconnectEligible() {
+        return autoReconnectEligible;
+    }
+
+    public ConnectionState getState() {
+        return state;
+    }
+
+    public String getLastStatusMessage() {
+        return lastStatusMessage;
+    }
+
+    public void clearCachedSession() {
+        synchronized (lock) {
+            cachedSession = null;
+        }
+    }
+
+    public boolean sendWorldContext(
+            String rawAddress,
+            String dimId,
+            String dimTypeId,
+            long biomeZoomSeed,
+            String externalWorldId,
+            boolean viaLogin,
+            List<GraffitiProtocol.ChunkFingerprint> fingerprints) {
+        if (!isAuthenticated()) {
+            return false;
+        }
+        byte[] frame = GraffitiProtocol.encodeWorldContext(
+                nextReqId(), rawAddress, dimId, dimTypeId, biomeZoomSeed, externalWorldId, viaLogin, fingerprints);
+        return sendBytesIfActive(frame);
+    }
+
+    public boolean sendChunkFingerprints(String dimId, List<GraffitiProtocol.ChunkFingerprint> fingerprints) {
+        if (!isAuthenticated() || fingerprints.isEmpty()) {
+            return false;
+        }
+        byte[] frame = GraffitiProtocol.encodeChunkFingerprints(nextReqId(), dimId, fingerprints);
+        return sendBytesIfActive(frame);
+    }
+
+    public boolean sendSubscribe(int minChunkX, int maxChunkX, int minChunkZ, int maxChunkZ) {
+        if (!isAuthenticated()) {
+            return false;
+        }
+        byte[] frame = GraffitiProtocol.encodeSubscribe(nextReqId(), minChunkX, maxChunkX, minChunkZ, maxChunkZ);
+        return sendBytesIfActive(frame);
+    }
+
+    /**
+     * Отправляет новый рисунок на сервер и возвращает requestId (или -1 при ошибке/отсутствии сессии).
+     */
+    public int sendCreate(List<GraffitiProtocol.CreateLayer> layers) {
+        if (!isAuthenticated() || layers == null || layers.isEmpty()) {
+            return -1;
+        }
+        int reqId = nextReqId();
+        byte[] frame = GraffitiProtocol.encodeCreate(reqId, layers);
+        return sendBytesIfActive(frame) ? reqId : -1;
+    }
+
+    /**
+     * Запрашивает у Go-сервера удаление рисунка целиком по drawingId (доступно администратору).
+     */
+    public int sendDelete(long drawingId) {
+        if (!isAuthenticated() || drawingId <= 0L) {
+            return -1;
+        }
+        int reqId = nextReqId();
+        byte[] frame = GraffitiProtocol.encodeDelete(reqId, drawingId);
+        return sendBytesIfActive(frame) ? reqId : -1;
+    }
+
+    private boolean sendBytesIfActive(byte[] data) {
+        int gen;
+        synchronized (lock) {
+            if (activeSocket == null || state != ConnectionState.AUTHENTICATED) {
+                return false;
+            }
+            gen = connectionGeneration;
+        }
+        return sendBytes(gen, data);
+    }
+
+    private boolean sendBytes(int expectedGen, byte[] data) {
+        WebSocket ws;
+        synchronized (lock) {
+            if (expectedGen != connectionGeneration || activeSocket == null) {
+                return false;
+            }
+            ws = activeSocket;
+        }
+        ws.sendBinary(ByteBuffer.wrap(data), true).exceptionally(err -> {
+            handleConnectFailure(expectedGen, GraffitiText.tr("graffiti.ws.status.send_failed", unwrapMessage(err)));
+            return null;
+        });
+        return true;
+    }
+
+    private void handleConnectFailure(int gen, String reason) {
+        boolean notify = false;
+        synchronized (lock) {
+            if (gen != connectionGeneration) {
+                return;
+            }
+            cancelPingLocked();
+            activeSocket = null;
+            if (state != ConnectionState.DISCONNECTED) {
+                isAdmin = false;
+                state = ConnectionState.ERROR;
+                lastStatusMessage = reason;
+                notify = true;
+            }
+        }
+        if (notify) {
+            LOGGER.warn("Graffiti WS connection error: {}", reason);
+            listener.onDisconnected(reason);
+        }
+    }
+
+    private void handleFrame(Minecraft minecraft, int gen, byte[] raw) {
+        GraffitiProtocol.Frame frame;
+        try {
+            frame = GraffitiProtocol.decodeFrame(raw);
+        } catch (Exception e) {
+            LOGGER.warn("Invalid frame from Graffiti server: {}", e.getMessage());
+            return;
+        }
+
+        try {
+            switch (frame.type()) {
+                case GraffitiProtocol.MSG_AUTH_CHALLENGE -> handleAuthChallenge(minecraft, gen, frame.payload());
+                case GraffitiProtocol.MSG_AUTH_ACK -> handleAuthAck(gen, frame.payload());
+                case GraffitiProtocol.MSG_CONTEXT_ACK -> {
+                    GraffitiProtocol.ContextAck ack = GraffitiProtocol.decodeContextAck(frame.payload());
+                    listener.onContextAck(ack);
+                }
+                case GraffitiProtocol.MSG_CREATE_ACK -> {
+                    GraffitiProtocol.CreateAck ack = GraffitiProtocol.decodeCreateAck(frame.payload());
+                    listener.onCreateAck(frame.requestId(), ack);
+                }
+                case GraffitiProtocol.MSG_SNAPSHOT -> {
+                    GraffitiProtocol.SnapshotBatch batch = GraffitiProtocol.decodeSnapshot(frame.payload());
+                    listener.onSnapshot(batch);
+                }
+                case GraffitiProtocol.MSG_UPDATE_PUSH -> {
+                    List<GraffitiProtocol.WireLayer> pushed = GraffitiProtocol.decodeUpdatePush(frame.payload());
+                    listener.onUpdatePush(pushed);
+                }
+                case GraffitiProtocol.MSG_ROLE_UPDATE -> handleRoleUpdate(gen, frame.payload());
+                case GraffitiProtocol.MSG_DELETE_ACK -> {
+                    long drawingId = GraffitiProtocol.decodeDeleteAck(frame.payload());
+                    listener.onDeleteAck(frame.requestId(), drawingId);
+                }
+                case GraffitiProtocol.MSG_DELETE_PUSH -> {
+                    long drawingId = GraffitiProtocol.decodeDeletePush(frame.payload());
+                    listener.onDeletePush(drawingId);
+                }
+                case GraffitiProtocol.MSG_PONG -> handlePong(gen, frame.payload());
+                case GraffitiProtocol.MSG_ERROR -> handleServerError(minecraft, gen, frame.requestId(), frame.payload());
+                default -> LOGGER.debug("Received unknown packet type {}", frame.type());
+            }
+        } catch (Exception e) {
+            LOGGER.warn("Failed to parse message type {}: {}", frame.type(), e.getMessage());
+        }
+    }
+
+    private void handleAuthChallenge(Minecraft minecraft, int gen, byte[] payload) throws Exception {
+        GraffitiProtocol.AuthChallenge challenge = GraffitiProtocol.decodeAuthChallenge(payload);
+        long nowMs = System.currentTimeMillis();
+
+        MojangAuthenticator.SessionCredentials creds;
+        CachedSession reusable = null;
+        synchronized (lock) {
+            if (gen != connectionGeneration || currentCredentials == null) {
+                return;
+            }
+            creds = currentCredentials;
+            if (cachedSession != null && cachedSession.isReusableFor(creds.uuid(), nowMs)) {
+                reusable = cachedSession;
+                usedTokenAuthInAttempt = true;
+            }
+        }
+
+        if (reusable != null) {
+            LOGGER.debug("Reusing in-memory Graffiti session token (expires in {}s)",
+                    (reusable.expiresAtUnixMs() - nowMs) / 1000L);
+            sendBytes(gen, GraffitiProtocol.encodeAuthToken(nextReqId(), creds.uuid(), reusable.token()));
+            return;
+        }
+
+        // Выполняем joinServer асинхронно в executor, чтобы не блокировать сокет или главный поток.
+        CompletableFuture.runAsync(() -> {
+            try {
+                authenticator.joinServer(minecraft, creds, challenge.serverId());
+                sendBytes(gen, GraffitiProtocol.encodeAuthMojang(nextReqId(), creds.username()));
+            } catch (Exception e) {
+                handleConnectFailure(gen, e.getMessage());
+                WebSocket toClose;
+                synchronized (lock) {
+                    toClose = gen == connectionGeneration ? activeSocket : null;
+                }
+                if (toClose != null) {
+                    toClose.abort();
+                }
+            }
+        }, executor);
+    }
+
+    private void handleAuthAck(int gen, byte[] payload) throws Exception {
+        GraffitiProtocol.AuthAck ack = GraffitiProtocol.decodeAuthAck(payload);
+        synchronized (lock) {
+            if (gen != connectionGeneration) {
+                return;
+            }
+            cachedSession = new CachedSession(
+                    ack.uuid(),
+                    ack.username(),
+                    ack.sessionToken(),
+                    ack.expiresAtUnixMs(),
+                    ack.maxValidUntilUnixMs());
+            isAdmin = ack.isAdmin();
+            state = ConnectionState.AUTHENTICATED;
+            lastStatusMessage = GraffitiText.tr("graffiti.ws.status.authenticated", ack.username());
+            startPingLocked(gen);
+        }
+        // Токен намеренно не логируется.
+        LOGGER.info("Authenticated with Graffiti server: {} (admin={})", ack.username(), ack.isAdmin());
+        listener.onAuthenticated(ack.uuid(), ack.username(), ack.expiresAtUnixMs(), ack.maxValidUntilUnixMs(), ack.isAdmin());
+    }
+
+    private void handleRoleUpdate(int gen, byte[] payload) throws Exception {
+        boolean updatedAdmin = GraffitiProtocol.decodeRoleUpdate(payload);
+        synchronized (lock) {
+            if (gen != connectionGeneration || state != ConnectionState.AUTHENTICATED) {
+                return;
+            }
+            this.isAdmin = updatedAdmin;
+        }
+        LOGGER.info("Updated Graffiti admin permissions from server: admin={}", updatedAdmin);
+        listener.onRoleUpdated(updatedAdmin);
+    }
+
+    private void handlePong(int gen, byte[] payload) throws Exception {
+        GraffitiProtocol.Pong pong = GraffitiProtocol.decodePong(payload);
+        synchronized (lock) {
+            if (gen != connectionGeneration || cachedSession == null) {
+                return;
+            }
+            if (pong.sessionExpiresAtUnixMs() > 0) {
+                cachedSession = new CachedSession(
+                        cachedSession.uuid(),
+                        cachedSession.username(),
+                        cachedSession.token(),
+                        pong.sessionExpiresAtUnixMs(),
+                        cachedSession.maxValidUntilUnixMs());
+            }
+        }
+    }
+
+    private void handleServerError(Minecraft minecraft, int gen, int requestId, byte[] payload) throws Exception {
+        GraffitiProtocol.ErrorPayload err = GraffitiProtocol.decodeError(payload);
+        boolean shouldFallbackToMojang = false;
+        synchronized (lock) {
+            if (gen != connectionGeneration) {
+                return;
+            }
+            if (state != ConnectionState.AUTHENTICATED && usedTokenAuthInAttempt && !retriedAfterStaleToken) {
+                cachedSession = null;
+                retriedAfterStaleToken = true;
+                shouldFallbackToMojang = true;
+            } else {
+                lastStatusMessage = GraffitiText.tr("graffiti.ws.status.server_error", err.code(), err.message());
+                // 3=ErrNotWhitelisted, 2=ErrUnauthorized/ErrBadProtocol — не пытаемся спамить переподключением.
+                if (err.code() == 3 || err.code() == 2) {
+                    autoReconnectEligible = false;
+                }
+                if (state != ConnectionState.AUTHENTICATED) {
+                    state = ConnectionState.ERROR;
+                }
+            }
+        }
+
+        if (shouldFallbackToMojang) {
+            LOGGER.info("Cached session token rejected ({}), re-authenticating via Mojang", err.message());
+            executor.execute(() -> {
+                synchronized (lock) {
+                    if (currentCredentials != null) {
+                        startConnectLocked(minecraft, currentCredentials);
+                    }
+                }
+            });
+            return;
+        }
+
+        LOGGER.warn("Graffiti server returned error [{}] (req={}): {}", err.code(), requestId, err.message());
+        listener.onServerError(requestId, err.code(), err.message());
+    }
+
+    private void startPingLocked(int gen) {
+        cancelPingLocked();
+        long intervalMs = config.getPingIntervalMs();
+        pingTask = executor.scheduleAtFixedRate(() -> {
+            if (state == ConnectionState.AUTHENTICATED) {
+                sendBytes(gen, GraffitiProtocol.encodePing(nextReqId(), System.currentTimeMillis()));
+            }
+        }, intervalMs, intervalMs, TimeUnit.MILLISECONDS);
+    }
+
+    private void cancelPingLocked() {
+        if (pingTask != null) {
+            pingTask.cancel(false);
+            pingTask = null;
+        }
+    }
+
+    private int nextReqId() {
+        return requestIdGen.getAndIncrement();
+    }
+
+    private static String unwrapMessage(Throwable t) {
+        Throwable cur = t;
+        while (cur.getCause() != null) {
+            cur = cur.getCause();
+        }
+        return cur.getMessage() != null ? cur.getMessage() : cur.getClass().getSimpleName();
+    }
+
+    private final class WsSocketListener implements WebSocket.Listener {
+        private final Minecraft minecraft;
+        private final int gen;
+
+        private WsSocketListener(Minecraft minecraft, int gen) {
+            this.minecraft = minecraft;
+            this.gen = gen;
+        }
+
+        @Override
+        public void onOpen(WebSocket webSocket) {
+            webSocket.request(1);
+        }
+
+        @Override
+        public CompletionStage<?> onBinary(WebSocket webSocket, ByteBuffer data, boolean last) {
+            byte[] chunk = new byte[data.remaining()];
+            data.get(chunk);
+
+            byte[] complete = null;
+            synchronized (lock) {
+                if (gen != connectionGeneration) {
+                    return null;
+                }
+                if (last && partialBinaryChunks.isEmpty()) {
+                    complete = chunk;
+                } else {
+                    partialBinaryChunks.add(chunk);
+                    partialBinaryLength += chunk.length;
+                    if (last) {
+                        complete = new byte[partialBinaryLength];
+                        int offset = 0;
+                        for (byte[] part : partialBinaryChunks) {
+                            System.arraycopy(part, 0, complete, offset, part.length);
+                            offset += part.length;
+                        }
+                        partialBinaryChunks.clear();
+                        partialBinaryLength = 0;
+                    }
+                }
+            }
+
+            if (complete != null) {
+                handleFrame(minecraft, gen, complete);
+            }
+            webSocket.request(1);
+            return null;
+        }
+
+        @Override
+        public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
+            String msg = (reason != null && !reason.isEmpty())
+                    ? GraffitiText.tr("graffiti.ws.status.closed_reason", statusCode, reason)
+                    : GraffitiText.tr("graffiti.ws.status.closed", statusCode);
+            boolean notify = false;
+            synchronized (lock) {
+                if (gen != connectionGeneration) {
+                    return null;
+                }
+                cancelPingLocked();
+                activeSocket = null;
+                isAdmin = false;
+                if (state != ConnectionState.DISCONNECTED) {
+                    if (state != ConnectionState.ERROR) {
+                        state = ConnectionState.DISCONNECTED;
+                        lastStatusMessage = msg;
+                    }
+                    notify = true;
+                }
+            }
+            if (notify) {
+                listener.onDisconnected(msg);
+            }
+            return null;
+        }
+
+        @Override
+        public void onError(WebSocket webSocket, Throwable error) {
+            handleConnectFailure(gen, "WebSocket error: " + unwrapMessage(error));
+        }
+    }
+}

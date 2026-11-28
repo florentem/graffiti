@@ -1,0 +1,270 @@
+package dev.graffiti.selection;
+
+import com.mojang.blaze3d.platform.InputConstants;
+import dev.graffiti.camera.CameraFreezeController;
+import dev.graffiti.camera.FrozenCameraSnapshot;
+import dev.graffiti.canvas.CanvasDraft;
+import dev.graffiti.config.GraffitiConfig;
+import dev.graffiti.projection.GraffitiLayerData;
+import dev.graffiti.render.GraffitiWorldStore;
+import dev.graffiti.ui.GraffitiDrawingScreen;
+import dev.graffiti.world.WorldContextManager;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.minecraft.ChatFormatting;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * Контроллер режима выделения (Этап 3) и живого 3D-рисования на гранях моделей (Этапы 4-5).
+ */
+public final class SelectionController {
+    private static final KeyMapping.Category KEY_CATEGORY =
+            KeyMapping.Category.register(Identifier.fromNamespaceAndPath("graffiti", "main"));
+
+    private static volatile SelectionController instance;
+
+    private final GraffitiConfig config;
+    private final WorldContextManager worldContextManager;
+    private final GraffitiWorldStore worldStore;
+    private final KeyMapping selectKeyMapping;
+
+    private ScreenSelection confirmedSelection;
+    private CanvasDraft confirmedDraft;
+    private boolean transitioningFrozenScreens = false;
+
+    public SelectionController(
+            GraffitiConfig config,
+            WorldContextManager worldContextManager,
+            GraffitiWorldStore worldStore) {
+        this.config = config;
+        this.worldContextManager = worldContextManager;
+        this.worldStore = worldStore;
+        this.selectKeyMapping = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.graffiti.select",
+                resolveConfiguredKeyType(config.getSelectionKey()),
+                resolveConfiguredKeyCode(config.getSelectionKey()),
+                KEY_CATEGORY));
+        instance = this;
+    }
+
+    public static SelectionController getInstance() {
+        return instance;
+    }
+
+    public void registerEvents() {
+        ClientTickEvents.END_CLIENT_TICK.register(this::onClientTick);
+    }
+
+    public KeyMapping getSelectKeyMapping() {
+        return selectKeyMapping;
+    }
+
+    public String getSelectKeyDisplayName() {
+        return selectKeyMapping.getTranslatedKeyMessage().getString();
+    }
+
+    public ScreenSelection getConfirmedSelection() {
+        return confirmedSelection;
+    }
+
+    public CanvasDraft getConfirmedDraft() {
+        return confirmedDraft;
+    }
+
+    public GraffitiWorldStore getWorldStore() {
+        return worldStore;
+    }
+
+    public WorldContextManager getWorldContextManager() {
+        return worldContextManager;
+    }
+
+    public boolean canManageLayers() {
+        return worldContextManager.canManageLayers();
+    }
+
+    public boolean isOnlineSync() {
+        return worldContextManager.isSyncEnabled();
+    }
+
+    public boolean deleteDrawing(long drawingId) {
+        return worldContextManager.deleteDrawing(drawingId);
+    }
+
+    public Optional<String> getSyncUnavailableWarning() {
+        return worldContextManager.getDrawingUnavailableReason();
+    }
+
+    public void toggleSelectionMode(Minecraft client) {
+        if (client == null || client.level == null || client.player == null) {
+            return;
+        }
+        if (CameraFreezeController.isFrozen() || isGraffitiScreen(client.gui.screen())) {
+            closeAndUnfreeze(client);
+            sendChat(client, Component.translatable("graffiti.chat.mode_closed"), ChatFormatting.GRAY);
+            return;
+        }
+
+        CameraFreezeController.freezeCurrentCamera(client);
+        FrozenCameraSnapshot.NormalizedWindow initialWin =
+                confirmedSelection != null ? confirmedSelection.window() : null;
+        client.gui.setScreen(new SelectionScreen(config, worldContextManager, this, initialWin));
+    }
+
+    public void enterDrawingEditor(Minecraft client, ScreenSelection selection) {
+        if (client == null || selection == null || !CameraFreezeController.isFrozen()) {
+            return;
+        }
+        this.confirmedSelection = selection;
+        transitioningFrozenScreens = true;
+        try {
+            CameraFreezeController.setZoomWindow(selection.window());
+            client.gui.setScreen(new GraffitiDrawingScreen(config, this, worldStore, selection));
+        } finally {
+            transitioningFrozenScreens = false;
+        }
+    }
+
+    public void returnToFraming(Minecraft client, FrozenCameraSnapshot.NormalizedWindow currentWindow) {
+        if (client == null || !CameraFreezeController.isFrozen()) {
+            return;
+        }
+        transitioningFrozenScreens = true;
+        try {
+            CameraFreezeController.clearZoom();
+            client.gui.setScreen(new SelectionScreen(config, worldContextManager, this, currentWindow));
+        } finally {
+            transitioningFrozenScreens = false;
+        }
+    }
+
+    /**
+     * Фиксирует 3D-граффити: при активной мультиплеерной сессии отправляет слои на Go-сервер (MsgCreate),
+     * а в локальном режиме / оффлайн сохраняет слои прямо в 3D-сцене мира.
+     */
+    public void confirmDraft(Minecraft client, CanvasDraft draft, boolean closeAfter) {
+        this.confirmedDraft = draft;
+        this.confirmedSelection = draft.selection();
+        List<GraffitiLayerData> layers = draft.layers();
+
+        boolean sentToServer = false;
+        if (!layers.isEmpty() && worldContextManager.getDrawingUnavailableReason().isEmpty()) {
+            sentToServer = worldContextManager.submitDrawing(layers);
+        }
+        if (!sentToServer && !layers.isEmpty()) {
+            worldStore.addLocalStandaloneDrawing(layers, worldContextManager.getLocalAuthorName(client));
+        }
+
+        if (closeAfter) {
+            closeAndUnfreeze(client);
+            if (sentToServer) {
+                sendChat(client, Component.translatable(
+                        "graffiti.chat.sent_to_server",
+                        layers.size(),
+                        draft.totalPaintedTexels()), ChatFormatting.AQUA);
+            } else {
+                sendChat(client, Component.translatable(
+                        "graffiti.chat.saved_locally",
+                        layers.size(),
+                        draft.totalPaintedTexels()), ChatFormatting.GREEN);
+            }
+        }
+    }
+
+    public void closeAndUnfreeze(Minecraft client) {
+        transitioningFrozenScreens = false;
+        worldStore.setActiveLiveCanvas(null);
+        worldStore.setPreviewTarget(null);
+        CameraFreezeController.unfreeze();
+        if (client != null && isGraffitiScreen(client.gui.screen())) {
+            client.gui.setScreen(null);
+        }
+    }
+
+    public void onFrozenScreenRemoved() {
+        if (!transitioningFrozenScreens) {
+            worldStore.setActiveLiveCanvas(null);
+            worldStore.setPreviewTarget(null);
+            CameraFreezeController.unfreeze();
+        }
+    }
+
+    public void clearSelectionAndLocalDrawings() {
+        confirmedSelection = null;
+        confirmedDraft = null;
+        worldStore.clearAll();
+        Minecraft mc = Minecraft.getInstance();
+        if (mc != null && isGraffitiScreen(mc.gui.screen())) {
+            CameraFreezeController.unfreeze();
+            mc.gui.setScreen(null);
+        }
+    }
+
+    public void resetAll() {
+        confirmedSelection = null;
+        confirmedDraft = null;
+        transitioningFrozenScreens = false;
+        worldStore.setActiveLiveCanvas(null);
+        worldStore.setPreviewTarget(null);
+        CameraFreezeController.unfreeze();
+        Minecraft mc = Minecraft.getInstance();
+        if (mc != null && isGraffitiScreen(mc.gui.screen())) {
+            mc.gui.setScreen(null);
+        }
+    }
+
+    private void onClientTick(Minecraft client) {
+        while (selectKeyMapping.consumeClick()) {
+            if (client.level != null && client.player != null) {
+                toggleSelectionMode(client);
+            }
+        }
+
+        if (client.level == null || client.player == null) {
+            if (CameraFreezeController.isFrozen() || confirmedSelection != null || confirmedDraft != null) {
+                resetAll();
+            }
+            return;
+        }
+
+        if (CameraFreezeController.isFrozen()
+                && !transitioningFrozenScreens
+                && !isGraffitiScreen(client.gui.screen())) {
+            worldStore.setActiveLiveCanvas(null);
+            CameraFreezeController.unfreeze();
+        }
+    }
+
+    private static boolean isGraffitiScreen(Screen screen) {
+        return screen instanceof SelectionScreen || screen instanceof GraffitiDrawingScreen;
+    }
+
+    private static InputConstants.Type resolveConfiguredKeyType(String keyName) {
+        try {
+            return InputConstants.getKey(keyName).getType();
+        } catch (RuntimeException ignored) {
+            return InputConstants.Type.KEYBOARD;
+        }
+    }
+
+    private static int resolveConfiguredKeyCode(String keyName) {
+        try {
+            return InputConstants.getKey(keyName).getValue();
+        } catch (RuntimeException ignored) {
+            return InputConstants.KEY_G;
+        }
+    }
+
+    private static void sendChat(Minecraft client, Component text, ChatFormatting color) {
+        if (client.player != null) {
+            client.player.sendSystemMessage(text.copy().withStyle(color));
+        }
+    }
+}

@@ -1,0 +1,898 @@
+package dev.graffiti.world;
+
+import dev.graffiti.config.GraffitiConfig;
+import dev.graffiti.i18n.GraffitiText;
+import dev.graffiti.mixin.BiomeManagerAccessor;
+import dev.graffiti.net.GraffitiProtocol;
+import dev.graffiti.net.GraffitiWsClient;
+import dev.graffiti.net.MojangAuthBridge;
+import dev.graffiti.net.RawChannelPayload;
+import dev.graffiti.net.WorldInfoQueryPayload;
+import dev.graffiti.projection.GraffitiLayerData;
+import dev.graffiti.render.GraffitiWorldStore;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientChunkEvents;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLevelEvents;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.fabricmc.fabric.api.client.networking.v1.ServerboundPlayChannelEvents;
+import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+import net.minecraft.ChatFormatting;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+
+/**
+ * Координатор определения сети, бэкенда и измерения, а также жизненного цикла синхронизации.
+ *
+ * Реализует гибридную модель:
+ * - адрес подключения -> сервер/зеркало на Go-сервере (в одиночной/Realms/LAN отключено);
+ * - при наличии внешнего world_id (xaerominimap:main, xaeroworldmap:main, worldinfo:world_id) — приоритетная привязка;
+ * - иначе предварительная привязка по (server_id, biomeZoomSeed) + инкрементальные отпечатки чанков (Bobby-style);
+ * - измерение различается отдельно через dimension_id и viaLogin (разделяет per-dimension externalWorldId).
+ */
+public final class WorldContextManager implements GraffitiWsClient.Listener {
+    private static final Logger LOGGER = LoggerFactory.getLogger("GraffitiWorldContext");
+    private static final int MAX_TRACKED_CHUNK_KEYS = 16384;
+    private static final long FINGERPRINT_BATCH_INTERVAL_MS = 1100L;
+    private static final long RATE_LIMIT_COOLDOWN_MS = 5000L;
+    private static final int SUBSCRIBE_MOVE_THRESHOLD_CHUNKS = 2;
+    private static final long INITIAL_RECONNECT_DELAY_MS = 5_000L;
+    private static final long MAX_RECONNECT_DELAY_MS = 60_000L;
+
+    private static volatile WorldContextManager instance;
+
+    /**
+     * Снимок текущего контекста для команды /graffiti context и UI.
+     */
+    public record DiagnosticSnapshot(
+            boolean syncEnabled,
+            String disabledReason,
+            String rawAddress,
+            String normalizedAddress,
+            GraffitiWsClient.ConnectionState wsState,
+            String wsStatusMessage,
+            boolean isAdmin,
+            GraffitiProtocol.ContextAck contextAck,
+            String dimId,
+            String dimTypeId,
+            long biomeZoomSeed,
+            String externalWorldId,
+            String externalWorldSource,
+            boolean viaLogin,
+            int chunksScanned,
+            int significantChunksFound,
+            int fingerprintsSent,
+            int fingerprintsPending,
+            boolean worldContextPending,
+            ChunkPos lastSubscribedCenter,
+            String lastServerError) {
+    }
+
+    private final GraffitiConfig config;
+    private final GraffitiWsClient wsClient;
+    private final GraffitiWorldStore worldStore;
+    private final List<Runnable> renderResetHooks = new ArrayList<>();
+
+    private volatile boolean worldInfoPayloadRegisteredByUs = false;
+    private volatile boolean connectionAttemptedForCurrentMcServer = false;
+    private volatile ClientPacketListener activeConnection;
+    private long nextReconnectAtMs = 0L;
+    private int reconnectAttemptCount = 0;
+
+    // Состояние Origin между ClientPacketListenerMixin и AFTER_CLIENT_LEVEL_CHANGE (поток клиента).
+    private boolean hasPendingOrigin = false;
+    private boolean pendingViaLogin = true;
+
+    // Текущая оценка цели подключения (null = синхронизация активна).
+    private boolean syncEnabled = false;
+    private String disabledReason = GraffitiText.tr("graffiti.sync.not_connected");
+    private String rawAddress = "";
+
+    // Состояние активного уровня.
+    private ClientLevel activeLevel;
+    private String currentDimId = "";
+    private String currentDimTypeId = "";
+    private long currentBiomeZoomSeed = 0L;
+    private boolean currentViaLogin = true;
+    private String currentExternalWorldId = "";
+    private String currentExternalWorldSource = "";
+    private int currentExternalSourcePriority = 0;
+
+    private boolean worldContextPending = false;
+    private boolean worldContextSentForLevel = false;
+    private long worldContextReadyAtMs = 0L;
+    private long lastWorldContextSentMs = 0L;
+    private long lastFingerprintsSentMs = 0L;
+    private long fingerprintCooldownUntilMs = 0L;
+
+    private final Set<Long> seenChunkKeys = new HashSet<>();
+    private final Deque<GraffitiProtocol.ChunkFingerprint> pendingFingerprints = new ArrayDeque<>();
+    private final Deque<GraffitiProtocol.ChunkFingerprint> recentFingerprints = new ArrayDeque<>();
+    private int chunksScanned = 0;
+    private int significantChunksFound = 0;
+    private int fingerprintsSent = 0;
+
+    private volatile GraffitiProtocol.ContextAck latestContextAck;
+    private volatile String lastServerError = "";
+    private volatile boolean adminRole = false;
+    private ChunkPos lastSubscribedCenter;
+
+    public WorldContextManager(GraffitiConfig config, String clientModVersion, GraffitiWorldStore worldStore) {
+        this.config = Objects.requireNonNull(config, "config");
+        this.worldStore = Objects.requireNonNull(worldStore, "worldStore");
+        this.wsClient = new GraffitiWsClient(config, clientModVersion, new MojangAuthBridge(), this);
+        instance = this;
+    }
+
+    public GraffitiWorldStore getWorldStore() {
+        return worldStore;
+    }
+
+    public boolean isSyncEnabled() {
+        return syncEnabled;
+    }
+
+    public boolean isOnlineAdmin() {
+        return syncEnabled && wsClient.isAuthenticated() && (adminRole || wsClient.isAdmin()) && latestContextAck != null;
+    }
+
+    public boolean canManageLayers() {
+        return !syncEnabled || isOnlineAdmin();
+    }
+
+    public String getLocalAuthorName(Minecraft client) {
+        if (client != null && client.getUser() != null && client.getUser().getName() != null
+                && !client.getUser().getName().isBlank()) {
+            return client.getUser().getName();
+        }
+        return GraffitiText.tr("graffiti.author.local");
+    }
+
+    public boolean deleteDrawing(long drawingId) {
+        if (drawingId <= 0L) {
+            return false;
+        }
+        if (!syncEnabled) {
+            return worldStore.removeLocalStandaloneDrawing(drawingId);
+        }
+        if (!isOnlineAdmin()) {
+            return false;
+        }
+        return wsClient.sendDelete(drawingId) > 0;
+    }
+
+    /**
+     * Сжимает спроецированные 3D-слои и отправляет новый рисунок (MsgCreate) на Go-сервер.
+     */
+    public boolean submitDrawing(List<GraffitiLayerData> layers) {
+        if (layers == null || layers.isEmpty() || !wsClient.isAuthenticated() || latestContextAck == null) {
+            return false;
+        }
+        List<GraffitiProtocol.CreateLayer> wireLayers = new ArrayList<>(layers.size());
+        for (GraffitiLayerData d : layers) {
+            byte[] compressed = GraffitiProtocol.compressArgbToZlibRgba8BinaryAlpha(
+                    d.pixelsArgb(), d.width(), d.height());
+            wireLayers.add(new GraffitiProtocol.CreateLayer(
+                    d.blockPos().getX(),
+                    d.blockPos().getY(),
+                    d.blockPos().getZ(),
+                    d.surfaceId(),
+                    d.face(),
+                    d.packQuadVerts48(),
+                    d.width(),
+                    d.height(),
+                    d.blockHash(),
+                    compressed));
+        }
+        int reqId = wsClient.sendCreate(wireLayers);
+        if (reqId < 0) {
+            return false;
+        }
+        worldStore.addPendingUpload(reqId, layers);
+        return true;
+    }
+
+    public static WorldContextManager getInstance() {
+        return instance;
+    }
+
+    /**
+     * Регистрирует обработчик очистки локального рендер-кэша граффити (используется этапом 6).
+     */
+    public void addRenderResetHook(Runnable hook) {
+        if (hook != null) {
+            renderResetHooks.add(hook);
+        }
+    }
+
+    /**
+     * Подключает все клиентские события Fabric API.
+     */
+    public void registerEvents() {
+        ClientLifecycleEvents.CLIENT_STARTED.register(client -> registerWorldInfoQueryPayloadSafely());
+
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> wsClient.shutdown());
+
+        ClientPlayConnectionEvents.INIT.register((handler, client) -> {
+            activeConnection = handler;
+            connectionAttemptedForCurrentMcServer = false;
+            reconnectAttemptCount = 0;
+            nextReconnectAtMs = 0L;
+            resetLevelState();
+        });
+
+        ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
+            activeConnection = handler;
+            evaluateTarget(client, handler);
+            if (!syncEnabled) {
+                if (wsClient.getState() != GraffitiWsClient.ConnectionState.DISCONNECTED) {
+                    wsClient.disconnect(disabledReason);
+                }
+                return;
+            }
+            if (client.level != null && activeLevel != client.level) {
+                activateLevel(client, client.level, handler, true);
+            }
+            if (!connectionAttemptedForCurrentMcServer) {
+                connectionAttemptedForCurrentMcServer = true;
+                wsClient.connect(client);
+            }
+            maybeQueryWorldInfo(client);
+        });
+
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            activeConnection = null;
+            connectionAttemptedForCurrentMcServer = false;
+            reconnectAttemptCount = 0;
+            nextReconnectAtMs = 0L;
+            hasPendingOrigin = false;
+            resetLevelState();
+            syncEnabled = false;
+            adminRole = false;
+            disabledReason = GraffitiText.tr("graffiti.sync.disconnected");
+            rawAddress = "";
+            wsClient.disconnect(GraffitiText.tr("graffiti.ws.disconnect.mc_left"));
+        });
+
+        ServerboundPlayChannelEvents.REGISTER.register((handler, sender, client, channels) -> {
+            activeConnection = handler;
+            if (channels.contains(WorldInfoQueryPayload.CHANNEL_ID)) {
+                maybeQueryWorldInfo(client);
+            }
+        });
+
+        ClientLevelEvents.AFTER_CLIENT_LEVEL_CHANGE.register(this::onAfterLevelChange);
+
+        ClientChunkEvents.CHUNK_LOAD.register(this::onChunkLoaded);
+
+        ClientTickEvents.END_CLIENT_TICK.register(this::onClientTick);
+    }
+
+    /**
+     * Регистрирует исходящий запрос worldinfo:world_id и (если включено) каналы Xaero
+     * в CLIENT_STARTED только в том случае, если они ещё не заняты другими модами.
+     */
+    private void registerWorldInfoQueryPayloadSafely() {
+        try {
+            PayloadTypeRegistry.serverboundPlay().register(WorldInfoQueryPayload.TYPE, WorldInfoQueryPayload.CODEC);
+            worldInfoPayloadRegisteredByUs = true;
+            LOGGER.debug("Registered worldinfo:world_id channel for active world_id queries");
+        } catch (IllegalArgumentException alreadyRegistered) {
+            worldInfoPayloadRegisteredByUs = false;
+            LOGGER.debug("Channel worldinfo:world_id is already registered by another mod; using passive sniff");
+        }
+
+        if (config.isAnnounceXaeroChannels()) {
+            registerOptionalXaeroReceiver(RawChannelPayload.XAERO_MINIMAP_TYPE);
+            registerOptionalXaeroReceiver(RawChannelPayload.XAERO_WORLDMAP_TYPE);
+        }
+    }
+
+    private void registerOptionalXaeroReceiver(net.minecraft.network.protocol.common.custom.CustomPacketPayload.Type<RawChannelPayload> type) {
+        try {
+            PayloadTypeRegistry.clientboundPlay().register(type, RawChannelPayload.codecFor(type));
+            ClientPlayNetworking.registerGlobalReceiver(type, (payload, context) -> {
+                // Полезная нагрузка уже перехвачена недеструктивно в CustomPacketPayloadSnifferMixin.
+            });
+            LOGGER.debug("Registered channel {} for minecraft:register announcement", type.id());
+        } catch (IllegalArgumentException alreadyRegistered) {
+            LOGGER.debug("Channel {} is already registered by another mod; using passive sniff", type.id());
+        }
+    }
+
+    /**
+     * Вызывается из ClientPacketListenerMixin (client thread) прямо перед созданием нового уровня при Login/Respawn.
+     */
+    public static void markNextLevelChangeOrigin(ClientPacketListener connection, boolean viaLogin) {
+        WorldContextManager mgr = instance;
+        if (mgr != null) {
+            mgr.onMarkOrigin(connection, viaLogin);
+        }
+    }
+
+    /**
+     * Вызывается из ClientPacketListenerMixin при clearLevel().
+     */
+    public static void onLevelCleared() {
+        WorldContextManager mgr = instance;
+        if (mgr != null) {
+            mgr.resetLevelState();
+        }
+    }
+
+    /**
+     * Вызывается из CustomPacketPayloadSnifferMixin (Netty IO thread) при чтении xaerominimap:main / xaeroworldmap:main / worldinfo:world_id.
+     */
+    public static void onExternalPayloadRaw(String channel, byte[] payload) {
+        WorldContextManager mgr = instance;
+        if (mgr == null) {
+            return;
+        }
+        Optional<ExternalWorldIdCodec.ParsedExternalId> parsed = ExternalWorldIdCodec.parse(channel, payload);
+        if (parsed.isEmpty()) {
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        mc.execute(() -> mgr.onExternalWorldIdReceived(parsed.get()));
+    }
+
+    private void onMarkOrigin(ClientPacketListener connection, boolean viaLogin) {
+        if (connection != null) {
+            activeConnection = connection;
+        }
+        hasPendingOrigin = true;
+        pendingViaLogin = viaLogin;
+    }
+
+    private void onAfterLevelChange(Minecraft client, ClientLevel level) {
+        if (level == null) {
+            resetLevelState();
+            return;
+        }
+        activateLevel(client, level, activeConnection, false);
+    }
+
+    private void activateLevel(
+            Minecraft client,
+            ClientLevel level,
+            ClientPacketListener connectionHint,
+            boolean scanExistingChunks) {
+        resetLevelState();
+        evaluateTarget(client, connectionHint);
+        if (!syncEnabled) {
+            hasPendingOrigin = false;
+            if (wsClient.getState() != GraffitiWsClient.ConnectionState.DISCONNECTED) {
+                wsClient.disconnect(disabledReason);
+            }
+            return;
+        }
+
+        activeLevel = level;
+        currentDimId = level.dimension().identifier().toString();
+        currentDimTypeId = level.dimensionTypeRegistration()
+                .unwrapKey()
+                .map(key -> key.identifier().toString())
+                .orElse("minecraft:unknown");
+        currentBiomeZoomSeed = ((BiomeManagerAccessor) level.getBiomeManager()).graffiti_getBiomeZoomSeed();
+        currentViaLogin = !hasPendingOrigin || pendingViaLogin;
+        hasPendingOrigin = false;
+
+        worldContextPending = true;
+        worldContextReadyAtMs = System.currentTimeMillis() + config.getContextDebounceMs();
+
+        LOGGER.info("Level changed: addr='{}', dim='{}', type='{}', biomeZoomSeed={}, viaLogin={}",
+                rawAddress, currentDimId, currentDimTypeId, currentBiomeZoomSeed, currentViaLogin);
+
+        if (scanExistingChunks) {
+            scanLoadedChunksAroundPlayer(client, level);
+        }
+
+        if (!connectionAttemptedForCurrentMcServer
+                && wsClient.getState() == GraffitiWsClient.ConnectionState.DISCONNECTED) {
+            connectionAttemptedForCurrentMcServer = true;
+            wsClient.connect(client);
+        }
+
+        // При смене измерения/мира (включая Respawn между бэкендами) запрашиваем world_id повторно.
+        maybeQueryWorldInfo(client);
+    }
+
+    private void scanLoadedChunksAroundPlayer(Minecraft client, ClientLevel level) {
+        if (client.player == null || level == null) {
+            return;
+        }
+        ChunkPos center = client.player.chunkPosition();
+        int r = Math.min(8, config.getSubscribeRadiusChunks());
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                LevelChunk chunk = level.getChunkSource().getChunk(center.x() + dx, center.z() + dz, ChunkStatus.FULL, false);
+                if (chunk != null) {
+                    onChunkLoaded(level, chunk);
+                }
+            }
+        }
+    }
+
+    private void onChunkLoaded(ClientLevel level, LevelChunk chunk) {
+        if (!syncEnabled || level == null || level != activeLevel || chunk == null) {
+            return;
+        }
+        long packed = chunk.getPos().pack();
+        if (seenChunkKeys.contains(packed)) {
+            return;
+        }
+        if (seenChunkKeys.size() < MAX_TRACKED_CHUNK_KEYS) {
+            seenChunkKeys.add(packed);
+        }
+
+        chunksScanned++;
+        long hash = ChunkFingerprinter.fingerprint(chunk);
+        if (hash == 0L || hash == ChunkFingerprinter.INVALID_OR_LOW_ENTROPY) {
+            return;
+        }
+
+        significantChunksFound++;
+        GraffitiProtocol.ChunkFingerprint fp = new GraffitiProtocol.ChunkFingerprint(
+                chunk.getPos().x(), chunk.getPos().z(), hash);
+        // Сохраняем скользящее окно отпечатков уровня для повторной отправки WorldContext при апгрейде ID.
+        if (recentFingerprints.size() >= config.getMaxFingerprintsPerMessage()) {
+            recentFingerprints.pollFirst();
+        }
+        recentFingerprints.addLast(fp);
+
+        // Ограничиваем буфер ожидания, если игрок долго летит до аутентификации.
+        if (pendingFingerprints.size() >= 512) {
+            pendingFingerprints.pollFirst();
+        }
+        pendingFingerprints.addLast(fp);
+    }
+
+    private void onExternalWorldIdReceived(ExternalWorldIdCodec.ParsedExternalId parsed) {
+        if (!syncEnabled || activeLevel == null) {
+            return;
+        }
+        int newPriority = sourcePriority(parsed.source());
+        int currentPriority = currentExternalWorldId.isEmpty() ? 0 : currentExternalSourcePriority;
+
+        // Никогда не понижаем приоритет и игнорируем дубликат; но позволяем апгрейд
+        // на более приоритетный канал (например, worldinfo -> xaero), если пакет пришёл после debounce.
+        if (!currentExternalWorldId.isEmpty()) {
+            if (Objects.equals(currentExternalWorldId, parsed.canonicalId())) {
+                return;
+            }
+            if (newPriority <= currentPriority) {
+                return;
+            }
+        }
+
+        currentExternalWorldId = parsed.canonicalId();
+        currentExternalWorldSource = parsed.source().name();
+        currentExternalSourcePriority = newPriority;
+        LOGGER.debug("Received external world_id={} (source={})", currentExternalWorldId, currentExternalWorldSource);
+
+        // Если контекст уже был отправлен без externalWorldId или с менее приоритетным ID — обновляем его.
+        if (worldContextSentForLevel) {
+            worldContextPending = true;
+            worldContextReadyAtMs = System.currentTimeMillis();
+        }
+    }
+
+    private static int sourcePriority(ExternalWorldIdCodec.Source source) {
+        return switch (source) {
+            case XAERO_MINIMAP -> 3;
+            case XAERO_WORLDMAP -> 2;
+            case WORLDINFO_WORLD_ID -> 1;
+        };
+    }
+
+    private void onClientTick(Minecraft client) {
+        if (client.level != null && activeLevel != client.level) {
+            evaluateTarget(client, client.getConnection());
+            if (syncEnabled) {
+                activateLevel(client, client.level, activeConnection, true);
+            }
+        }
+        if (!syncEnabled || activeLevel == null) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (!wsClient.isAuthenticated()) {
+            maybeAutoReconnect(client, now);
+            return;
+        }
+        if (worldContextPending
+                && now >= worldContextReadyAtMs
+                && now - lastWorldContextSentMs >= config.getContextRateLimitMs()) {
+            List<GraffitiProtocol.ChunkFingerprint> batch = pollFingerprintBatch();
+            int newlySent = batch.size();
+            if (batch.isEmpty() && !recentFingerprints.isEmpty()) {
+                batch = new ArrayList<>(recentFingerprints);
+            }
+            if (wsClient.sendWorldContext(
+                    rawAddress,
+                    currentDimId,
+                    currentDimTypeId,
+                    currentBiomeZoomSeed,
+                    currentExternalWorldId,
+                    currentViaLogin,
+                    batch)) {
+                worldContextPending = false;
+                worldContextSentForLevel = true;
+                lastWorldContextSentMs = now;
+                lastFingerprintsSentMs = now;
+                fingerprintsSent += newlySent;
+            }
+            return;
+        }
+
+        if (worldContextSentForLevel
+                && latestContextAck != null
+                && !pendingFingerprints.isEmpty()
+                && now >= fingerprintCooldownUntilMs
+                && now - lastFingerprintsSentMs >= FINGERPRINT_BATCH_INTERVAL_MS) {
+            List<GraffitiProtocol.ChunkFingerprint> batch = pollFingerprintBatch();
+            if (!batch.isEmpty() && wsClient.sendChunkFingerprints(currentDimId, batch)) {
+                lastFingerprintsSentMs = now;
+                fingerprintsSent += batch.size();
+            }
+        }
+
+        if (latestContextAck != null && client.player != null) {
+            ChunkPos playerChunk = client.player.chunkPosition();
+            if (shouldUpdateSubscription(playerChunk)) {
+                int r = config.getSubscribeRadiusChunks();
+                if (wsClient.sendSubscribe(
+                        playerChunk.x() - r,
+                        playerChunk.x() + r,
+                        playerChunk.z() - r,
+                        playerChunk.z() + r)) {
+                    lastSubscribedCenter = playerChunk;
+                }
+            }
+        }
+    }
+
+    /**
+     * Принудительное переподключение к Go-серверу по команде игрока (/graffiti reconnect).
+     */
+    public String requestReconnect(Minecraft client) {
+        evaluateTarget(client, client.getConnection());
+        if (!syncEnabled) {
+            return disabledReason;
+        }
+        if (client.level != null && activeLevel != client.level) {
+            activateLevel(client, client.level, client.getConnection(), true);
+        }
+        wsClient.disconnect(GraffitiText.tr("graffiti.ws.disconnect.reconnect"));
+        reconnectAttemptCount = 0;
+        nextReconnectAtMs = 0L;
+        connectionAttemptedForCurrentMcServer = true;
+        wsClient.connect(client);
+        if (activeLevel != null) {
+            worldContextPending = true;
+            worldContextReadyAtMs = System.currentTimeMillis();
+        }
+        return GraffitiText.tr("graffiti.chat.reconnect_started", config.getServerUrl());
+    }
+
+    private void maybeAutoReconnect(Minecraft client, long now) {
+        if (!config.isAutoConnect()
+                || !connectionAttemptedForCurrentMcServer
+                || !wsClient.isAutoReconnectEligible()) {
+            return;
+        }
+        GraffitiWsClient.ConnectionState wsState = wsClient.getState();
+        if (wsState != GraffitiWsClient.ConnectionState.DISCONNECTED
+                && wsState != GraffitiWsClient.ConnectionState.ERROR) {
+            return;
+        }
+        if (nextReconnectAtMs <= 0L) {
+            scheduleNextReconnect(now);
+            return;
+        }
+        if (now < nextReconnectAtMs) {
+            return;
+        }
+        reconnectAttemptCount++;
+        nextReconnectAtMs = 0L;
+        LOGGER.info("Attempting automatic reconnect to Graffiti server #{}", reconnectAttemptCount);
+        wsClient.connect(client);
+    }
+
+    private void scheduleNextReconnect(long now) {
+        int exp = Math.min(4, reconnectAttemptCount);
+        long delayMs = Math.min(MAX_RECONNECT_DELAY_MS, INITIAL_RECONNECT_DELAY_MS << exp);
+        nextReconnectAtMs = now + delayMs;
+    }
+
+    /**
+     * Возвращает причину отключения синхронизации (одиночная/Realms/LAN), если она отключена.
+     */
+    public Optional<String> getSyncDisabledReason() {
+        return syncEnabled ? Optional.empty() : Optional.of(disabledReason);
+    }
+
+    /**
+     * Проверяет, готов ли клиент к созданию нового граффити (активна сеть, WS авторизован, получен ContextAck).
+     */
+    public Optional<String> getDrawingUnavailableReason() {
+        if (!syncEnabled) {
+            return Optional.of(disabledReason);
+        }
+        if (!wsClient.isAuthenticated()) {
+            return Optional.of(GraffitiText.tr("graffiti.sync.not_authenticated", wsClient.getLastStatusMessage()));
+        }
+        if (latestContextAck == null) {
+            return Optional.of(GraffitiText.tr("graffiti.sync.context_pending"));
+        }
+        return Optional.empty();
+    }
+
+    public DiagnosticSnapshot snapshot() {
+        return new DiagnosticSnapshot(
+                syncEnabled,
+                disabledReason,
+                rawAddress,
+                ServerAddressUtil.normalizeForDisplay(rawAddress),
+                wsClient.getState(),
+                wsClient.getLastStatusMessage(),
+                wsClient.isAdmin(),
+                latestContextAck,
+                currentDimId,
+                currentDimTypeId,
+                currentBiomeZoomSeed,
+                currentExternalWorldId,
+                currentExternalWorldSource,
+                currentViaLogin,
+                chunksScanned,
+                significantChunksFound,
+                fingerprintsSent,
+                pendingFingerprints.size(),
+                worldContextPending,
+                lastSubscribedCenter,
+                lastServerError);
+    }
+
+    private void evaluateTarget(Minecraft client, ClientPacketListener connection) {
+        if (client.isLocalServer() || client.hasSingleplayerServer() || client.getSingleplayerServer() != null) {
+            syncEnabled = false;
+            disabledReason = GraffitiText.tr("graffiti.sync.singleplayer");
+            rawAddress = "";
+            return;
+        }
+
+        ClientPacketListener effectiveConnection = connection != null ? connection : activeConnection;
+        ServerData data = effectiveConnection != null ? effectiveConnection.getServerData() : client.getCurrentServer();
+        if (data == null) {
+            data = client.getCurrentServer();
+        }
+        if (data == null) {
+            syncEnabled = false;
+            disabledReason = GraffitiText.tr("graffiti.sync.no_server_data");
+            rawAddress = "";
+            return;
+        }
+        if (data.isRealm()) {
+            syncEnabled = false;
+            disabledReason = GraffitiText.tr("graffiti.sync.realms");
+            rawAddress = data.ip != null ? data.ip : "";
+            return;
+        }
+        if (data.isLan()) {
+            syncEnabled = false;
+            disabledReason = GraffitiText.tr("graffiti.sync.lan");
+            rawAddress = data.ip != null ? data.ip : "";
+            return;
+        }
+        if (data.ip == null || data.ip.isBlank()) {
+            syncEnabled = false;
+            disabledReason = GraffitiText.tr("graffiti.sync.empty_address");
+            rawAddress = "";
+            return;
+        }
+
+        syncEnabled = true;
+        disabledReason = "";
+        rawAddress = data.ip.trim();
+    }
+
+    private void maybeQueryWorldInfo(Minecraft client) {
+        if (!syncEnabled || !worldInfoPayloadRegisteredByUs || client.getConnection() == null) {
+            return;
+        }
+        if (ClientPlayNetworking.canSend(WorldInfoQueryPayload.CHANNEL_ID)) {
+            ClientPlayNetworking.send(new WorldInfoQueryPayload(ExternalWorldIdCodec.WORLDINFO_QUERY_PACKET));
+        }
+    }
+
+    private List<GraffitiProtocol.ChunkFingerprint> pollFingerprintBatch() {
+        int limit = config.getMaxFingerprintsPerMessage();
+        List<GraffitiProtocol.ChunkFingerprint> batch = new ArrayList<>(Math.min(limit, pendingFingerprints.size()));
+        while (batch.size() < limit && !pendingFingerprints.isEmpty()) {
+            batch.add(pendingFingerprints.pollFirst());
+        }
+        return batch;
+    }
+
+    private boolean shouldUpdateSubscription(ChunkPos current) {
+        if (lastSubscribedCenter == null) {
+            return true;
+        }
+        int dx = Math.abs(current.x() - lastSubscribedCenter.x());
+        int dz = Math.abs(current.z() - lastSubscribedCenter.z());
+        return dx >= SUBSCRIBE_MOVE_THRESHOLD_CHUNKS || dz >= SUBSCRIBE_MOVE_THRESHOLD_CHUNKS;
+    }
+
+    private void resetLevelState() {
+        activeLevel = null;
+        currentDimId = "";
+        currentDimTypeId = "";
+        currentBiomeZoomSeed = 0L;
+        currentExternalWorldId = "";
+        currentExternalWorldSource = "";
+        currentExternalSourcePriority = 0;
+        worldContextPending = false;
+        worldContextSentForLevel = false;
+        worldContextReadyAtMs = 0L;
+        fingerprintCooldownUntilMs = 0L;
+        seenChunkKeys.clear();
+        pendingFingerprints.clear();
+        recentFingerprints.clear();
+        chunksScanned = 0;
+        significantChunksFound = 0;
+        fingerprintsSent = 0;
+        latestContextAck = null;
+        lastServerError = "";
+        lastSubscribedCenter = null;
+        worldStore.clearAll();
+        triggerRenderResetHooks();
+    }
+
+    private void triggerRenderResetHooks() {
+        for (Runnable hook : renderResetHooks) {
+            try {
+                hook.run();
+            } catch (Exception e) {
+                LOGGER.warn("Error resetting render state: {}", e.getMessage());
+            }
+        }
+    }
+
+    // --- Колбэки GraffitiWsClient.Listener (вызываются из потока WebSocket) ---
+
+    @Override
+    public void onAuthenticated(UUID uuid, String username, long expiresAtUnixMs, long maxValidUntilUnixMs, boolean isAdmin) {
+        Minecraft.getInstance().execute(() -> {
+            lastServerError = "";
+            adminRole = isAdmin;
+            reconnectAttemptCount = 0;
+            nextReconnectAtMs = 0L;
+            if (syncEnabled && activeLevel != null) {
+                worldContextPending = true;
+                worldContextReadyAtMs = System.currentTimeMillis();
+            }
+        });
+    }
+
+    @Override
+    public void onRoleUpdated(boolean isAdmin) {
+        Minecraft.getInstance().execute(() -> {
+            adminRole = isAdmin;
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player != null) {
+                Component msg = isAdmin
+                        ? Component.translatable("graffiti.chat.admin_granted").withStyle(ChatFormatting.GREEN)
+                        : Component.translatable("graffiti.chat.admin_revoked").withStyle(ChatFormatting.YELLOW);
+                mc.player.sendSystemMessage(msg);
+            }
+        });
+    }
+
+    @Override
+    public void onContextAck(GraffitiProtocol.ContextAck ack) {
+        Minecraft.getInstance().execute(() -> {
+            GraffitiProtocol.ContextAck prev = latestContextAck;
+            latestContextAck = ack;
+            lastServerError = "";
+            if (prev == null || prev.backendId() != ack.backendId() || !Objects.equals(prev.dimId(), ack.dimId())) {
+                lastSubscribedCenter = null;
+                worldStore.clearServerAndPending();
+                triggerRenderResetHooks();
+                LOGGER.info("Context resolved: server='{}' (#{}), backend='{}' (#{}), dim='{}', method={}",
+                        ack.serverName(), ack.serverId(), ack.backendName(), ack.backendId(), ack.dimId(), ack.method());
+            }
+        });
+    }
+
+    @Override
+    public void onServerError(int requestId, int code, String message) {
+        Minecraft.getInstance().execute(() -> {
+            if (requestId > 0) {
+                worldStore.removePendingUpload(requestId);
+            }
+            lastServerError = "[" + code + "] " + message;
+            // Код 6 (ErrRateLimited) на фоновые отпечатки/контекст обрабатываем тихим cooldown без спама в чат.
+            if (code == 6 && (message.contains("fingerprint") || message.contains("WorldContext"))) {
+                fingerprintCooldownUntilMs = System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS;
+                LOGGER.debug("Server rate-limited background sync [{}]: {}", code, message);
+                return;
+            }
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player != null) {
+                mc.player.sendSystemMessage(Component.translatable("graffiti.chat.server_error", code, message)
+                        .withStyle(ChatFormatting.RED));
+            }
+        });
+    }
+
+    @Override
+    public void onDisconnected(String reason) {
+        Minecraft.getInstance().execute(() -> {
+            latestContextAck = null;
+            lastSubscribedCenter = null;
+            adminRole = false;
+            worldStore.clearServerAndPending();
+            if (syncEnabled && activeLevel != null && wsClient.isAutoReconnectEligible()) {
+                scheduleNextReconnect(System.currentTimeMillis());
+            }
+        });
+    }
+
+    @Override
+    public void onCreateAck(int requestId, GraffitiProtocol.CreateAck ack) {
+        Minecraft.getInstance().execute(() -> {
+            worldStore.markUploadAcked(requestId, ack.seq());
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player != null) {
+                mc.player.sendSystemMessage(Component.translatable("graffiti.chat.published", ack.drawingId())
+                        .withStyle(ChatFormatting.GREEN));
+            }
+        });
+    }
+
+    @Override
+    public void onSnapshot(GraffitiProtocol.SnapshotBatch batch) {
+        Minecraft.getInstance().execute(() -> worldStore.applySnapshotBatch(batch));
+    }
+
+    @Override
+    public void onUpdatePush(List<GraffitiProtocol.WireLayer> layers) {
+        Minecraft.getInstance().execute(() -> worldStore.applyUpdatePush(layers));
+    }
+
+    @Override
+    public void onDeleteAck(int requestId, long drawingId) {
+        Minecraft.getInstance().execute(() -> {
+            worldStore.removeServerDrawing(drawingId);
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player != null) {
+                mc.player.sendSystemMessage(Component.translatable("graffiti.chat.deleted", drawingId)
+                        .withStyle(ChatFormatting.GREEN));
+            }
+        });
+    }
+
+    @Override
+    public void onDeletePush(long drawingId) {
+        Minecraft.getInstance().execute(() -> worldStore.removeServerDrawing(drawingId));
+    }
+}

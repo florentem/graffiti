@@ -1,0 +1,825 @@
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+var (
+	ErrBackendNotFound      = errors.New("backend not found")
+	ErrBackendMergeSame     = errors.New("cannot merge a backend into itself")
+	ErrBackendDiffServers   = errors.New("backends belong to different logical servers")
+)
+
+// ChunkFingerprint хранит отпечаток одного чанка (алгоритм Bobby).
+type ChunkFingerprint struct {
+	ChunkX int32
+	ChunkZ int32
+	Hash   int64
+}
+
+// WorldContextRequest описывает входные данные клиента для определения бэкенда и измерения.
+type WorldContextRequest struct {
+	ServerName        string
+	DimensionID       string
+	DimensionTypeID   string
+	BiomeZoomSeed     int64
+	ExternalWorldID   string
+	ViaLogin          bool
+	PreviousBackendID int64
+	Fingerprints      []ChunkFingerprint
+	MatchThreshold    int
+	MismatchThreshold int
+}
+
+// WorldContextResult содержит определённый сервером контекст мира.
+type WorldContextResult struct {
+	ServerID         int64
+	ServerName       string
+	BackendID        int64
+	BackendName      string
+	DimensionID      string
+	ResolutionMethod string
+}
+
+// BackendSummary описывает бэкенд для консольной команды backend list.
+type BackendSummary struct {
+	ID               int64
+	ServerID         int64
+	ServerName       string
+	Name             string
+	BiomeZoomSeed    int64
+	DrawingsCount    int64
+	FingerprintsCount int64
+	CreatedAt        int64
+}
+
+// FingerprintCheckResult возвращает итог догруженных отпечатков чанков.
+type FingerprintCheckResult struct {
+	BackendID        int64
+	BackendName      string
+	Rebound          bool
+	ResolutionMethod string
+	AddedCount       int
+}
+
+type backendRow struct {
+	id            int64
+	name          string
+	biomeZoomSeed int64
+}
+
+// ResolveWorldContext определяет (server_id, backend_id, dimension_id) с учётом externalWorldId,
+// biomeZoomSeed и отпечатков чанков (вариант Б с отступлением от Bobby).
+func (s *Store) ResolveWorldContext(ctx context.Context, req WorldContextRequest) (WorldContextResult, error) {
+	if strings.TrimSpace(req.ServerName) == "" {
+		return WorldContextResult{}, errors.New("empty server name")
+	}
+	if strings.TrimSpace(req.DimensionID) == "" {
+		return WorldContextResult{}, errors.New("empty dimension_id")
+	}
+
+	validFPs := filterValidFingerprints(req.Fingerprints)
+	now := time.Now().UnixMilli()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return WorldContextResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	serverID, err := ensureServerTx(ctx, tx, req.ServerName, now)
+	if err != nil {
+		return WorldContextResult{}, err
+	}
+
+	var backendID int64
+	var backendName string
+	var method string
+
+	if req.ExternalWorldID != "" {
+		backendID, backendName, method, err = resolveByExternalIDTx(
+			ctx, tx, serverID, req, validFPs, now,
+		)
+		if err != nil {
+			return WorldContextResult{}, err
+		}
+	} else {
+		backendID, backendName, method, err = resolveBySeedAndFingerprintsTx(
+			ctx, tx, serverID, req, validFPs, now,
+		)
+		if err != nil {
+			return WorldContextResult{}, err
+		}
+	}
+
+	if err := insertFingerprintsTx(ctx, tx, backendID, req.DimensionID, validFPs, now); err != nil {
+		return WorldContextResult{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return WorldContextResult{}, err
+	}
+
+	return WorldContextResult{
+		ServerID:         serverID,
+		ServerName:       req.ServerName,
+		BackendID:        backendID,
+		BackendName:      backendName,
+		DimensionID:      req.DimensionID,
+		ResolutionMethod: method,
+	}, nil
+}
+
+// RecordFingerprints сохраняет новые отпечатки чанков и при конфликте (выше порога)
+// переключает клиента на другой совместимый или новый бэкенд.
+func (s *Store) RecordFingerprints(
+	ctx context.Context,
+	serverID int64,
+	backendID int64,
+	dimensionID string,
+	biomeZoomSeed int64,
+	fps []ChunkFingerprint,
+	seenMatch int,
+	seenMismatch int,
+	matchThreshold int,
+	mismatchThreshold int,
+) (FingerprintCheckResult, int, int, error) {
+	validFPs := filterValidFingerprints(fps)
+	if len(validFPs) == 0 {
+		return FingerprintCheckResult{BackendID: backendID}, seenMatch, seenMismatch, nil
+	}
+
+	now := time.Now().UnixMilli()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return FingerprintCheckResult{}, seenMatch, seenMismatch, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	m, mm, err := compareFingerprintsTx(ctx, tx, backendID, dimensionID, validFPs)
+	if err != nil {
+		return FingerprintCheckResult{}, seenMatch, seenMismatch, err
+	}
+	totalMatch := seenMatch + m
+	totalMismatch := seenMismatch + mm
+
+	// Проверяем, не разошлись ли чанки с текущим предварительно выбранным бэкендом.
+	if totalMismatch-totalMatch*2 > mismatchThreshold {
+		candidates, err := listBackendsBySeedTx(ctx, tx, serverID, biomeZoomSeed)
+		if err != nil {
+			return FingerprintCheckResult{}, seenMatch, seenMismatch, err
+		}
+
+		var chosen *backendRow
+		chosenScore := -1 << 30
+		for i := range candidates {
+			cand := &candidates[i]
+			if cand.id == backendID {
+				continue
+			}
+			nonMatch, err := isNonMatchingTx(ctx, tx, backendID, cand.id)
+			if err != nil {
+				return FingerprintCheckResult{}, seenMatch, seenMismatch, err
+			}
+			if nonMatch {
+				continue
+			}
+			cm, cmm, err := compareFingerprintsTx(ctx, tx, cand.id, dimensionID, validFPs)
+			if err != nil {
+				return FingerprintCheckResult{}, seenMatch, seenMismatch, err
+			}
+			if cmm-cm*2 > mismatchThreshold {
+				continue
+			}
+			score := cm - cmm*2
+			if score > matchThreshold && score > chosenScore {
+				chosen = cand
+				chosenScore = score
+			}
+		}
+
+		var newID int64
+		var newName string
+		var method string
+		if chosen != nil {
+			newID = chosen.id
+			newName = chosen.name
+			method = "fingerprint_rebind"
+		} else {
+			newID, newName, err = createBackendTx(ctx, tx, serverID, biomeZoomSeed, now)
+			if err != nil {
+				return FingerprintCheckResult{}, seenMatch, seenMismatch, err
+			}
+			method = "fingerprint_split"
+		}
+		if err := markNonMatchingTx(ctx, tx, backendID, newID); err != nil {
+			return FingerprintCheckResult{}, seenMatch, seenMismatch, err
+		}
+		if err := insertFingerprintsTx(ctx, tx, newID, dimensionID, validFPs, now); err != nil {
+			return FingerprintCheckResult{}, seenMatch, seenMismatch, err
+		}
+		if err := tx.Commit(); err != nil {
+			return FingerprintCheckResult{}, seenMatch, seenMismatch, err
+		}
+		return FingerprintCheckResult{
+			BackendID:        newID,
+			BackendName:      newName,
+			Rebound:          true,
+			ResolutionMethod: method,
+			AddedCount:       len(validFPs),
+		}, 0, 0, nil
+	}
+
+	if err := insertFingerprintsTx(ctx, tx, backendID, dimensionID, validFPs, now); err != nil {
+		return FingerprintCheckResult{}, seenMatch, seenMismatch, err
+	}
+	if err := tx.Commit(); err != nil {
+		return FingerprintCheckResult{}, seenMatch, seenMismatch, err
+	}
+
+	return FingerprintCheckResult{
+		BackendID:  backendID,
+		AddedCount: len(validFPs),
+	}, totalMatch, totalMismatch, nil
+}
+
+// ListBackends возвращает список бэкендов (опционально с фильтром по логическому серверу).
+func (s *Store) ListBackends(ctx context.Context, serverName string) ([]BackendSummary, error) {
+	query := `
+SELECT
+	b.id, b.server_id, s.name, b.name, b.biome_zoom_seed, b.created_at,
+	(SELECT COUNT(*) FROM drawings d WHERE d.backend_id = b.id AND d.deleted_at IS NULL) AS drawings_cnt,
+	(SELECT COUNT(*) FROM backend_fingerprints fp WHERE fp.backend_id = b.id) AS fp_cnt
+FROM backends b
+INNER JOIN servers s ON s.id = b.server_id
+`
+	var args []any
+	if strings.TrimSpace(serverName) != "" {
+		query += ` WHERE s.name = ? `
+		args = append(args, strings.TrimSpace(serverName))
+	}
+	query += ` ORDER BY s.name ASC, b.id ASC`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []BackendSummary
+	for rows.Next() {
+		var item BackendSummary
+		if err := rows.Scan(
+			&item.ID, &item.ServerID, &item.ServerName, &item.Name,
+			&item.BiomeZoomSeed, &item.CreatedAt, &item.DrawingsCount, &item.FingerprintsCount,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// RenameBackend задаёт человекочитаемое имя бэкенду.
+func (s *Store) RenameBackend(ctx context.Context, id int64, newName string) error {
+	clean := strings.TrimSpace(newName)
+	if clean == "" {
+		return errors.New("backend name cannot be empty")
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE backends SET name = ? WHERE id = ?`, clean, id)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrBackendNotFound
+	}
+	return nil
+}
+
+// MergeBackends объединяет sourceID в targetID в одной транзакции (перенося рисунки, привязки и отпечатки).
+func (s *Store) MergeBackends(ctx context.Context, sourceID, targetID int64) (int64, error) {
+	if sourceID == targetID {
+		return 0, ErrBackendMergeSame
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var srcServerID, dstServerID int64
+	if err := tx.QueryRowContext(ctx, `SELECT server_id FROM backends WHERE id = ?`, sourceID).Scan(&srcServerID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, fmt.Errorf("%w: %d", ErrBackendNotFound, sourceID)
+		}
+		return 0, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT server_id FROM backends WHERE id = ?`, targetID).Scan(&dstServerID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, fmt.Errorf("%w: %d", ErrBackendNotFound, targetID)
+		}
+		return 0, err
+	}
+	if srcServerID != dstServerID {
+		return 0, ErrBackendDiffServers
+	}
+
+	// Перенумеровываем seq рисунков source по измерениям, чтобы не нарушить уникальный индекс в target.
+	dimRows, err := tx.QueryContext(ctx,
+		`SELECT DISTINCT dimension_id FROM drawings WHERE backend_id = ?`, sourceID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	var dims []string
+	for dimRows.Next() {
+		var d string
+		if err := dimRows.Scan(&d); err != nil {
+			_ = dimRows.Close()
+			return 0, err
+		}
+		dims = append(dims, d)
+	}
+	if err := dimRows.Err(); err != nil {
+		_ = dimRows.Close()
+		return 0, err
+	}
+	_ = dimRows.Close()
+
+	var movedDrawings int64
+	for _, dim := range dims {
+		var maxSeq int64
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COALESCE(MAX(seq), 0) FROM drawings WHERE server_id = ? AND backend_id = ? AND dimension_id = ?`,
+			dstServerID, targetID, dim,
+		).Scan(&maxSeq); err != nil {
+			return 0, err
+		}
+
+		// Собираем ID в порядке seq, затем переносим в target с новым seq.
+		dRows, err := tx.QueryContext(ctx,
+			`SELECT id FROM drawings WHERE backend_id = ? AND dimension_id = ? ORDER BY seq ASC`,
+			sourceID, dim,
+		)
+		if err != nil {
+			return 0, err
+		}
+		var drawingIDs []int64
+		for dRows.Next() {
+			var did int64
+			if err := dRows.Scan(&did); err != nil {
+				_ = dRows.Close()
+				return 0, err
+			}
+			drawingIDs = append(drawingIDs, did)
+		}
+		if err := dRows.Err(); err != nil {
+			_ = dRows.Close()
+			return 0, err
+		}
+		_ = dRows.Close()
+
+		for _, did := range drawingIDs {
+			maxSeq++
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE drawings SET backend_id = ?, seq = ? WHERE id = ?`,
+				targetID, maxSeq, did,
+			); err != nil {
+				return 0, err
+			}
+			movedDrawings++
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE backend_external_bindings SET backend_id = ? WHERE backend_id = ?`,
+		targetID, sourceID,
+	); err != nil {
+		return 0, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO backend_fingerprints(backend_id, dimension_id, chunk_x, chunk_z, fingerprint, updated_at)
+		SELECT ?, dimension_id, chunk_x, chunk_z, fingerprint, updated_at
+		FROM backend_fingerprints WHERE backend_id = ?
+	`, targetID, sourceID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM backend_fingerprints WHERE backend_id = ?`, sourceID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM backend_non_matching WHERE backend_a = ? OR backend_b = ?`, sourceID, sourceID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM backends WHERE id = ?`, sourceID); err != nil {
+		return 0, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return movedDrawings, nil
+}
+
+// GetBackendName возвращает актуальное имя бэкенда.
+func (s *Store) GetBackendName(ctx context.Context, backendID int64) (string, error) {
+	var name string
+	err := s.db.QueryRowContext(ctx, `SELECT name FROM backends WHERE id = ?`, backendID).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrBackendNotFound
+	}
+	return name, err
+}
+
+func resolveByExternalIDTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	serverID int64,
+	req WorldContextRequest,
+	validFPs []ChunkFingerprint,
+	now int64,
+) (int64, string, string, error) {
+	// 1. Точное совпадение (server_id, external_world_id, dimension_id).
+	var backendID int64
+	var backendName string
+	err := tx.QueryRowContext(ctx, `
+		SELECT b.id, b.name
+		FROM backend_external_bindings eb
+		INNER JOIN backends b ON b.id = eb.backend_id
+		WHERE eb.server_id = ? AND eb.external_world_id = ? AND eb.dimension_id = ?
+	`, serverID, req.ExternalWorldID, req.DimensionID).Scan(&backendID, &backendName)
+	if err == nil {
+		return backendID, backendName, "external_id_exact", nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, "", "", err
+	}
+
+	// 2. Тот же external_world_id уже привязан к другому измерению бэкенда (MapModCompanion preferDefaultWorld=true).
+	var sharedBackendID int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT backend_id
+		FROM backend_external_bindings
+		WHERE server_id = ? AND external_world_id = ?
+		LIMIT 1
+	`, serverID, req.ExternalWorldID).Scan(&sharedBackendID)
+	if err == nil {
+		occupied, err := isDimensionBoundToOtherExtIDTx(ctx, tx, serverID, sharedBackendID, req.DimensionID, req.ExternalWorldID)
+		if err != nil {
+			return 0, "", "", err
+		}
+		if !occupied {
+			if err := upsertExtBindingTx(ctx, tx, serverID, req.ExternalWorldID, req.DimensionID, sharedBackendID, req.BiomeZoomSeed, now); err != nil {
+				return 0, "", "", err
+			}
+			bName, err := getBackendNameTx(ctx, tx, sharedBackendID)
+			if err != nil {
+				return 0, "", "", err
+			}
+			return sharedBackendID, bName, "external_id_shared_backend", nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return 0, "", "", err
+	}
+
+	// 3. Внешний ID новый (например preferDefaultWorld=false на Paper или Multiverse):
+	// проверяем переход по Respawn в рамках одного бэкенда или однозначное совпадение по сиду при свободном слоте измерения.
+	if !req.ViaLogin && req.PreviousBackendID != 0 {
+		var prevServerID, prevSeed int64
+		var prevName string
+		err := tx.QueryRowContext(ctx,
+			`SELECT server_id, biome_zoom_seed, name FROM backends WHERE id = ?`,
+			req.PreviousBackendID,
+		).Scan(&prevServerID, &prevSeed, &prevName)
+		if err == nil && prevServerID == serverID && prevSeed == req.BiomeZoomSeed {
+			occupied, err := isDimensionBoundToOtherExtIDTx(ctx, tx, serverID, req.PreviousBackendID, req.DimensionID, req.ExternalWorldID)
+			if err != nil {
+				return 0, "", "", err
+			}
+			if !occupied {
+				m, mm, err := compareFingerprintsTx(ctx, tx, req.PreviousBackendID, req.DimensionID, validFPs)
+				if err != nil {
+					return 0, "", "", err
+				}
+				if mm-m*2 <= req.MismatchThreshold {
+					if err := upsertExtBindingTx(ctx, tx, serverID, req.ExternalWorldID, req.DimensionID, req.PreviousBackendID, req.BiomeZoomSeed, now); err != nil {
+						return 0, "", "", err
+					}
+					return req.PreviousBackendID, prevName, "external_id_dimension_attach", nil
+				}
+			}
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, "", "", err
+		}
+	}
+
+	candidates, err := listBackendsBySeedTx(ctx, tx, serverID, req.BiomeZoomSeed)
+	if err != nil {
+		return 0, "", "", err
+	}
+
+	// Если по отпечаткам чанков есть уверенное совпадение с существующим бэкендом того же seed,
+	// привязываем новый externalWorldId как алиас (например worldinfo vs xaero на одном сервере).
+	if len(validFPs) > 0 {
+		var bestAlias *backendRow
+		bestAliasScore := -1 << 30
+		for i := range candidates {
+			c := &candidates[i]
+			m, mm, err := compareFingerprintsTx(ctx, tx, c.id, req.DimensionID, validFPs)
+			if err != nil {
+				return 0, "", "", err
+			}
+			if mm-m*2 > req.MismatchThreshold {
+				continue
+			}
+			score := m - mm*2
+			if score > req.MatchThreshold && score > bestAliasScore {
+				bestAlias = c
+				bestAliasScore = score
+			}
+		}
+		if bestAlias != nil {
+			if err := upsertExtBindingTx(ctx, tx, serverID, req.ExternalWorldID, req.DimensionID, bestAlias.id, req.BiomeZoomSeed, now); err != nil {
+				return 0, "", "", err
+			}
+			return bestAlias.id, bestAlias.name, "external_id_seed_chunk_alias", nil
+		}
+	}
+
+	var freeCandidates []backendRow
+	for _, c := range candidates {
+		occupied, err := isDimensionBoundToOtherExtIDTx(ctx, tx, serverID, c.id, req.DimensionID, req.ExternalWorldID)
+		if err != nil {
+			return 0, "", "", err
+		}
+		if occupied {
+			continue
+		}
+		m, mm, err := compareFingerprintsTx(ctx, tx, c.id, req.DimensionID, validFPs)
+		if err != nil {
+			return 0, "", "", err
+		}
+		if mm-m*2 <= req.MismatchThreshold {
+			freeCandidates = append(freeCandidates, c)
+		}
+	}
+	if len(freeCandidates) == 1 {
+		c := freeCandidates[0]
+		if err := upsertExtBindingTx(ctx, tx, serverID, req.ExternalWorldID, req.DimensionID, c.id, req.BiomeZoomSeed, now); err != nil {
+			return 0, "", "", err
+		}
+		return c.id, c.name, "external_id_unique_seed_attach", nil
+	}
+
+	newID, newName, err := createBackendTx(ctx, tx, serverID, req.BiomeZoomSeed, now)
+	if err != nil {
+		return 0, "", "", err
+	}
+	if err := upsertExtBindingTx(ctx, tx, serverID, req.ExternalWorldID, req.DimensionID, newID, req.BiomeZoomSeed, now); err != nil {
+		return 0, "", "", err
+	}
+	return newID, newName, "external_id_new", nil
+}
+
+func resolveBySeedAndFingerprintsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	serverID int64,
+	req WorldContextRequest,
+	validFPs []ChunkFingerprint,
+	now int64,
+) (int64, string, string, error) {
+	candidates, err := listBackendsBySeedTx(ctx, tx, serverID, req.BiomeZoomSeed)
+	if err != nil {
+		return 0, "", "", err
+	}
+	if len(candidates) == 0 {
+		newID, newName, err := createBackendTx(ctx, tx, serverID, req.BiomeZoomSeed, now)
+		if err != nil {
+			return 0, "", "", err
+		}
+		return newID, newName, "seed_new", nil
+	}
+
+	var bestStrong *backendRow
+	bestStrongScore := -1 << 30
+	var bestGreedy *backendRow
+	bestGreedyScore := -1 << 30
+
+	for i := range candidates {
+		c := &candidates[i]
+		m, mm, err := compareFingerprintsTx(ctx, tx, c.id, req.DimensionID, validFPs)
+		if err != nil {
+			return 0, "", "", err
+		}
+		if mm-m*2 > req.MismatchThreshold {
+			continue
+		}
+		score := m - mm*2
+		if score > req.MatchThreshold && score > bestStrongScore {
+			bestStrong = c
+			bestStrongScore = score
+		}
+		if score > bestGreedyScore {
+			bestGreedy = c
+			bestGreedyScore = score
+		} else if score == bestGreedyScore && !req.ViaLogin && req.PreviousBackendID != 0 && c.id == req.PreviousBackendID {
+			bestGreedy = c
+		}
+	}
+
+	if bestStrong != nil {
+		return bestStrong.id, bestStrong.name, "fingerprint_match", nil
+	}
+	if bestGreedy != nil {
+		return bestGreedy.id, bestGreedy.name, "seed_match", nil
+	}
+
+	newID, newName, err := createBackendTx(ctx, tx, serverID, req.BiomeZoomSeed, now)
+	if err != nil {
+		return 0, "", "", err
+	}
+	return newID, newName, "seed_split_conflict", nil
+}
+
+func ensureServerTx(ctx context.Context, tx *sql.Tx, serverName string, now int64) (int64, error) {
+	if _, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO servers(name, created_at) VALUES (?, ?)`,
+		serverName, now,
+	); err != nil {
+		return 0, err
+	}
+	var id int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM servers WHERE name = ?`, serverName).Scan(&id); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+func createBackendTx(ctx context.Context, tx *sql.Tx, serverID, biomeZoomSeed, now int64) (int64, string, error) {
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO backends(server_id, name, biome_zoom_seed, created_at) VALUES (?, '', ?, ?)`,
+		serverID, biomeZoomSeed, now,
+	)
+	if err != nil {
+		return 0, "", err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, "", err
+	}
+	name := fmt.Sprintf("backend-%d", id)
+	if _, err := tx.ExecContext(ctx, `UPDATE backends SET name = ? WHERE id = ?`, name, id); err != nil {
+		return 0, "", err
+	}
+	return id, name, nil
+}
+
+func getBackendNameTx(ctx context.Context, tx *sql.Tx, backendID int64) (string, error) {
+	var name string
+	err := tx.QueryRowContext(ctx, `SELECT name FROM backends WHERE id = ?`, backendID).Scan(&name)
+	return name, err
+}
+
+func listBackendsBySeedTx(ctx context.Context, tx *sql.Tx, serverID, biomeZoomSeed int64) ([]backendRow, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, name, biome_zoom_seed FROM backends WHERE server_id = ? AND biome_zoom_seed = ? ORDER BY id ASC`,
+		serverID, biomeZoomSeed,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []backendRow
+	for rows.Next() {
+		var r backendRow
+		if err := rows.Scan(&r.id, &r.name, &r.biomeZoomSeed); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func isDimensionBoundToOtherExtIDTx(ctx context.Context, tx *sql.Tx, serverID, backendID int64, dimensionID, extID string) (bool, error) {
+	var count int
+	err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM backend_external_bindings
+		WHERE server_id = ? AND backend_id = ? AND dimension_id = ? AND external_world_id != ?
+	`, serverID, backendID, dimensionID, extID).Scan(&count)
+	return count > 0, err
+}
+
+func upsertExtBindingTx(ctx context.Context, tx *sql.Tx, serverID int64, extID, dimensionID string, backendID, biomeZoomSeed, now int64) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO backend_external_bindings(server_id, external_world_id, dimension_id, backend_id, biome_zoom_seed, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(server_id, external_world_id, dimension_id) DO UPDATE SET
+			backend_id = excluded.backend_id,
+			biome_zoom_seed = excluded.biome_zoom_seed,
+			updated_at = excluded.updated_at
+	`, serverID, extID, dimensionID, backendID, biomeZoomSeed, now)
+	return err
+}
+
+func compareFingerprintsTx(ctx context.Context, tx *sql.Tx, backendID int64, dimensionID string, fps []ChunkFingerprint) (matching int, mismatching int, err error) {
+	if len(fps) == 0 {
+		return 0, 0, nil
+	}
+	stmt, err := tx.PrepareContext(ctx, `
+		SELECT fingerprint
+		FROM backend_fingerprints
+		WHERE backend_id = ? AND dimension_id = ? AND chunk_x = ? AND chunk_z = ?
+	`)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, fp := range fps {
+		var stored int64
+		scanErr := stmt.QueryRowContext(ctx, backendID, dimensionID, fp.ChunkX, fp.ChunkZ).Scan(&stored)
+		if errors.Is(scanErr, sql.ErrNoRows) {
+			continue
+		}
+		if scanErr != nil {
+			return 0, 0, scanErr
+		}
+		if stored == fp.Hash {
+			matching++
+		} else {
+			mismatching++
+		}
+	}
+	return matching, mismatching, nil
+}
+
+func insertFingerprintsTx(ctx context.Context, tx *sql.Tx, backendID int64, dimensionID string, fps []ChunkFingerprint, now int64) error {
+	if len(fps) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT OR IGNORE INTO backend_fingerprints(backend_id, dimension_id, chunk_x, chunk_z, fingerprint, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, fp := range fps {
+		if _, err := stmt.ExecContext(ctx, backendID, dimensionID, fp.ChunkX, fp.ChunkZ, fp.Hash, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isNonMatchingTx(ctx context.Context, tx *sql.Tx, a, b int64) (bool, error) {
+	if a > b {
+		a, b = b, a
+	}
+	var cnt int
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM backend_non_matching WHERE backend_a = ? AND backend_b = ?`, a, b).Scan(&cnt)
+	return cnt > 0, err
+}
+
+func markNonMatchingTx(ctx context.Context, tx *sql.Tx, a, b int64) error {
+	if a == b {
+		return nil
+	}
+	if a > b {
+		a, b = b, a
+	}
+	_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO backend_non_matching(backend_a, backend_b) VALUES (?, ?)`, a, b)
+	return err
+}
+
+func filterValidFingerprints(fps []ChunkFingerprint) []ChunkFingerprint {
+	out := make([]ChunkFingerprint, 0, len(fps))
+	seen := make(map[int64]struct{}, len(fps))
+	for _, fp := range fps {
+		// 0 (неизвестно) и 1 (low-entropy) зарезервированы по логике Bobby.
+		if fp.Hash == 0 || fp.Hash == 1 {
+			continue
+		}
+		key := (int64(fp.ChunkX) << 32) | int64(uint32(fp.ChunkZ))
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, fp)
+	}
+	return out
+}

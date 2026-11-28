@@ -1,0 +1,209 @@
+package protocol
+
+import "graffiti-server/internal/storage"
+
+const (
+	// ProtocolVersion — текущая версия бинарного протокола клиент <-> сервер.
+	ProtocolVersion uint16 = 2
+
+	// HeaderSize — размер фиксированного заголовка фрейма (version u16 + type u8 + flags u8 + reqID u32).
+	HeaderSize = 8
+)
+
+// Типы сообщений протокола.
+const (
+	MsgHello             uint8 = 1
+	MsgAuthChallenge     uint8 = 2
+	MsgAuth              uint8 = 3
+	MsgAuthAck           uint8 = 4
+	MsgWorldContext      uint8 = 5
+	MsgChunkFingerprints uint8 = 6
+	MsgContextAck        uint8 = 7
+	MsgSubscribe         uint8 = 8
+	MsgSnapshot          uint8 = 9
+	MsgCreate            uint8 = 10
+	MsgCreateAck         uint8 = 11
+	MsgUpdatePush        uint8 = 12
+	MsgPing              uint8 = 13
+	MsgPong              uint8 = 14
+	MsgRoleUpdate        uint8 = 15
+	MsgDelete            uint8 = 16
+	MsgDeleteAck         uint8 = 17
+	MsgDeletePush        uint8 = 18
+	MsgError             uint8 = 255
+)
+
+// Режимы аутентификации в MsgAuth.
+const (
+	AuthModeMojang uint8 = 0
+	AuthModeToken  uint8 = 1
+)
+
+// Коды ошибок в MsgError.
+const (
+	ErrBadProtocol    uint16 = 1
+	ErrUnauthorized   uint16 = 2
+	ErrNotWhitelisted uint16 = 3
+	ErrUnknownServer  uint16 = 4
+	ErrNoWorldContext uint16 = 5
+	ErrRateLimited    uint16 = 6
+	ErrLimitExceeded  uint16 = 7
+	ErrInvalidPayload uint16 = 8
+	ErrInternal       uint16 = 9
+	ErrForbidden      uint16 = 10
+	ErrNotFound       uint16 = 11
+)
+
+// Frame представляет разобранный фрейм бинарного протокола.
+type Frame struct {
+	Version   uint16
+	Type      uint8
+	Flags     uint8
+	RequestID uint32
+	Payload   []byte
+}
+
+// HelloMsg отправляется клиентом при рукопожатии.
+type HelloMsg struct {
+	ClientModVersion string
+}
+
+// AuthChallengeMsg отправляется сервером со случайным serverId для Mojang joinServer.
+type AuthChallengeMsg struct {
+	ServerID           string
+	ChallengeExpiresAt int64
+}
+
+// AuthMsg отправляется клиентом для подтверждения личности через Mojang или токен сессии.
+type AuthMsg struct {
+	Mode         uint8
+	Username     string
+	UUID         [16]byte
+	SessionToken string
+}
+
+// AuthAckMsg подтверждает успешную авторизацию и выдаёт токен сессии.
+type AuthAckMsg struct {
+	UUID          [16]byte
+	Username      string
+	SessionToken  string
+	ExpiresAt     int64
+	MaxValidUntil int64
+	IsAdmin       bool
+}
+
+// RoleUpdateMsg уведомляет активного клиента об изменении прав администратора.
+type RoleUpdateMsg struct {
+	IsAdmin bool
+}
+
+// WorldContextMsg передаёт контекст мира и начальные отпечатки чанков.
+type WorldContextMsg struct {
+	RawAddress      string
+	DimensionID     string
+	DimensionTypeID string
+	BiomeZoomSeed   int64
+	ExternalWorldID string
+	ViaLogin        bool
+	Fingerprints    []storage.ChunkFingerprint
+}
+
+// ChunkFingerprintsMsg передаёт дополнительный пакет отпечатков загруженных чанков.
+type ChunkFingerprintsMsg struct {
+	DimensionID  string
+	Fingerprints []storage.ChunkFingerprint
+}
+
+// ContextAckMsg сообщает клиенту определённые сервером backendId и dimensionId.
+type ContextAckMsg struct {
+	ServerID         int64
+	ServerName       string
+	BackendID        int64
+	BackendName      string
+	DimensionID      string
+	ResolutionMethod string
+}
+
+// SubscribeMsg задаёт прямоугольник чанков вокруг игрока для подписки.
+type SubscribeMsg struct {
+	MinChunkX int32
+	MaxChunkX int32
+	MinChunkZ int32
+	MaxChunkZ int32
+}
+
+// WireLayer описывает слой в Snapshot и UpdatePush (включая drawing_id, автора и геометрию квада модели).
+type WireLayer struct {
+	DrawingID   int64
+	Seq         int64
+	AuthorUUID  [16]byte
+	AuthorName  string
+	CreatedAt   int64
+	BlockX      int32
+	BlockY      int32
+	BlockZ      int32
+	SurfaceID   uint16
+	Face        uint8
+	QuadVerts   [storage.QuadVertsSize]byte
+	TexelFormat uint8
+	Width       uint16
+	Height      uint16
+	BlockHash   int64
+	Texels      []byte
+}
+
+// SnapshotMsg передаёт пакет слоёв в подписанной области.
+type SnapshotMsg struct {
+	BatchIndex uint16
+	BatchTotal uint16
+	Layers     []WireLayer
+}
+
+// CreateMsg отправляет новый рисунок (набор слоёв) на сервер.
+type CreateMsg struct {
+	Layers []storage.LayerInput
+}
+
+// CreateAckMsg подтверждает сохранение рисунка на сервере.
+type CreateAckMsg struct {
+	DrawingID int64
+	Seq       int64
+	CreatedAt int64
+}
+
+// UpdatePushMsg рассылает новый рисунок подписанным клиентам.
+type UpdatePushMsg struct {
+	Layers []WireLayer
+}
+
+// DeleteMsg запрашивает удаление рисунка целиком по его drawingId (только администратор).
+type DeleteMsg struct {
+	DrawingID int64
+}
+
+// DeleteAckMsg подтверждает удаление рисунка инициатору.
+type DeleteAckMsg struct {
+	DrawingID int64
+}
+
+// DeletePushMsg уведомляет клиентов активного мира об удалении рисунка.
+type DeletePushMsg struct {
+	DrawingID int64
+}
+
+// PingMsg и PongMsg поддерживают активность сессии.
+type PingMsg struct {
+	ClientTimeMs int64
+}
+
+type PongMsg struct {
+	ClientTimeMs     int64
+	ServerTimeMs     int64
+	SessionExpiresAt int64
+}
+
+// ErrorMsg передаёт структурированную ошибку клиенту.
+type ErrorMsg struct {
+	Code    uint16
+	Message string
+}

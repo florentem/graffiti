@@ -1,0 +1,584 @@
+package dev.graffiti.net;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.UUID;
+import java.util.zip.DataFormatException;
+import java.util.zip.Deflater;
+import java.util.zip.DeflaterOutputStream;
+import java.util.zip.Inflater;
+
+/**
+ * Бинарный протокол обмена с Go-сервером Graffiti (v2, big-endian).
+ * Формат заголовка: version(u16=2) | msgType(u8) | flags(u8=0) | requestId(u32).
+ */
+public final class GraffitiProtocol {
+    public static final int PROTOCOL_VERSION = 2;
+    public static final int HEADER_SIZE = 8;
+
+    public static final int MSG_HELLO = 1;
+    public static final int MSG_AUTH_CHALLENGE = 2;
+    public static final int MSG_AUTH = 3;
+    public static final int MSG_AUTH_ACK = 4;
+    public static final int MSG_WORLD_CONTEXT = 5;
+    public static final int MSG_CHUNK_FINGERPRINTS = 6;
+    public static final int MSG_CONTEXT_ACK = 7;
+    public static final int MSG_SUBSCRIBE = 8;
+    public static final int MSG_SNAPSHOT = 9;
+    public static final int MSG_CREATE = 10;
+    public static final int MSG_CREATE_ACK = 11;
+    public static final int MSG_UPDATE_PUSH = 12;
+    public static final int MSG_PING = 13;
+    public static final int MSG_PONG = 14;
+    public static final int MSG_ROLE_UPDATE = 15;
+    public static final int MSG_DELETE = 16;
+    public static final int MSG_DELETE_ACK = 17;
+    public static final int MSG_DELETE_PUSH = 18;
+    public static final int MSG_ERROR = 255;
+
+    public static final int AUTH_MODE_MOJANG = 0;
+    public static final int AUTH_MODE_TOKEN = 1;
+    public static final int TEXEL_FORMAT_RGBA8_BINARY_ALPHA = 1;
+
+    private GraffitiProtocol() {
+    }
+
+    public record Frame(int version, int type, int flags, int requestId, byte[] payload) {
+    }
+
+    public record ChunkFingerprint(int chunkX, int chunkZ, long hash) {
+    }
+
+    public record AuthChallenge(String serverId, long expiresAtUnixMs) {
+    }
+
+    public record AuthAck(
+            UUID uuid,
+            String username,
+            String sessionToken,
+            long expiresAtUnixMs,
+            long maxValidUntilUnixMs,
+            boolean isAdmin) {
+    }
+
+    public record ContextAck(long serverId, String serverName, long backendId, String backendName, String dimId, String method) {
+    }
+
+    public record Pong(long clientTimeMs, long serverTimeMs, long sessionExpiresAtUnixMs) {
+    }
+
+    public record ErrorPayload(int code, String message) {
+    }
+
+    public record CreateLayer(
+            int blockX,
+            int blockY,
+            int blockZ,
+            int surfaceId,
+            int face,
+            byte[] quadVerts48,
+            int width,
+            int height,
+            long blockHash,
+            byte[] compressedTexels) {
+        public CreateLayer {
+            if (quadVerts48 == null || quadVerts48.length != 48) {
+                throw new IllegalArgumentException("quadVerts48 must be 48 bytes long");
+            }
+            quadVerts48 = Arrays.copyOf(quadVerts48, 48);
+            compressedTexels = Arrays.copyOf(compressedTexels, compressedTexels.length);
+        }
+    }
+
+    public record CreateAck(long drawingId, long seq, long createdAtMs) {
+    }
+
+    public record WireLayer(
+            long drawingId,
+            long seq,
+            UUID authorUuid,
+            String authorName,
+            long createdAtMs,
+            int blockX,
+            int blockY,
+            int blockZ,
+            int surfaceId,
+            int face,
+            byte[] quadVerts48,
+            int texelFormat,
+            int width,
+            int height,
+            long blockHash,
+            int[] pixelsArgb) {
+    }
+
+    public record SnapshotBatch(int batchIndex, int batchTotal, List<WireLayer> layers) {
+    }
+
+    public static byte[] encodeHello(int requestId, String clientModVersion) {
+        return frame(MSG_HELLO, requestId, out -> writeString(out, clientModVersion));
+    }
+
+    public static byte[] encodeAuthMojang(int requestId, String username) {
+        return frame(MSG_AUTH, requestId, out -> {
+            out.writeByte(AUTH_MODE_MOJANG);
+            writeString(out, username);
+        });
+    }
+
+    public static byte[] encodeAuthToken(int requestId, UUID uuid, String token) {
+        return frame(MSG_AUTH, requestId, out -> {
+            out.writeByte(AUTH_MODE_TOKEN);
+            writeUuid(out, uuid);
+            writeString(out, token);
+        });
+    }
+
+    public static byte[] encodeWorldContext(
+            int requestId,
+            String rawAddress,
+            String dimId,
+            String dimTypeId,
+            long biomeZoomSeed,
+            String externalWorldId,
+            boolean viaLogin,
+            List<ChunkFingerprint> fingerprints) {
+        if (fingerprints.size() > 65535) {
+            throw new IllegalArgumentException("Too many fingerprints in one packet: " + fingerprints.size());
+        }
+        return frame(MSG_WORLD_CONTEXT, requestId, out -> {
+            writeString(out, rawAddress);
+            writeString(out, dimId);
+            writeString(out, dimTypeId);
+            out.writeLong(biomeZoomSeed);
+            writeString(out, externalWorldId == null ? "" : externalWorldId);
+            out.writeByte(viaLogin ? 1 : 0);
+            out.writeShort(fingerprints.size());
+            for (ChunkFingerprint fp : fingerprints) {
+                out.writeInt(fp.chunkX());
+                out.writeInt(fp.chunkZ());
+                out.writeLong(fp.hash());
+            }
+        });
+    }
+
+    public static byte[] encodeChunkFingerprints(int requestId, String dimId, List<ChunkFingerprint> fingerprints) {
+        if (fingerprints.size() > 65535) {
+            throw new IllegalArgumentException("Too many fingerprints in one packet: " + fingerprints.size());
+        }
+        return frame(MSG_CHUNK_FINGERPRINTS, requestId, out -> {
+            writeString(out, dimId);
+            out.writeShort(fingerprints.size());
+            for (ChunkFingerprint fp : fingerprints) {
+                out.writeInt(fp.chunkX());
+                out.writeInt(fp.chunkZ());
+                out.writeLong(fp.hash());
+            }
+        });
+    }
+
+    public static byte[] encodeSubscribe(int requestId, int minChunkX, int maxChunkX, int minChunkZ, int maxChunkZ) {
+        return frame(MSG_SUBSCRIBE, requestId, out -> {
+            out.writeInt(minChunkX);
+            out.writeInt(maxChunkX);
+            out.writeInt(minChunkZ);
+            out.writeInt(maxChunkZ);
+        });
+    }
+
+    public static byte[] encodePing(int requestId, long clientTimeMs) {
+        return frame(MSG_PING, requestId, out -> out.writeLong(clientTimeMs));
+    }
+
+    public static byte[] encodeDelete(int requestId, long drawingId) {
+        return frame(MSG_DELETE, requestId, out -> out.writeLong(drawingId));
+    }
+
+    public static byte[] encodeCreate(int requestId, List<CreateLayer> layers) {
+        if (layers == null || layers.isEmpty() || layers.size() > 65535) {
+            throw new IllegalArgumentException("Invalid layer count in Create: " + (layers == null ? 0 : layers.size()));
+        }
+        return frame(MSG_CREATE, requestId, out -> {
+            out.writeShort(layers.size());
+            for (CreateLayer l : layers) {
+                out.writeInt(l.blockX());
+                out.writeInt(l.blockY());
+                out.writeInt(l.blockZ());
+                out.writeShort(l.surfaceId());
+                out.writeByte(l.face());
+                out.write(l.quadVerts48());
+                out.writeByte(TEXEL_FORMAT_RGBA8_BINARY_ALPHA);
+                out.writeShort(l.width());
+                out.writeShort(l.height());
+                out.writeLong(l.blockHash());
+                out.writeInt(l.compressedTexels().length);
+                out.write(l.compressedTexels());
+            }
+        });
+    }
+
+    public static byte[] compressArgbToZlibRgba8BinaryAlpha(int[] pixelsArgb, int width, int height) {
+        if (pixelsArgb.length != width * height) {
+            throw new IllegalArgumentException("Buffer size does not match width*height");
+        }
+        byte[] raw = new byte[width * height * 4];
+        for (int i = 0; i < pixelsArgb.length; i++) {
+            int p = pixelsArgb[i];
+            int off = i * 4;
+            if ((p >>> 24) >= 128) {
+                raw[off] = (byte) ((p >> 16) & 0xFF);
+                raw[off + 1] = (byte) ((p >> 8) & 0xFF);
+                raw[off + 2] = (byte) (p & 0xFF);
+                raw[off + 3] = (byte) 255;
+            } else {
+                raw[off] = 0;
+                raw[off + 1] = 0;
+                raw[off + 2] = 0;
+                raw[off + 3] = 0;
+            }
+        }
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.max(64, raw.length / 2));
+        Deflater deflater = new Deflater(Deflater.BEST_SPEED);
+        try (DeflaterOutputStream dos = new DeflaterOutputStream(baos, deflater)) {
+            dos.write(raw);
+            dos.finish();
+        } catch (IOException e) {
+            throw new IllegalStateException("Zlib texel compression failed", e);
+        } finally {
+            deflater.end();
+        }
+        return baos.toByteArray();
+    }
+
+    public static int[] decompressZlibRgba8ToArgb(byte[] compressed, int width, int height) throws IOException {
+        if (width <= 0 || height <= 0 || width > 256 || height > 256) {
+            throw new IOException("Invalid layer size: " + width + "x" + height);
+        }
+        int expectedBytes = width * height * 4;
+        byte[] raw = new byte[expectedBytes];
+        Inflater inflater = new Inflater();
+        try {
+            inflater.setInput(compressed);
+            int offset = 0;
+            while (!inflater.finished()) {
+                if (offset == expectedBytes) {
+                    byte[] probe = new byte[1];
+                    int extra = inflater.inflate(probe);
+                    if (extra > 0) {
+                        throw new IOException("Decompressed RGBA8 exceeds expected size " + expectedBytes);
+                    }
+                    if (!inflater.finished()) {
+                        if (inflater.needsInput()) {
+                            throw new IOException("Incomplete zlib stream");
+                        }
+                    }
+                    break;
+                }
+                int n = inflater.inflate(raw, offset, expectedBytes - offset);
+                if (n == 0) {
+                    if (inflater.needsInput()) {
+                        throw new IOException("Truncated zlib stream: read " + offset + " of " + expectedBytes);
+                    }
+                    break;
+                }
+                offset += n;
+            }
+            if (offset != expectedBytes) {
+                throw new IOException("Expected " + expectedBytes + " RGBA8 bytes, got " + offset);
+            }
+        } catch (DataFormatException e) {
+            throw new IOException("Corrupted layer zlib data: " + e.getMessage(), e);
+        } finally {
+            inflater.end();
+        }
+
+        int[] pixels = new int[width * height];
+        for (int i = 0; i < pixels.length; i++) {
+            int off = i * 4;
+            int a = Byte.toUnsignedInt(raw[off + 3]);
+            if (a >= 128) {
+                int r = Byte.toUnsignedInt(raw[off]);
+                int g = Byte.toUnsignedInt(raw[off + 1]);
+                int b = Byte.toUnsignedInt(raw[off + 2]);
+                pixels[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            } else {
+                pixels[i] = 0;
+            }
+        }
+        return pixels;
+    }
+
+    public static Frame decodeFrame(byte[] raw) throws IOException {
+        if (raw.length < HEADER_SIZE) {
+            throw new IOException("Frame shorter than header: " + raw.length);
+        }
+        ByteBuffer buf = ByteBuffer.wrap(raw);
+        int version = Short.toUnsignedInt(buf.getShort());
+        if (version != PROTOCOL_VERSION) {
+            throw new IOException("Unsupported protocol version: " + version);
+        }
+        int type = Byte.toUnsignedInt(buf.get());
+        int flags = Byte.toUnsignedInt(buf.get());
+        int requestId = buf.getInt();
+        byte[] payload = new byte[raw.length - HEADER_SIZE];
+        buf.get(payload);
+        return new Frame(version, type, flags, requestId, payload);
+    }
+
+    public static AuthChallenge decodeAuthChallenge(byte[] payload) throws IOException {
+        try (DataInputStream in = stream(payload)) {
+            String serverId = readString(in);
+            long expiresAt = in.readLong();
+            ensureExhausted(in);
+            return new AuthChallenge(serverId, expiresAt);
+        }
+    }
+
+    public static AuthAck decodeAuthAck(byte[] payload) throws IOException {
+        try (DataInputStream in = stream(payload)) {
+            UUID uuid = readUuid(in);
+            String username = readString(in);
+            String token = readString(in);
+            long expiresAt = in.readLong();
+            long maxValidUntil = in.readLong();
+            boolean isAdmin = in.readUnsignedByte() != 0;
+            ensureExhausted(in);
+            return new AuthAck(uuid, username, token, expiresAt, maxValidUntil, isAdmin);
+        }
+    }
+
+    public static boolean decodeRoleUpdate(byte[] payload) throws IOException {
+        try (DataInputStream in = stream(payload)) {
+            boolean isAdmin = in.readUnsignedByte() != 0;
+            ensureExhausted(in);
+            return isAdmin;
+        }
+    }
+
+    public static ContextAck decodeContextAck(byte[] payload) throws IOException {
+        try (DataInputStream in = stream(payload)) {
+            long serverId = in.readLong();
+            String serverName = readString(in);
+            long backendId = in.readLong();
+            String backendName = readString(in);
+            String dimId = readString(in);
+            String method = readString(in);
+            ensureExhausted(in);
+            return new ContextAck(serverId, serverName, backendId, backendName, dimId, method);
+        }
+    }
+
+    public static Pong decodePong(byte[] payload) throws IOException {
+        try (DataInputStream in = stream(payload)) {
+            long clientTimeMs = in.readLong();
+            long serverTimeMs = in.readLong();
+            long sessionExpiresAt = in.readLong();
+            ensureExhausted(in);
+            return new Pong(clientTimeMs, serverTimeMs, sessionExpiresAt);
+        }
+    }
+
+    public static ErrorPayload decodeError(byte[] payload) throws IOException {
+        try (DataInputStream in = stream(payload)) {
+            int code = in.readUnsignedShort();
+            String message = readString(in);
+            ensureExhausted(in);
+            return new ErrorPayload(code, message);
+        }
+    }
+
+    public static CreateAck decodeCreateAck(byte[] payload) throws IOException {
+        try (DataInputStream in = stream(payload)) {
+            long drawingId = in.readLong();
+            long seq = in.readLong();
+            long createdAt = in.readLong();
+            ensureExhausted(in);
+            return new CreateAck(drawingId, seq, createdAt);
+        }
+    }
+
+    public static SnapshotBatch decodeSnapshot(byte[] payload) throws IOException {
+        try (DataInputStream in = stream(payload)) {
+            int batchIndex = in.readUnsignedShort();
+            int batchTotal = in.readUnsignedShort();
+            int count = in.readInt();
+            if (count < 0 || count > 16384) {
+                throw new IOException("Invalid layer count in Snapshot: " + count);
+            }
+            List<WireLayer> layers = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                layers.add(readWireLayer(in));
+            }
+            ensureExhausted(in);
+            return new SnapshotBatch(batchIndex, batchTotal, layers);
+        }
+    }
+
+    public static List<WireLayer> decodeUpdatePush(byte[] payload) throws IOException {
+        try (DataInputStream in = stream(payload)) {
+            int count = in.readInt();
+            if (count < 0 || count > 4096) {
+                throw new IOException("Invalid layer count in UpdatePush: " + count);
+            }
+            List<WireLayer> layers = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                layers.add(readWireLayer(in));
+            }
+            ensureExhausted(in);
+            return layers;
+        }
+    }
+
+    public static long decodeDeleteAck(byte[] payload) throws IOException {
+        return readSingleDrawingId(payload);
+    }
+
+    public static long decodeDeletePush(byte[] payload) throws IOException {
+        return readSingleDrawingId(payload);
+    }
+
+    private static long readSingleDrawingId(byte[] payload) throws IOException {
+        try (DataInputStream in = stream(payload)) {
+            long drawingId = in.readLong();
+            ensureExhausted(in);
+            return drawingId;
+        }
+    }
+
+    private static WireLayer readWireLayer(DataInputStream in) throws IOException {
+        long drawingId = in.readLong();
+        long seq = in.readLong();
+        UUID authorUuid = readUuid(in);
+        String authorName = readString(in);
+        long createdAtMs = in.readLong();
+        int blockX = in.readInt();
+        int blockY = in.readInt();
+        int blockZ = in.readInt();
+        int surfaceId = in.readUnsignedShort();
+        int face = in.readUnsignedByte();
+        byte[] quadVerts48 = in.readNBytes(48);
+        if (quadVerts48.length != 48) {
+            throw new EOFException("Unexpected end of payload reading quad_verts");
+        }
+        int texelFormat = in.readUnsignedByte();
+        if (texelFormat != TEXEL_FORMAT_RGBA8_BINARY_ALPHA) {
+            throw new IOException("Unsupported texelFormat: " + texelFormat);
+        }
+        int width = in.readUnsignedShort();
+        int height = in.readUnsignedShort();
+        long blockHash = in.readLong();
+        int texLen = in.readInt();
+        if (texLen <= 0 || texLen > 1048576) {
+            throw new IOException("Invalid texels buffer length: " + texLen);
+        }
+        byte[] compressed = in.readNBytes(texLen);
+        if (compressed.length != texLen) {
+            throw new EOFException("Unexpected end of payload reading texels");
+        }
+        int[] pixels = decompressZlibRgba8ToArgb(compressed, width, height);
+        return new WireLayer(
+                drawingId, seq, authorUuid, authorName, createdAtMs,
+                blockX, blockY, blockZ, surfaceId, face, quadVerts48,
+                texelFormat, width, height, blockHash, pixels);
+    }
+
+    /**
+     * Вспомогательный разбор WorldContext (используется в unit-тестах совместимости с Go-сервером).
+     */
+    public static DecodedWorldContext decodeWorldContext(byte[] payload) throws IOException {
+        try (DataInputStream in = stream(payload)) {
+            String rawAddress = readString(in);
+            String dimId = readString(in);
+            String dimTypeId = readString(in);
+            long biomeZoomSeed = in.readLong();
+            String externalWorldId = readString(in);
+            boolean viaLogin = in.readUnsignedByte() != 0;
+            int count = in.readUnsignedShort();
+            List<ChunkFingerprint> fps = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                fps.add(new ChunkFingerprint(in.readInt(), in.readInt(), in.readLong()));
+            }
+            ensureExhausted(in);
+            return new DecodedWorldContext(rawAddress, dimId, dimTypeId, biomeZoomSeed, externalWorldId, viaLogin, fps);
+        }
+    }
+
+    public record DecodedWorldContext(
+            String rawAddress,
+            String dimId,
+            String dimTypeId,
+            long biomeZoomSeed,
+            String externalWorldId,
+            boolean viaLogin,
+            List<ChunkFingerprint> fingerprints) {
+    }
+
+    @FunctionalInterface
+    private interface PayloadWriter {
+        void write(DataOutputStream out) throws IOException;
+    }
+
+    private static byte[] frame(int type, int requestId, PayloadWriter writer) {
+        try {
+            ByteArrayOutputStream raw = new ByteArrayOutputStream(128);
+            DataOutputStream out = new DataOutputStream(raw);
+            out.writeShort(PROTOCOL_VERSION);
+            out.writeByte(type);
+            out.writeByte(0);
+            out.writeInt(requestId);
+            writer.write(out);
+            out.flush();
+            return raw.toByteArray();
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to serialize binary frame", e);
+        }
+    }
+
+    private static DataInputStream stream(byte[] payload) {
+        return new DataInputStream(new ByteArrayInputStream(payload));
+    }
+
+    private static void writeString(DataOutputStream out, String value) throws IOException {
+        byte[] utf8 = (value == null ? "" : value).getBytes(StandardCharsets.UTF_8);
+        if (utf8.length > 65535) {
+            throw new IllegalArgumentException("String exceeds 65535 UTF-8 byte limit");
+        }
+        out.writeShort(utf8.length);
+        out.write(utf8);
+    }
+
+    private static String readString(DataInputStream in) throws IOException {
+        int len = in.readUnsignedShort();
+        byte[] buf = in.readNBytes(len);
+        if (buf.length != len) {
+            throw new EOFException("Unexpected end of payload reading string");
+        }
+        return new String(buf, StandardCharsets.UTF_8);
+    }
+
+    private static void writeUuid(DataOutputStream out, UUID uuid) throws IOException {
+        out.writeLong(uuid.getMostSignificantBits());
+        out.writeLong(uuid.getLeastSignificantBits());
+    }
+
+    private static UUID readUuid(DataInputStream in) throws IOException {
+        long msb = in.readLong();
+        long lsb = in.readLong();
+        return new UUID(msb, lsb);
+    }
+
+    private static void ensureExhausted(DataInputStream in) throws IOException {
+        if (in.available() != 0) {
+            throw new IOException("Trailing bytes at end of payload: " + in.available());
+        }
+    }
+}

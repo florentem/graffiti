@@ -1,0 +1,260 @@
+package dev.graffiti.config;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import net.fabricmc.loader.api.FabricLoader;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.io.Reader;
+import java.io.Writer;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+
+/**
+ * Конфигурация клиентского мода Graffiti (сохраняется в config/graffiti-client.json).
+ */
+public final class GraffitiConfig {
+    private static final Logger LOGGER = LoggerFactory.getLogger("GraffitiConfig");
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final String CONFIG_FILE_NAME = "graffiti-client.json";
+
+    /** WebSocket-URL Go-сервера Graffiti. */
+    private String serverUrl = "ws://127.0.0.1:8080/ws";
+
+    /** Автоматически подключаться к Go-серверу при входе на сетевой сервер. */
+    private boolean autoConnect = true;
+
+    /** Объявлять каналы xaerominimap:main и xaeroworldmap:main при отсутствии Xaero. */
+    private boolean announceXaeroChannels = true;
+
+    /** Клавиша активации режима выделения и заморозки камеры. */
+    private String selectionKey = "key.keyboard.g";
+
+    /** Фиксировать выделяемое окошко в пропорции 1:1 (квадрат) по умолчанию. */
+    private boolean selectionSquareByDefault = false;
+
+    /** Минимальный размер экранного окошка в GUI-пикселях. */
+    private int minWindowSizePx = 32;
+
+    /** Максимальная дальность рейкаста по моделям блоков, в блоках. */
+    private int maxRaycastDistance = 32;
+
+    /** Базовое разрешение сетки текселей блока (для этапа 5). */
+    private int texelResolution = 16;
+
+    /** Максимальный размер логического холста рисования по большей стороне, в пикселях. */
+    private int maxCanvasSize = 384;
+
+    /** Радиус подписки на обновления граффити в чанках. */
+    private int subscribeRadiusChunks = 12;
+
+    /** Максимум отпечатков чанков в одном сообщении (не выше серверного лимита). */
+    private int maxFingerprintsPerMessage = 64;
+
+    /** Задержка накопления перед первой отправкой WorldContext после смены уровня, мс. */
+    private int contextDebounceMs = 200;
+
+    /** Минимальный интервал между повторными отправками WorldContext на уровне клиента, мс. */
+    private int contextRateLimitMs = 500;
+
+    /** Порог бинаризации альфы [0..255] при экспорте рисунков (для этапов 4-5). */
+    private int alphaThreshold = 128;
+
+    /** Таймаут WebSocket-подключения, мс. */
+    private int connectTimeoutMs = 5000;
+
+    /** Интервал keep-alive Ping, мс. */
+    private int pingIntervalMs = 30000;
+
+    /**
+     * Загружает конфигурацию из директории config Fabric или создаёт файл по умолчанию.
+     */
+    public static GraffitiConfig loadOrCreate() {
+        return loadOrCreate(defaultPath());
+    }
+
+    /**
+     * Загружает конфигурацию по указанному пути или записывает значения по умолчанию.
+     */
+    public static GraffitiConfig loadOrCreate(Path path) {
+        GraffitiConfig cfg = new GraffitiConfig();
+        if (Files.exists(path)) {
+            try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+                GraffitiConfig parsed = GSON.fromJson(reader, GraffitiConfig.class);
+                if (parsed != null) {
+                    cfg = parsed;
+                }
+            } catch (Exception e) {
+                LOGGER.warn("Failed to read {}, using defaults: {}", path, e.getMessage());
+            }
+        }
+        cfg.normalize();
+        cfg.save(path);
+        return cfg;
+    }
+
+    public static Path defaultPath() {
+        return FabricLoader.getInstance().getConfigDir().resolve(CONFIG_FILE_NAME);
+    }
+
+    /**
+     * Перезагружает настройки с диска в текущий экземпляр конфигурации.
+     */
+    public synchronized void reloadFromDisk() {
+        reloadFromDisk(defaultPath());
+    }
+
+    /**
+     * Перезагружает настройки по указанному пути в текущий экземпляр конфигурации.
+     */
+    public synchronized void reloadFromDisk(Path path) {
+        GraffitiConfig loaded = loadOrCreate(path);
+        this.serverUrl = loaded.serverUrl;
+        this.autoConnect = loaded.autoConnect;
+        this.announceXaeroChannels = loaded.announceXaeroChannels;
+        this.selectionKey = loaded.selectionKey;
+        this.selectionSquareByDefault = loaded.selectionSquareByDefault;
+        this.minWindowSizePx = loaded.minWindowSizePx;
+        this.maxRaycastDistance = loaded.maxRaycastDistance;
+        this.texelResolution = loaded.texelResolution;
+        this.maxCanvasSize = loaded.maxCanvasSize;
+        this.subscribeRadiusChunks = loaded.subscribeRadiusChunks;
+        this.maxFingerprintsPerMessage = loaded.maxFingerprintsPerMessage;
+        this.contextDebounceMs = loaded.contextDebounceMs;
+        this.contextRateLimitMs = loaded.contextRateLimitMs;
+        this.alphaThreshold = loaded.alphaThreshold;
+        this.connectTimeoutMs = loaded.connectTimeoutMs;
+        this.pingIntervalMs = loaded.pingIntervalMs;
+    }
+
+    /**
+     * Приводит поля конфигурации к корректным диапазонам.
+     */
+    public void normalize() {
+        if (serverUrl == null || serverUrl.isBlank()) {
+            serverUrl = "ws://127.0.0.1:8080/ws";
+        } else {
+            serverUrl = serverUrl.trim();
+        }
+        if (selectionKey == null || selectionKey.isBlank()) {
+            selectionKey = "key.keyboard.g";
+        }
+        minWindowSizePx = clamp(minWindowSizePx, 16, 256);
+        maxRaycastDistance = clamp(maxRaycastDistance, 4, 64);
+        texelResolution = clamp(texelResolution, 8, 64);
+        maxCanvasSize = clamp(maxCanvasSize, 128, 768);
+        subscribeRadiusChunks = clamp(subscribeRadiusChunks, 2, 32);
+        maxFingerprintsPerMessage = clamp(maxFingerprintsPerMessage, 1, 64);
+        contextDebounceMs = clamp(contextDebounceMs, 0, 2000);
+        contextRateLimitMs = clamp(contextRateLimitMs, 100, 5000);
+        alphaThreshold = clamp(alphaThreshold, 1, 255);
+        connectTimeoutMs = clamp(connectTimeoutMs, 1000, 30000);
+        pingIntervalMs = clamp(pingIntervalMs, 5000, 120000);
+    }
+
+    /**
+     * Атомарно сохраняет текущую конфигурацию на диск.
+     */
+    public void save(Path path) {
+        try {
+            Path parent = path.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
+            try (Writer writer = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8)) {
+                GSON.toJson(this, writer);
+            }
+            try {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            LOGGER.warn("Failed to save config {}: {}", path, e.getMessage());
+        }
+    }
+
+    public URI parsedServerUri() {
+        URI uri = URI.create(serverUrl);
+        String scheme = uri.getScheme();
+        if (!"ws".equalsIgnoreCase(scheme) && !"wss".equalsIgnoreCase(scheme)) {
+            throw new IllegalArgumentException("serverUrl must use ws:// or wss:// scheme");
+        }
+        return uri;
+    }
+
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    public String getServerUrl() {
+        return serverUrl;
+    }
+
+    public boolean isAutoConnect() {
+        return autoConnect;
+    }
+
+    public boolean isAnnounceXaeroChannels() {
+        return announceXaeroChannels;
+    }
+
+    public String getSelectionKey() {
+        return selectionKey;
+    }
+
+    public boolean isSelectionSquareByDefault() {
+        return selectionSquareByDefault;
+    }
+
+    public int getMinWindowSizePx() {
+        return minWindowSizePx;
+    }
+
+    public int getMaxRaycastDistance() {
+        return maxRaycastDistance;
+    }
+
+    public int getTexelResolution() {
+        return texelResolution;
+    }
+
+    public int getMaxCanvasSize() {
+        return maxCanvasSize;
+    }
+
+    public int getSubscribeRadiusChunks() {
+        return subscribeRadiusChunks;
+    }
+
+    public int getMaxFingerprintsPerMessage() {
+        return maxFingerprintsPerMessage;
+    }
+
+    public int getContextDebounceMs() {
+        return contextDebounceMs;
+    }
+
+    public int getContextRateLimitMs() {
+        return contextRateLimitMs;
+    }
+
+    public int getAlphaThreshold() {
+        return alphaThreshold;
+    }
+
+    public int getConnectTimeoutMs() {
+        return connectTimeoutMs;
+    }
+
+    public int getPingIntervalMs() {
+        return pingIntervalMs;
+    }
+}

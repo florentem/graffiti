@@ -1,0 +1,199 @@
+package dev.graffiti.command;
+
+import dev.graffiti.camera.FrozenCameraSnapshot;
+import dev.graffiti.canvas.CanvasDraft;
+import dev.graffiti.config.GraffitiConfig;
+import dev.graffiti.i18n.GraffitiText;
+import dev.graffiti.net.GraffitiProtocol;
+import dev.graffiti.selection.ScreenSelection;
+import dev.graffiti.selection.SelectionController;
+import dev.graffiti.world.WorldContextManager;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
+import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
+import net.minecraft.ChatFormatting;
+import net.minecraft.network.chat.Component;
+
+/**
+ * Клиентские команды мода Graffiti (/graffiti context, select, selection, reconnect, reload).
+ */
+public final class GraffitiCommands {
+    private GraffitiCommands() {
+    }
+
+    public static void register(
+            GraffitiConfig config,
+            WorldContextManager worldContextManager,
+            SelectionController selectionController) {
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, buildContext) -> dispatcher.register(
+                ClientCommands.literal("graffiti")
+                        .executes(ctx -> showContext(ctx.getSource(), config, worldContextManager))
+                        .then(ClientCommands.literal("context")
+                                .executes(ctx -> showContext(ctx.getSource(), config, worldContextManager)))
+                        .then(ClientCommands.literal("status")
+                                .executes(ctx -> showContext(ctx.getSource(), config, worldContextManager)))
+                        .then(ClientCommands.literal("select")
+                                .executes(ctx -> {
+                                    selectionController.toggleSelectionMode(ctx.getSource().getClient());
+                                    return 1;
+                                }))
+                        .then(ClientCommands.literal("selection")
+                                .executes(ctx -> showSelection(ctx.getSource(), selectionController))
+                                .then(ClientCommands.literal("clear")
+                                        .executes(ctx -> {
+                                            selectionController.clearSelectionAndLocalDrawings();
+                                            ctx.getSource().sendFeedback(Component.translatable("graffiti.chat.selection_cleared")
+                                                    .withStyle(ChatFormatting.GRAY));
+                                            return 1;
+                                        })))
+                        .then(ClientCommands.literal("reconnect")
+                                .executes(ctx -> {
+                                    String msg = worldContextManager.requestReconnect(ctx.getSource().getClient());
+                                    ctx.getSource().sendFeedback(Component.literal(msg)
+                                            .withStyle(ChatFormatting.AQUA));
+                                    return 1;
+                                }))
+                        .then(ClientCommands.literal("reload")
+                                .executes(ctx -> {
+                                    config.reloadFromDisk();
+                                    ctx.getSource().sendFeedback(Component.translatable(
+                                            "graffiti.chat.config_reloaded", config.getServerUrl())
+                                            .withStyle(ChatFormatting.GREEN));
+                                    return 1;
+                                }))
+        ));
+    }
+
+    private static int showContext(
+            FabricClientCommandSource source,
+            GraffitiConfig config,
+            WorldContextManager manager) {
+        WorldContextManager.DiagnosticSnapshot snap = manager.snapshot();
+        source.sendFeedback(Component.translatable("graffiti.cmd.ctx.header")
+                .withStyle(ChatFormatting.AQUA));
+
+        if (!snap.syncEnabled()) {
+            source.sendFeedback(Component.translatable("graffiti.cmd.ctx.disabled", snap.disabledReason())
+                    .withStyle(ChatFormatting.YELLOW));
+            if (!snap.rawAddress().isEmpty()) {
+                source.sendFeedback(Component.translatable("graffiti.cmd.ctx.address", snap.rawAddress())
+                        .withStyle(ChatFormatting.GRAY));
+            }
+            return 1;
+        }
+
+        source.sendFeedback(kv("graffiti.cmd.ctx.server_url", config.getServerUrl(), ChatFormatting.WHITE));
+        source.sendFeedback(kv("graffiti.cmd.ctx.ws_state", snap.wsState() + " — " + snap.wsStatusMessage(),
+                switch (snap.wsState()) {
+                    case AUTHENTICATED -> ChatFormatting.GREEN;
+                    case ERROR -> ChatFormatting.RED;
+                    default -> ChatFormatting.YELLOW;
+                }));
+        if (snap.wsState() == dev.graffiti.net.GraffitiWsClient.ConnectionState.AUTHENTICATED) {
+            source.sendFeedback(kvComponent("graffiti.cmd.ctx.role",
+                    Component.translatable(snap.isAdmin() ? "graffiti.cmd.ctx.role_admin" : "graffiti.cmd.ctx.role_player")
+                            .withStyle(snap.isAdmin() ? ChatFormatting.GREEN : ChatFormatting.GRAY)));
+        }
+        source.sendFeedback(kv("graffiti.cmd.ctx.mc_raw", snap.rawAddress(), ChatFormatting.WHITE));
+        source.sendFeedback(kv("graffiti.cmd.ctx.mc_norm", snap.normalizedAddress(), ChatFormatting.GRAY));
+
+        GraffitiProtocol.ContextAck ack = snap.contextAck();
+        if (ack != null) {
+            source.sendFeedback(kv("graffiti.cmd.ctx.logical_server",
+                    ack.serverName() + " (#" + ack.serverId() + ")", ChatFormatting.GREEN));
+            source.sendFeedback(kv("graffiti.cmd.ctx.backend",
+                    ack.backendName() + " (#" + ack.backendId() + ")", ChatFormatting.GREEN));
+            source.sendFeedback(kv("graffiti.cmd.ctx.resolution_method", ack.method(), ChatFormatting.AQUA));
+        } else {
+            source.sendFeedback(kvComponent("graffiti.cmd.ctx.backend",
+                    Component.translatable(snap.worldContextPending()
+                            ? "graffiti.cmd.ctx.world_ctx_pending"
+                            : "graffiti.cmd.ctx.waiting_ctx_ack").withStyle(ChatFormatting.YELLOW)));
+        }
+        if (snap.lastServerError() != null && !snap.lastServerError().isEmpty()) {
+            source.sendFeedback(kv("graffiti.cmd.ctx.server_error", snap.lastServerError(), ChatFormatting.RED));
+        }
+
+        source.sendFeedback(kv("graffiti.cmd.ctx.dimension",
+                snap.dimId() + " (type: " + snap.dimTypeId() + ")", ChatFormatting.WHITE));
+        source.sendFeedback(kvRaw("biomeZoomSeed", String.valueOf(snap.biomeZoomSeed()), ChatFormatting.GRAY));
+        source.sendFeedback(kv("externalWorldId",
+                snap.externalWorldId().isEmpty()
+                        ? GraffitiText.tr("graffiti.cmd.ctx.none")
+                        : snap.externalWorldId() + " (" + snap.externalWorldSource() + ")",
+                snap.externalWorldId().isEmpty() ? ChatFormatting.GRAY : ChatFormatting.GREEN,
+                true));
+        source.sendFeedback(kvRaw("Origin (viaLogin)", String.valueOf(snap.viaLogin()), ChatFormatting.GRAY));
+        source.sendFeedback(kvComponent("graffiti.cmd.ctx.fingerprints",
+                Component.translatable("graffiti.cmd.ctx.fingerprints_value",
+                        snap.chunksScanned(),
+                        snap.significantChunksFound(),
+                        snap.fingerprintsSent(),
+                        snap.fingerprintsPending()).withStyle(ChatFormatting.GRAY)));
+        source.sendFeedback(kvComponent("graffiti.cmd.ctx.subscription",
+                (snap.lastSubscribedCenter() == null
+                        ? Component.translatable("graffiti.cmd.ctx.inactive")
+                        : Component.translatable("graffiti.cmd.ctx.subscription_value",
+                        snap.lastSubscribedCenter().x(),
+                        snap.lastSubscribedCenter().z(),
+                        config.getSubscribeRadiusChunks()))
+                        .withStyle(ChatFormatting.GRAY)));
+        return 1;
+    }
+
+    private static int showSelection(FabricClientCommandSource source, SelectionController controller) {
+        ScreenSelection sel = controller.getConfirmedSelection();
+        if (sel == null) {
+            source.sendFeedback(Component.translatable("graffiti.chat.no_confirmed_selection",
+                    controller.getSelectKeyDisplayName()).withStyle(ChatFormatting.GRAY));
+            return 1;
+        }
+        FrozenCameraSnapshot cam = sel.cameraSnapshot();
+        source.sendFeedback(Component.translatable("graffiti.cmd.sel.header").withStyle(ChatFormatting.AQUA));
+        source.sendFeedback(kvComponent("graffiti.cmd.sel.window",
+                Component.translatable("graffiti.cmd.sel.window_value",
+                        sel.pixelWidth(sel.capturedGuiWidth()),
+                        sel.pixelHeight(sel.capturedGuiHeight()),
+                        sel.capturedGuiWidth(),
+                        sel.capturedGuiHeight()).withStyle(ChatFormatting.WHITE)));
+        source.sendFeedback(kv("graffiti.cmd.sel.camera",
+                String.format("(%.2f, %.2f, %.2f), yaw=%.1f, pitch=%.1f, fov=%.1f",
+                        cam.position().x, cam.position().y, cam.position().z,
+                        cam.yRot(), cam.xRot(), cam.fovDegrees()),
+                ChatFormatting.GRAY));
+        source.sendFeedback(kvComponent("graffiti.cmd.sel.coverage",
+                Component.translatable("graffiti.cmd.sel.coverage_value",
+                        sel.coverage().coveragePercent(),
+                        sel.coverage().uniqueBlocks(),
+                        sel.coverage().uniqueSurfaces())
+                        .withStyle(sel.coverage().hitRays() > 0 ? ChatFormatting.GREEN : ChatFormatting.RED)));
+        CanvasDraft draft = controller.getConfirmedDraft();
+        if (draft != null) {
+            source.sendFeedback(kvComponent("graffiti.cmd.sel.last_drawing",
+                    Component.translatable("graffiti.cmd.sel.last_drawing_value",
+                            draft.layers().size(),
+                            draft.totalPaintedTexels()).withStyle(ChatFormatting.AQUA)));
+        }
+        return 1;
+    }
+
+    private static Component kv(String keyTranslationKey, String value, ChatFormatting valueColor) {
+        return kv(keyTranslationKey, value, valueColor, false);
+    }
+
+    private static Component kv(String keyLabel, String value, ChatFormatting valueColor, boolean literalKey) {
+        Component prefix = literalKey ? Component.literal(keyLabel) : Component.translatable(keyLabel);
+        return Component.empty().append(prefix).append(": ").withStyle(ChatFormatting.GRAY)
+                .append(Component.literal(value).withStyle(valueColor));
+    }
+
+    private static Component kvRaw(String keyLabel, String value, ChatFormatting valueColor) {
+        return kv(keyLabel, value, valueColor, true);
+    }
+
+    private static Component kvComponent(String keyTranslationKey, Component valueComponent) {
+        return Component.empty().append(Component.translatable(keyTranslationKey)).append(": ")
+                .withStyle(ChatFormatting.GRAY)
+                .append(valueComponent);
+    }
+}

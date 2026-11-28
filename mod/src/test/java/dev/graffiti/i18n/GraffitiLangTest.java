@@ -1,0 +1,47 @@
+package dev.graffiti.i18n;
+
+import com.google.gson.Gson;
+import com.google.gson.reflect.TypeToken;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.regex.Pattern;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class GraffitiLangTest {
+    private static final Pattern CYRILLIC = Pattern.compile("[\\p{IsCyrillic}]");
+
+    @Test
+    void englishAndRussianLocalesHaveIdenticalKeysAndCleanScripts() throws IOException {
+        Map<String, String> en = loadLang("/assets/graffiti/lang/en_us.json");
+        Map<String, String> ru = loadLang("/assets/graffiti/lang/ru_ru.json");
+
+        assertFalse(en.isEmpty());
+        assertEquals(en.keySet(), ru.keySet(), "en_us.json and ru_ru.json must define identical keys");
+
+        for (Map.Entry<String, String> e : en.entrySet()) {
+            assertFalse(e.getValue().isBlank(), "Blank en_us value for key " + e.getKey());
+            assertFalse(CYRILLIC.matcher(e.getValue()).find(),
+                    "Cyrillic characters found in en_us value for key " + e.getKey());
+        }
+        for (Map.Entry<String, String> e : ru.entrySet()) {
+            assertFalse(e.getValue().isBlank(), "Blank ru_ru value for key " + e.getKey());
+        }
+    }
+
+    private static Map<String, String> loadLang(String resourcePath) throws IOException {
+        Type mapType = new TypeToken<Map<String, String>>() {}.getType();
+        try (InputStream is = GraffitiLangTest.class.getResourceAsStream(resourcePath)) {
+            assertNotNull(is, "Missing lang resource: " + resourcePath);
+            try (InputStreamReader reader = new InputStreamReader(is, StandardCharsets.UTF_8)) {
+                return new Gson().fromJson(reader, mapType);
+            }
+        }
+    }
+}

@@ -1,0 +1,221 @@
+package dev.graffiti.net;
+
+import dev.graffiti.canvas.MapArtPalette;
+import dev.graffiti.raycast.RayTriangleMath;
+import org.joml.Vector3f;
+import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class GraffitiProtocolTest {
+    @Test
+    void roundTripHelloAndWorldContextFrames() throws IOException {
+        byte[] helloRaw = GraffitiProtocol.encodeHello(42, "0.1.0");
+        GraffitiProtocol.Frame helloFrame = GraffitiProtocol.decodeFrame(helloRaw);
+        assertEquals(GraffitiProtocol.PROTOCOL_VERSION, helloFrame.version());
+        assertEquals(GraffitiProtocol.MSG_HELLO, helloFrame.type());
+        assertEquals(42, helloFrame.requestId());
+
+        List<GraffitiProtocol.ChunkFingerprint> fps = List.of(
+                new GraffitiProtocol.ChunkFingerprint(-3, 7, 0x123456789ABCDEF0L),
+                new GraffitiProtocol.ChunkFingerprint(0, 0, -9876543210123L)
+        );
+        byte[] ctxRaw = GraffitiProtocol.encodeWorldContext(
+                99,
+                "mc.example.org:25565",
+                "minecraft:the_nether",
+                "minecraft:the_nether",
+                -123456789L,
+                "xaero:-42",
+                false,
+                fps);
+
+        GraffitiProtocol.Frame ctxFrame = GraffitiProtocol.decodeFrame(ctxRaw);
+        assertEquals(GraffitiProtocol.MSG_WORLD_CONTEXT, ctxFrame.type());
+        assertEquals(99, ctxFrame.requestId());
+
+        GraffitiProtocol.DecodedWorldContext decoded = GraffitiProtocol.decodeWorldContext(ctxFrame.payload());
+        assertEquals("mc.example.org:25565", decoded.rawAddress());
+        assertEquals("minecraft:the_nether", decoded.dimId());
+        assertEquals("minecraft:the_nether", decoded.dimTypeId());
+        assertEquals(-123456789L, decoded.biomeZoomSeed());
+        assertEquals("xaero:-42", decoded.externalWorldId());
+        assertFalse(decoded.viaLogin());
+        assertEquals(fps, decoded.fingerprints());
+    }
+
+    @Test
+    void decodeServerPayloadsMatchesGoWireFormat() throws IOException {
+        // Имитация бинарного AuthAck от Go-сервера (v2 с флагом isAdmin).
+        UUID expectedUuid = UUID.fromString("11223344-5566-7788-99aa-bbccddeeff00");
+        ByteArrayOutputStream authAckBytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(authAckBytes)) {
+            out.writeLong(expectedUuid.getMostSignificantBits());
+            out.writeLong(expectedUuid.getLeastSignificantBits());
+            writeUtf(out, "Steve");
+            writeUtf(out, "secret-token");
+            out.writeLong(1700001800L);
+            out.writeLong(1700043200L);
+            out.writeByte(1);
+        }
+        GraffitiProtocol.AuthAck authAck = GraffitiProtocol.decodeAuthAck(authAckBytes.toByteArray());
+        assertEquals(expectedUuid, authAck.uuid());
+        assertEquals("Steve", authAck.username());
+        assertEquals("secret-token", authAck.sessionToken());
+        assertEquals(1700001800L, authAck.expiresAtUnixMs());
+        assertEquals(1700043200L, authAck.maxValidUntilUnixMs());
+        assertTrue(authAck.isAdmin());
+
+        // Имитация бинарного ContextAck от Go-сервера.
+        ByteArrayOutputStream ctxAckBytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(ctxAckBytes)) {
+            out.writeLong(5L);
+            writeUtf(out, "play.example.com:25565");
+            out.writeLong(12L);
+            writeUtf(out, "survival-1");
+            writeUtf(out, "minecraft:overworld");
+            writeUtf(out, "external_id");
+        }
+        GraffitiProtocol.ContextAck ctxAck = GraffitiProtocol.decodeContextAck(ctxAckBytes.toByteArray());
+        assertEquals(5L, ctxAck.serverId());
+        assertEquals("play.example.com:25565", ctxAck.serverName());
+        assertEquals(12L, ctxAck.backendId());
+        assertEquals("survival-1", ctxAck.backendName());
+        assertEquals("minecraft:overworld", ctxAck.dimId());
+        assertEquals("external_id", ctxAck.method());
+
+        // Имитация бинарного Error от Go-сервера.
+        ByteArrayOutputStream errBytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(errBytes)) {
+            out.writeShort(403);
+            writeUtf(out, "player is not whitelisted");
+        }
+        GraffitiProtocol.ErrorPayload err = GraffitiProtocol.decodeError(errBytes.toByteArray());
+        assertEquals(403, err.code());
+        assertEquals("player is not whitelisted", err.message());
+    }
+
+    @Test
+    void encodesCreateAndDecodesCreateAckSnapshotAndUpdatePush() throws IOException {
+        int red = MapArtPalette.argb(4, MapArtPalette.Tone.HIGH); // 255, 0, 0
+        int[] srcPixels = new int[16 * 8];
+        srcPixels[0] = red;
+        srcPixels[srcPixels.length - 1] = MapArtPalette.argb(1, MapArtPalette.Tone.NORMAL);
+
+        byte[] compressed = GraffitiProtocol.compressArgbToZlibRgba8BinaryAlpha(srcPixels, 16, 8);
+        int[] unpacked = GraffitiProtocol.decompressZlibRgba8ToArgb(compressed, 16, 8);
+        assertArrayEquals(srcPixels, unpacked);
+
+        byte[] qv = RayTriangleMath.packQuadVerts(
+                new Vector3f(1, 0.5f, 0),
+                new Vector3f(1, 0, 0),
+                new Vector3f(0, 0, 0),
+                new Vector3f(0, 0.5f, 0));
+        byte[] createFrameRaw = GraffitiProtocol.encodeCreate(77, List.of(
+                new GraffitiProtocol.CreateLayer(12, 64, -5, 3, 2, qv, 16, 8, 999L, compressed)));
+        GraffitiProtocol.Frame frame = GraffitiProtocol.decodeFrame(createFrameRaw);
+        assertEquals(GraffitiProtocol.MSG_CREATE, frame.type());
+        assertEquals(77, frame.requestId());
+
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(frame.payload()))) {
+            assertEquals(1, in.readUnsignedShort());
+            assertEquals(12, in.readInt());
+            assertEquals(64, in.readInt());
+            assertEquals(-5, in.readInt());
+            assertEquals(3, in.readUnsignedShort());
+            assertEquals(2, in.readUnsignedByte());
+            assertArrayEquals(qv, in.readNBytes(48));
+            assertEquals(1, in.readUnsignedByte());
+            assertEquals(16, in.readUnsignedShort());
+            assertEquals(8, in.readUnsignedShort());
+            assertEquals(999L, in.readLong());
+            int len = in.readInt();
+            assertEquals(compressed.length, len);
+            assertArrayEquals(compressed, in.readNBytes(len));
+            assertEquals(0, in.available());
+        }
+
+        // Имитация бинарного SnapshotBatch и UpdatePush от Go-сервера.
+        UUID authorId = UUID.fromString("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        ByteArrayOutputStream snapBytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(snapBytes)) {
+            out.writeShort(0);
+            out.writeShort(1);
+            out.writeInt(1);
+            out.writeLong(10L);
+            out.writeLong(42L);
+            out.writeLong(authorId.getMostSignificantBits());
+            out.writeLong(authorId.getLeastSignificantBits());
+            writeUtf(out, "Alex");
+            out.writeLong(1700000000000L);
+            out.writeInt(12);
+            out.writeInt(64);
+            out.writeInt(-5);
+            out.writeShort(3);
+            out.writeByte(2);
+            out.write(qv);
+            out.writeByte(1);
+            out.writeShort(16);
+            out.writeShort(8);
+            out.writeLong(999L);
+            out.writeInt(compressed.length);
+            out.write(compressed);
+        }
+        GraffitiProtocol.SnapshotBatch batch = GraffitiProtocol.decodeSnapshot(snapBytes.toByteArray());
+        assertEquals(0, batch.batchIndex());
+        assertEquals(1, batch.batchTotal());
+        assertEquals(1, batch.layers().size());
+        GraffitiProtocol.WireLayer wl = batch.layers().get(0);
+        assertEquals(10L, wl.drawingId());
+        assertEquals("Alex", wl.authorName());
+        assertEquals(16, wl.width());
+        assertEquals(8, wl.height());
+        assertArrayEquals(srcPixels, wl.pixelsArgb());
+
+        ByteArrayOutputStream ackBytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(ackBytes)) {
+            out.writeLong(10L);
+            out.writeLong(42L);
+            out.writeLong(1700000000000L);
+        }
+        GraffitiProtocol.CreateAck ack = GraffitiProtocol.decodeCreateAck(ackBytes.toByteArray());
+        assertEquals(10L, ack.drawingId());
+        assertEquals(42L, ack.seq());
+    }
+
+    @Test
+    void encodesDeleteAndDecodesRoleUpdateAndDeleteNotifications() throws IOException {
+        byte[] delFrameRaw = GraffitiProtocol.encodeDelete(55, 987654321L);
+        GraffitiProtocol.Frame delFrame = GraffitiProtocol.decodeFrame(delFrameRaw);
+        assertEquals(GraffitiProtocol.PROTOCOL_VERSION, delFrame.version());
+        assertEquals(GraffitiProtocol.MSG_DELETE, delFrame.type());
+        assertEquals(55, delFrame.requestId());
+        assertEquals(987654321L, GraffitiProtocol.decodeDeleteAck(delFrame.payload()));
+        assertEquals(987654321L, GraffitiProtocol.decodeDeletePush(delFrame.payload()));
+
+        assertTrue(GraffitiProtocol.decodeRoleUpdate(new byte[]{1}));
+        assertFalse(GraffitiProtocol.decodeRoleUpdate(new byte[]{0}));
+    }
+
+    @Test
+    void rejectsTruncatedAndWrongVersionFrames() {
+        assertThrows(IOException.class, () -> GraffitiProtocol.decodeFrame(new byte[]{0, 2, 1}));
+        assertThrows(IOException.class, () -> GraffitiProtocol.decodeFrame(new byte[]{0, 1, 1, 0, 0, 0, 0, 1}));
+        assertThrows(IOException.class, () -> GraffitiProtocol.decodeFrame(new byte[]{0, 3, 1, 0, 0, 0, 0, 1}));
+    }
+
+    private static void writeUtf(DataOutputStream out, String s) throws IOException {
+        byte[] b = s.getBytes(StandardCharsets.UTF_8);
+        out.writeShort(b.length);
+        out.write(b);
+    }
+}

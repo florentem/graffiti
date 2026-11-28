@@ -1,0 +1,131 @@
+package dev.graffiti.render;
+
+import dev.graffiti.canvas.MapArtPalette;
+import dev.graffiti.net.GraffitiProtocol;
+import dev.graffiti.projection.GraffitiLayerData;
+import dev.graffiti.raycast.RayTriangleMath;
+import net.minecraft.core.BlockPos;
+import org.joml.Vector3f;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class GraffitiWorldStoreTest {
+    @Test
+    void managesSnapshotUpdatePushAndPendingUploadTransitionWithoutDuplicates() {
+        GraffitiWorldStore store = new GraffitiWorldStore();
+        byte[] qv = RayTriangleMath.packQuadVerts(
+                new Vector3f(1, 1, 0),
+                new Vector3f(1, 0, 0),
+                new Vector3f(0, 0, 0),
+                new Vector3f(0, 1, 0));
+        int[] px = new int[16 * 16];
+        px[0] = MapArtPalette.argb(4, MapArtPalette.Tone.HIGH);
+
+        GraffitiLayerData localLayer = GraffitiLayerData.fromQuadVerts48(
+                "live", 0L, 0L, "", new BlockPos(5, 64, 5), 2, 2, qv, 16, 16, 123L, px, 1L);
+
+        // Оптимистически добавляем pending-рисунок при отправке Create.
+        store.addPendingUpload(11, List.of(localLayer));
+        assertEquals(1, store.collectRenderableLayers().size());
+
+        // Получаем CreateAck (seq=7), затем UpdatePush с тем же seq=7 -> pending плавно заменяется серверным слоем!
+        store.markUploadAcked(11, 7L);
+        store.applyUpdatePush(List.of(new GraffitiProtocol.WireLayer(
+                55L, 7L, UUID.randomUUID(), "Alex", 1000L,
+                5, 64, 5, 2, 2, qv, 1, 16, 16, 123L, px)));
+
+        List<GraffitiWorldStore.RenderableLayer> rendered = store.collectRenderableLayers();
+        assertEquals(1, rendered.size());
+        assertEquals(55L, rendered.get(0).data().drawingId());
+        assertEquals(0, rendered.get(0).stackIndex());
+
+        // Второй рисунок на ту же поверхность получает stackIndex = 1 для смещения слоёв без Z-fighting.
+        store.applyUpdatePush(List.of(new GraffitiProtocol.WireLayer(
+                56L, 8L, UUID.randomUUID(), "Steve", 2000L,
+                5, 64, 5, 2, 2, qv, 1, 16, 16, 123L, px)));
+        List<GraffitiWorldStore.RenderableLayer> twoLayers = store.collectRenderableLayers();
+        assertEquals(2, twoLayers.size());
+        assertEquals(0, twoLayers.get(0).stackIndex());
+        assertEquals(1, twoLayers.get(1).stackIndex());
+    }
+
+    @Test
+    void removePendingUploadClearsRejectedCreateImmediately() {
+        GraffitiWorldStore store = new GraffitiWorldStore();
+        byte[] qv = RayTriangleMath.packQuadVerts(
+                new Vector3f(1, 1, 0),
+                new Vector3f(1, 0, 0),
+                new Vector3f(0, 0, 0),
+                new Vector3f(0, 1, 0));
+        int[] px = new int[4 * 16];
+        px[0] = MapArtPalette.argb(4, MapArtPalette.Tone.HIGH);
+        GraffitiLayerData fenceLayer = GraffitiLayerData.fromQuadVerts48(
+                "live", 0L, 0L, "", new BlockPos(1, 64, 1), 0, 2, qv, 4, 16, 123L, px, 1L);
+
+        store.addPendingUpload(42, List.of(fenceLayer));
+        assertEquals(1, store.collectRenderableLayers().size());
+
+        store.removePendingUpload(42);
+        assertEquals(0, store.collectRenderableLayers().size());
+    }
+
+    @Test
+    void isolatesPreviewedLayerHidingOthersAndRestoresAllOnNewLayer() {
+        GraffitiWorldStore store = new GraffitiWorldStore();
+        byte[] qv = RayTriangleMath.packQuadVerts(
+                new Vector3f(1, 1, 0),
+                new Vector3f(1, 0, 0),
+                new Vector3f(0, 0, 0),
+                new Vector3f(0, 1, 0));
+        int[] px = new int[16 * 16];
+        px[0] = MapArtPalette.argb(4, MapArtPalette.Tone.HIGH);
+
+        store.applyUpdatePush(List.of(
+                new GraffitiProtocol.WireLayer(10L, 1L, UUID.randomUUID(), "Steve", 100L, 5, 64, 5, 2, 2, qv, 1, 16, 16, 1L, px),
+                new GraffitiProtocol.WireLayer(20L, 2L, UUID.randomUUID(), "Alex", 200L, 8, 64, 8, 2, 2, qv, 1, 16, 16, 1L, px),
+                new GraffitiProtocol.WireLayer(30L, 3L, UUID.randomUUID(), "Admin", 300L, 12, 64, 12, 2, 2, qv, 1, 16, 16, 1L, px)
+        ));
+
+        // При выборе старого слоя (drawingId=10) остальные слои исчезают, даже если не перекрываются.
+        store.setPreviewTarget(new GraffitiWorldStore.PreviewTarget(false, 10L));
+        List<GraffitiWorldStore.RenderableLayer> isolated = store.collectRenderableLayers();
+        assertEquals(1, isolated.size());
+        assertEquals(10L, isolated.get(0).data().drawingId());
+        assertEquals(0, isolated.get(0).stackIndex());
+
+        // Переключение обратно на «Новый слой» (previewTarget = null) снова показывает все слои.
+        store.setPreviewTarget(null);
+        List<GraffitiWorldStore.RenderableLayer> all = store.collectRenderableLayers();
+        assertEquals(3, all.size());
+
+        // Удаление во время превью удаляет весь рисунок и автоматически возвращает отображение оставшихся слоёв.
+        store.setPreviewTarget(new GraffitiWorldStore.PreviewTarget(false, 10L));
+        assertTrue(store.removeServerDrawing(10L));
+        assertNull(store.getPreviewTarget());
+        assertEquals(2, store.collectRenderableLayers().size());
+
+        // Одиночный режим: изоляция локального слоя, добавление с именем автора и удаление.
+        GraffitiLayerData local1 = GraffitiLayerData.fromQuadVerts48(
+                "live", 0L, 0L, "", new BlockPos(1, 64, 1), 0, 2, qv, 16, 16, 1L, px, 1L);
+        GraffitiLayerData local2 = GraffitiLayerData.fromQuadVerts48(
+                "live", 0L, 0L, "", new BlockPos(2, 64, 2), 0, 2, qv, 16, 16, 1L, px, 2L);
+        store.addLocalStandaloneDrawing(List.of(local1), "PlayerOne");
+        store.addLocalStandaloneDrawing(List.of(local2), "PlayerTwo");
+        List<GraffitiWorldStore.DrawingSummary> localSummaries = store.getDrawingSummaries(false, true);
+        assertEquals(2, localSummaries.size());
+        assertEquals("PlayerOne", localSummaries.get(0).authorName());
+        store.setPreviewTarget(new GraffitiWorldStore.PreviewTarget(true, localSummaries.get(0).drawingId()));
+        List<GraffitiWorldStore.RenderableLayer> localIsolated = store.collectRenderableLayers();
+        assertEquals(1, localIsolated.size());
+        assertEquals(localSummaries.get(0).drawingId(), localIsolated.get(0).data().drawingId());
+
+        assertTrue(store.removeLocalStandaloneDrawing(localSummaries.get(0).drawingId()));
+        assertNull(store.getPreviewTarget());
+        assertTrue(store.removeLocalStandaloneDrawing(localSummaries.get(1).drawingId()));
+        assertTrue(store.getDrawingSummaries(false, true).isEmpty());
+    }
+}

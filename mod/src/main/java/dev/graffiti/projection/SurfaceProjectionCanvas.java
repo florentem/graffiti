@@ -1,0 +1,764 @@
+package dev.graffiti.projection;
+
+import dev.graffiti.camera.FrozenCameraSnapshot;
+import dev.graffiti.canvas.ColorUtils;
+import dev.graffiti.canvas.GraffitiCanvas;
+import dev.graffiti.canvas.MapArtPalette;
+import dev.graffiti.raycast.BakedModelCache;
+import dev.graffiti.raycast.ModelRaycaster;
+import dev.graffiti.raycast.RayTriangleMath;
+import dev.graffiti.raycast.TexturePixelLookup;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.Vec3;
+import org.joml.Vector3fc;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Живой 3D-буфер граффити для Этапов 4-5:
+ * проецирует каждый мазок кисти и ластика в реальном времени прямо на видимые
+ * BakedQuad-поверхности 3D-моделей блоков (с проверкой прозрачности текстуры и окклюзии).
+ */
+public final class SurfaceProjectionCanvas {
+    private static final byte VIS_UNKNOWN = 0;
+    private static final byte VIS_VISIBLE = 1;
+    private static final byte VIS_OCCLUDED_OR_TRANSPARENT = 2;
+    private static final int MAX_UNDO_HISTORY = 24;
+
+    private record DirectHitSet(Set<Integer> hitTexels) {
+    }
+
+    private record HitSurfaceCandidate(
+            SurfaceKey key,
+            BlockPos pos,
+            BakedModelCache.ModelSurface modelSurface,
+            long blockHash,
+            Set<Integer> directTexels) {
+    }
+
+    private static final class MutableSurface {
+        final SurfaceKey key;
+        final BlockPos pos;
+        final int surfaceId;
+        final int face;
+        final BakedModelCache.ModelSurface modelSurface;
+        final int width;
+        final int height;
+        final long blockHash;
+        final int[] pixels;
+        final byte[] visibilityCache;
+        final Vec3 normal;
+        long revision;
+
+        MutableSurface(
+                SurfaceKey key,
+                BlockPos pos,
+                BakedModelCache.ModelSurface modelSurface,
+                int width,
+                int height,
+                long blockHash,
+                long initialRevision) {
+            this.key = key;
+            this.pos = pos.immutable();
+            this.surfaceId = modelSurface.surfaceId();
+            this.modelSurface = modelSurface;
+            this.width = width;
+            this.height = height;
+            this.blockHash = blockHash;
+            this.pixels = new int[width * height];
+            this.visibilityCache = new byte[width * height];
+            this.normal = RayTriangleMath.computeNormal(modelSurface.p0(), modelSurface.p1(), modelSurface.p2());
+            this.face = resolveFaceCode(modelSurface, this.normal);
+            this.revision = initialRevision;
+        }
+
+        boolean hasPaintedPixels() {
+            for (int p : pixels) {
+                if ((p >>> 24) == 255) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        GraffitiLayerData toImmutableLayerData() {
+            return new GraffitiLayerData(
+                    "live:" + key.packedPos() + ":" + surfaceId,
+                    0L,
+                    0L,
+                    "",
+                    pos,
+                    surfaceId,
+                    face,
+                    modelSurface.p0(),
+                    modelSurface.p1(),
+                    modelSurface.p2(),
+                    modelSurface.p3(),
+                    normal,
+                    width,
+                    height,
+                    blockHash,
+                    pixels,
+                    revision);
+        }
+    }
+
+    private record SurfaceUndoEntry(MutableSurface surface, int[] snapshotPixels) {
+    }
+
+    private static final AtomicLong REVISION_SEQ = new AtomicLong(1L);
+
+    static long allocateRevision() {
+        return REVISION_SEQ.incrementAndGet();
+    }
+
+    private final int texelsPerBlock;
+    private final double maxRaycastDistance;
+    private final Map<SurfaceKey, MutableSurface> surfaces = new LinkedHashMap<>();
+
+    private final Deque<List<SurfaceUndoEntry>> undoStack = new ArrayDeque<>();
+    private final Deque<List<SurfaceUndoEntry>> redoStack = new ArrayDeque<>();
+
+    private boolean strokeInProgress = false;
+    private boolean activeStrokeIsEraser = false;
+    private final Map<SurfaceKey, int[]> strokeBeforeSnapshots = new HashMap<>();
+
+    public SurfaceProjectionCanvas(int texelsPerBlock, double maxRaycastDistance) {
+        this.texelsPerBlock = Math.max(1, Math.min(64, texelsPerBlock));
+        this.maxRaycastDistance = Math.max(4.0, maxRaycastDistance);
+    }
+
+    public void beginStroke(boolean isEraser) {
+        strokeInProgress = true;
+        activeStrokeIsEraser = isEraser;
+        strokeBeforeSnapshots.clear();
+    }
+
+    public void endStroke() {
+        if (!strokeInProgress) {
+            return;
+        }
+        strokeInProgress = false;
+        if (strokeBeforeSnapshots.isEmpty()) {
+            return;
+        }
+
+        List<SurfaceUndoEntry> undoEntries = new ArrayList<>();
+        List<SurfaceKey> emptyToRemove = new ArrayList<>();
+        for (Map.Entry<SurfaceKey, int[]> entry : strokeBeforeSnapshots.entrySet()) {
+            MutableSurface ms = surfaces.get(entry.getKey());
+            if (ms == null) {
+                continue;
+            }
+            if (!Arrays.equals(ms.pixels, entry.getValue())) {
+                undoEntries.add(new SurfaceUndoEntry(ms, entry.getValue()));
+            }
+            if (!ms.hasPaintedPixels()) {
+                emptyToRemove.add(entry.getKey());
+            }
+        }
+        for (SurfaceKey k : emptyToRemove) {
+            surfaces.remove(k);
+        }
+        if (!undoEntries.isEmpty()) {
+            pushUndoBatch(undoEntries);
+        }
+        strokeBeforeSnapshots.clear();
+    }
+
+    public void resetActiveStrokePreview() {
+        if (!strokeInProgress || strokeBeforeSnapshots.isEmpty()) {
+            return;
+        }
+        restoreStrokeFromSnapshots();
+    }
+
+    public void cancelActiveStroke() {
+        if (!strokeInProgress) {
+            return;
+        }
+        strokeInProgress = false;
+        restoreStrokeFromSnapshots();
+        strokeBeforeSnapshots.clear();
+    }
+
+    private void restoreStrokeFromSnapshots() {
+        for (Map.Entry<SurfaceKey, int[]> entry : strokeBeforeSnapshots.entrySet()) {
+            MutableSurface ms = surfaces.get(entry.getKey());
+            if (ms != null) {
+                System.arraycopy(entry.getValue(), 0, ms.pixels, 0, ms.pixels.length);
+                ms.revision = REVISION_SEQ.incrementAndGet();
+                if (!ms.hasPaintedPixels()) {
+                    surfaces.remove(entry.getKey());
+                }
+            }
+        }
+    }
+
+    /**
+     * Проецирует мазок кисти (или ластика) из экранных координат GUI в реальном времени
+     * непосредственно на видимые 3D-квады моделей блоков.
+     */
+    public void applyScreenBrushStroke(
+            Minecraft client,
+            ClientLevel level,
+            FrozenCameraSnapshot snapshot,
+            FrozenCameraSnapshot.NormalizedWindow zoom,
+            double mx0,
+            double my0,
+            double mx1,
+            double my1,
+            int guiWidth,
+            int guiHeight,
+            float radiusGuiPx,
+            GraffitiCanvas.BrushShape shape,
+            int mapArtArgb) {
+        if (client == null || level == null || snapshot == null || zoom == null || guiWidth <= 0 || guiHeight <= 0) {
+            return;
+        }
+        if (!strokeInProgress) {
+            beginStroke(false);
+        }
+        if (!activeStrokeIsEraser && !MapArtPalette.isAllowedArgb(mapArtArgb)) {
+            throw new IllegalArgumentException(
+                    "Color is outside the survival map-art palette: " + ColorUtils.toHexRgb(mapArtArgb));
+        }
+
+        FrozenCameraSnapshot.NormalizedWindow zb = zoom.boundsOnZoomedScreen();
+        double zx1 = zb.left() * guiWidth;
+        double zy1 = zb.top() * guiHeight;
+        double zx2 = zb.right() * guiWidth;
+        double zy2 = zb.bottom() * guiHeight;
+
+        float effRadius = Math.max(0.75f, radiusGuiPx);
+        double minScreenX = Math.max(zx1, Math.min(mx0, mx1) - effRadius - 1.0);
+        double maxScreenX = Math.min(zx2 - 0.01, Math.max(mx0, mx1) + effRadius + 1.0);
+        double minScreenY = Math.max(zy1, Math.min(my0, my1) - effRadius - 1.0);
+        double maxScreenY = Math.min(zy2 - 0.01, Math.max(my0, my1) + effRadius + 1.0);
+        if (maxScreenX < minScreenX || maxScreenY < minScreenY) {
+            return;
+        }
+
+        // 1. Находим задетые поверхности моделей. Для длинных отрезков (Shift-линия) идём вдоль полосы отрезка вместо всего AABB.
+        Map<SurfaceKey, HitSurfaceCandidate> candidates = new LinkedHashMap<>();
+        double step = Math.max(0.9, Math.min(2.0, effRadius * 0.28));
+        double segDx = mx1 - mx0;
+        double segDy = my1 - my0;
+        double segLen = Math.hypot(segDx, segDy);
+
+        if (segLen <= 16.0) {
+            for (double sy = minScreenY; sy <= maxScreenY; sy += step) {
+                for (double sx = minScreenX; sx <= maxScreenX; sx += step) {
+                    if (!hitsScreenBrushSegment(sx, sy, mx0, my0, mx1, my1, effRadius, shape)) {
+                        continue;
+                    }
+                    collectRayHit(client, level, snapshot, zoom, sx, sy, guiWidth, guiHeight, candidates);
+                }
+            }
+        } else {
+            double ux = segDx / segLen;
+            double uy = segDy / segLen;
+            double pad = effRadius + 1.0;
+            Set<Long> sampledCells = new HashSet<>();
+            for (double dAlong = 0.0; dAlong <= segLen + step * 0.5; dAlong += step) {
+                double tAlong = Math.min(segLen, dAlong);
+                double cx = mx0 + ux * tAlong;
+                double cy = my0 + uy * tAlong;
+                double bMinX = Math.max(zx1, cx - pad);
+                double bMaxX = Math.min(zx2 - 0.01, cx + pad);
+                double bMinY = Math.max(zy1, cy - pad);
+                double bMaxY = Math.min(zy2 - 0.01, cy + pad);
+                for (double sy = bMinY; sy <= bMaxY; sy += step) {
+                    int iy = (int) Math.floor(sy / step);
+                    for (double sx = bMinX; sx <= bMaxX; sx += step) {
+                        int ix = (int) Math.floor(sx / step);
+                        long cell = (((long) ix) << 32) | (iy & 0xFFFFFFFFL);
+                        if (!sampledCells.add(cell)) {
+                            continue;
+                        }
+                        if (!hitsScreenBrushSegment(sx, sy, mx0, my0, mx1, my1, effRadius, shape)) {
+                            continue;
+                        }
+                        collectRayHit(client, level, snapshot, zoom, sx, sy, guiWidth, guiHeight, candidates);
+                    }
+                }
+            }
+        }
+        collectRayHit(client, level, snapshot, zoom, mx0, my0, guiWidth, guiHeight, candidates);
+        collectRayHit(client, level, snapshot, zoom, mx1, my1, guiWidth, guiHeight, candidates);
+
+        // Для ластика также проверяем все уже начатые поверхности, попадающие в экранный бокс кисти.
+        if (activeStrokeIsEraser) {
+            for (MutableSurface existing : surfaces.values()) {
+                if (!candidates.containsKey(existing.key) && surfaceOverlapsScreenBox(existing, snapshot, zoom, minScreenX, minScreenY, maxScreenX, maxScreenY, guiWidth, guiHeight)) {
+                    candidates.put(existing.key, new HitSurfaceCandidate(
+                            existing.key, existing.pos, existing.modelSurface, existing.blockHash, Set.of()));
+                }
+            }
+        }
+
+        int writeColor = activeStrokeIsEraser ? 0 : mapArtArgb;
+
+        // 2. Для каждого задетого квада проверяем проекцию каждого текселя на мазок кисти.
+        for (HitSurfaceCandidate cand : candidates.values()) {
+            MutableSurface ms = surfaces.get(cand.key());
+            if (ms == null) {
+                if (activeStrokeIsEraser) {
+                    continue;
+                }
+                RayTriangleMath.SurfaceDims dims = RayTriangleMath.computeSurfaceResolution(
+                        cand.modelSurface().p0(),
+                        cand.modelSurface().p1(),
+                        cand.modelSurface().p2(),
+                        cand.modelSurface().p3(),
+                        texelsPerBlock,
+                        1,
+                        64);
+                ms = new MutableSurface(
+                        cand.key(),
+                        cand.pos(),
+                        cand.modelSurface(),
+                        dims.width(),
+                        dims.height(),
+                        cand.blockHash(),
+                        REVISION_SEQ.incrementAndGet());
+                surfaces.put(cand.key(), ms);
+            }
+
+            if (!strokeBeforeSnapshots.containsKey(ms.key)) {
+                strokeBeforeSnapshots.put(ms.key, ms.pixels.clone());
+            }
+
+            boolean modified = false;
+            Vector3fc p0 = ms.modelSurface.p0();
+            Vector3fc p1 = ms.modelSurface.p1();
+            Vector3fc p2 = ms.modelSurface.p2();
+            Vector3fc p3 = ms.modelSurface.p3();
+
+            for (int ty = 0; ty < ms.height; ty++) {
+                double qV = (ty + 0.5) / ms.height;
+                for (int tx = 0; tx < ms.width; tx++) {
+                    double qU = (tx + 0.5) / ms.width;
+                    int idx = ty * ms.width + tx;
+                    int packedDirect = (ty << 16) | (tx & 0xFFFF);
+                    boolean directHit = cand.directTexels().contains(packedDirect);
+
+                    Vec3 localPt = RayTriangleMath.bilinearQuadPoint(p0, p1, p2, p3, qU, qV);
+                    Vec3 worldPt = new Vec3(
+                            ms.pos.getX() + localPt.x,
+                            ms.pos.getY() + localPt.y,
+                            ms.pos.getZ() + localPt.z);
+
+                    boolean screenHit = directHit;
+                    if (!screenHit) {
+                        FrozenCameraSnapshot.ScreenPoint sp = snapshot.worldToScreen(worldPt, zoom);
+                        if (sp != null) {
+                            double sxGui = sp.normX() * guiWidth;
+                            double syGui = sp.normY() * guiHeight;
+                            if (sxGui >= zx1 && sxGui < zx2 && syGui >= zy1 && syGui < zy2
+                                    && hitsScreenBrushSegment(sxGui, syGui, mx0, my0, mx1, my1, effRadius, shape)) {
+                                screenHit = true;
+                            }
+                        }
+                    }
+
+                    if (!screenHit) {
+                        continue;
+                    }
+                    if (!activeStrokeIsEraser) {
+                        if (directHit) {
+                            // Прямой луч камеры попал в непрозрачный участок этого текселя — видим гарантированно.
+                            ms.visibilityCache[idx] = VIS_VISIBLE;
+                        } else if (!isTexelVisibleAndOpaque(client, level, snapshot, ms, tx, ty, worldPt)) {
+                            continue;
+                        }
+                    }
+                    if (ms.pixels[idx] != writeColor) {
+                        ms.pixels[idx] = writeColor;
+                        modified = true;
+                    }
+                }
+            }
+
+            if (modified) {
+                ms.revision = REVISION_SEQ.incrementAndGet();
+            }
+        }
+    }
+
+    /**
+     * Проверяет попадание луча в уже нарисованное 3D-граффити на поверхности (для Пипетки).
+     * Возвращает null, если по лучу ещё ничего не нарисовано на холсте.
+     */
+    public Integer samplePaintedColorAlongRay(
+            Minecraft client,
+            ClientLevel level,
+            Vec3 origin,
+            Vec3 dir) {
+        ModelRaycaster.TexelHit hit = ModelRaycaster.raycastVisibleTexel(client, level, origin, dir, maxRaycastDistance);
+        if (hit == null) {
+            return null;
+        }
+        SurfaceKey key = SurfaceKey.of(hit.pos(), hit.surfaceId());
+        MutableSurface ms = surfaces.get(key);
+        if (ms == null) {
+            return null;
+        }
+        int tx = Math.max(0, Math.min(ms.width - 1, (int) Math.floor(hit.quadU() * ms.width)));
+        int ty = Math.max(0, Math.min(ms.height - 1, (int) Math.floor(hit.quadV() * ms.height)));
+        int argb = ms.pixels[ty * ms.width + tx];
+        return (argb >>> 24) == 255 ? argb : null;
+    }
+
+    public boolean canUndo() {
+        return !undoStack.isEmpty();
+    }
+
+    public boolean canRedo() {
+        return !redoStack.isEmpty();
+    }
+
+    public boolean undo() {
+        if (undoStack.isEmpty()) {
+            return false;
+        }
+        List<SurfaceUndoEntry> entries = undoStack.pop();
+        List<SurfaceUndoEntry> redoEntries = new ArrayList<>(entries.size());
+        for (SurfaceUndoEntry e : entries) {
+            MutableSurface ms = e.surface();
+            redoEntries.add(new SurfaceUndoEntry(ms, ms.pixels.clone()));
+            System.arraycopy(e.snapshotPixels(), 0, ms.pixels, 0, ms.pixels.length);
+            ms.revision = REVISION_SEQ.incrementAndGet();
+            if (ms.hasPaintedPixels()) {
+                surfaces.put(ms.key, ms);
+            } else {
+                surfaces.remove(ms.key);
+            }
+        }
+        redoStack.push(redoEntries);
+        return true;
+    }
+
+    public boolean redo() {
+        if (redoStack.isEmpty()) {
+            return false;
+        }
+        List<SurfaceUndoEntry> entries = redoStack.pop();
+        List<SurfaceUndoEntry> undoEntries = new ArrayList<>(entries.size());
+        for (SurfaceUndoEntry e : entries) {
+            MutableSurface ms = e.surface();
+            undoEntries.add(new SurfaceUndoEntry(ms, ms.pixels.clone()));
+            System.arraycopy(e.snapshotPixels(), 0, ms.pixels, 0, ms.pixels.length);
+            ms.revision = REVISION_SEQ.incrementAndGet();
+            if (ms.hasPaintedPixels()) {
+                surfaces.put(ms.key, ms);
+            } else {
+                surfaces.remove(ms.key);
+            }
+        }
+        undoStack.push(undoEntries);
+        return true;
+    }
+
+    public void clear() {
+        if (surfaces.isEmpty()) {
+            return;
+        }
+        List<SurfaceUndoEntry> undoEntries = new ArrayList<>(surfaces.size());
+        for (MutableSurface ms : surfaces.values()) {
+            if (ms.hasPaintedPixels()) {
+                undoEntries.add(new SurfaceUndoEntry(ms, ms.pixels.clone()));
+                Arrays.fill(ms.pixels, 0);
+                ms.revision = REVISION_SEQ.incrementAndGet();
+            }
+        }
+        surfaces.clear();
+        if (!undoEntries.isEmpty()) {
+            pushUndoBatch(undoEntries);
+        }
+    }
+
+    public boolean hasPaintedPixels() {
+        for (MutableSurface ms : surfaces.values()) {
+            if (ms.hasPaintedPixels()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public int countPaintedTexels() {
+        int total = 0;
+        for (MutableSurface ms : surfaces.values()) {
+            for (int p : ms.pixels) {
+                if ((p >>> 24) == 255) {
+                    total++;
+                }
+            }
+        }
+        return total;
+    }
+
+    public int surfaceCount() {
+        int cnt = 0;
+        for (MutableSurface ms : surfaces.values()) {
+            if (ms.hasPaintedPixels()) {
+                cnt++;
+            }
+        }
+        return cnt;
+    }
+
+    /**
+     * Возвращает все непустые 3D-слои для немедленного рендера в мире и отправки на Go-сервер.
+     */
+    public List<GraffitiLayerData> exportPaintedLayers() {
+        List<GraffitiLayerData> out = new ArrayList<>(surfaces.size());
+        for (MutableSurface ms : surfaces.values()) {
+            if (ms.hasPaintedPixels()) {
+                out.add(ms.toImmutableLayerData());
+            }
+        }
+        return out;
+    }
+
+    public static long computeBlockStateHash(BlockState state) {
+        if (state == null) {
+            return 0L;
+        }
+        long h = 0xcbf29ce484222325L;
+        String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
+        h = fnv1aString(h, id);
+        if (!state.getProperties().isEmpty()) {
+            h = fnv1aString(h, state.toString());
+        }
+        return h == 0L ? 1L : h;
+    }
+
+    public static boolean hitsScreenBrushSegment(
+            double px,
+            double py,
+            double x0,
+            double y0,
+            double x1,
+            double y1,
+            float radius,
+            GraffitiCanvas.BrushShape shape) {
+        return GraffitiCanvas.hitsShapeSegment(px, py, x0, y0, x1, y1, radius, shape);
+    }
+
+    private void collectRayHit(
+            Minecraft client,
+            ClientLevel level,
+            FrozenCameraSnapshot snapshot,
+            FrozenCameraSnapshot.NormalizedWindow zoom,
+            double sxGui,
+            double syGui,
+            int guiWidth,
+            int guiHeight,
+            Map<SurfaceKey, HitSurfaceCandidate> out) {
+        double normX = Math.max(0.0, Math.min(1.0, sxGui / guiWidth));
+        double normY = Math.max(0.0, Math.min(1.0, syGui / guiHeight));
+        Vec3 dir = snapshot.screenRay(normX, normY, zoom);
+        ModelRaycaster.TexelHit hit = ModelRaycaster.raycastVisibleTexel(
+                client, level, snapshot.position(), dir, maxRaycastDistance);
+        if (hit == null || hit.modelSurface() == null) {
+            return;
+        }
+
+        SurfaceKey key = SurfaceKey.of(hit.pos(), hit.surfaceId());
+        HitSurfaceCandidate cand = out.get(key);
+        if (cand == null) {
+            BlockState state = level.getBlockState(hit.pos());
+            long blockHash = computeBlockStateHash(state);
+            cand = new HitSurfaceCandidate(key, hit.pos(), hit.modelSurface(), blockHash, new HashSet<>());
+            out.put(key, cand);
+        }
+        RayTriangleMath.SurfaceDims dims = RayTriangleMath.computeSurfaceResolution(
+                cand.modelSurface().p0(),
+                cand.modelSurface().p1(),
+                cand.modelSurface().p2(),
+                cand.modelSurface().p3(),
+                texelsPerBlock,
+                1,
+                64);
+        int tx = Math.max(0, Math.min(dims.width() - 1, (int) Math.floor(hit.quadU() * dims.width())));
+        int ty = Math.max(0, Math.min(dims.height() - 1, (int) Math.floor(hit.quadV() * dims.height())));
+        cand.directTexels().add((ty << 16) | (tx & 0xFFFF));
+    }
+
+    private boolean surfaceOverlapsScreenBox(
+            MutableSurface ms,
+            FrozenCameraSnapshot snapshot,
+            FrozenCameraSnapshot.NormalizedWindow zoom,
+            double minX,
+            double minY,
+            double maxX,
+            double maxY,
+            int guiW,
+            int guiH) {
+        Vector3fc[] verts = {ms.modelSurface.p0(), ms.modelSurface.p1(), ms.modelSurface.p2(), ms.modelSurface.p3()};
+        double sMinX = Double.POSITIVE_INFINITY;
+        double sMinY = Double.POSITIVE_INFINITY;
+        double sMaxX = Double.NEGATIVE_INFINITY;
+        double sMaxY = Double.NEGATIVE_INFINITY;
+        boolean anyVisible = false;
+        for (Vector3fc v : verts) {
+            Vec3 wp = new Vec3(ms.pos.getX() + v.x(), ms.pos.getY() + v.y(), ms.pos.getZ() + v.z());
+            FrozenCameraSnapshot.ScreenPoint sp = snapshot.worldToScreen(wp, zoom);
+            if (sp == null) {
+                continue;
+            }
+            anyVisible = true;
+            double sx = sp.normX() * guiW;
+            double sy = sp.normY() * guiH;
+            sMinX = Math.min(sMinX, sx);
+            sMinY = Math.min(sMinY, sy);
+            sMaxX = Math.max(sMaxX, sx);
+            sMaxY = Math.max(sMaxY, sy);
+        }
+        if (!anyVisible) {
+            return false;
+        }
+        return sMaxX >= minX && sMinX <= maxX && sMaxY >= minY && sMinY <= maxY;
+    }
+
+    private boolean isTexelVisibleAndOpaque(
+            Minecraft client,
+            ClientLevel level,
+            FrozenCameraSnapshot snapshot,
+            MutableSurface ms,
+            int tx,
+            int ty,
+            Vec3 centerWorldPt) {
+        int idx = ty * ms.width + tx;
+        byte cached = ms.visibilityCache[idx];
+        if (cached != VIS_UNKNOWN) {
+            return cached == VIS_VISIBLE;
+        }
+
+        double centerU = (tx + 0.5) / ms.width;
+        double centerV = (ty + 0.5) / ms.height;
+        if (isSubPointVisibleAndOpaque(client, level, snapshot, ms, centerU, centerV, centerWorldPt)) {
+            ms.visibilityCache[idx] = VIS_VISIBLE;
+            return true;
+        }
+
+        // Если центр текселя слегка закрыт углом переднего блока, проверяем 4 его внутренних угла:
+        // если хотя бы край текселя торчит наружу и непрозрачен — позволяем его закрасить.
+        double du = 0.36 / ms.width;
+        double dv = 0.36 / ms.height;
+        double[][] offsets = {
+                {-du, -dv},
+                {du, -dv},
+                {-du, dv},
+                {du, dv}
+        };
+        Vector3fc p0 = ms.modelSurface.p0();
+        Vector3fc p1 = ms.modelSurface.p1();
+        Vector3fc p2 = ms.modelSurface.p2();
+        Vector3fc p3 = ms.modelSurface.p3();
+
+        for (double[] off : offsets) {
+            double qU = Math.max(0.01, Math.min(0.99, centerU + off[0]));
+            double qV = Math.max(0.01, Math.min(0.99, centerV + off[1]));
+            Vec3 localPt = RayTriangleMath.bilinearQuadPoint(p0, p1, p2, p3, qU, qV);
+            Vec3 subWorldPt = new Vec3(
+                    ms.pos.getX() + localPt.x,
+                    ms.pos.getY() + localPt.y,
+                    ms.pos.getZ() + localPt.z);
+            if (isSubPointVisibleAndOpaque(client, level, snapshot, ms, qU, qV, subWorldPt)) {
+                ms.visibilityCache[idx] = VIS_VISIBLE;
+                return true;
+            }
+        }
+
+        ms.visibilityCache[idx] = VIS_OCCLUDED_OR_TRANSPARENT;
+        return false;
+    }
+
+    private boolean isSubPointVisibleAndOpaque(
+            Minecraft client,
+            ClientLevel level,
+            FrozenCameraSnapshot snapshot,
+            MutableSurface ms,
+            double qU,
+            double qV,
+            Vec3 worldPt) {
+        BakedModelCache.ModelSurface m = ms.modelSurface;
+        float uAtlas = RayTriangleMath.bilinearScalar(m.u0(), m.u1(), m.u2(), m.u3(), qU, qV);
+        float vAtlas = RayTriangleMath.bilinearScalar(m.v0(), m.v1(), m.v2(), m.v3(), qU, qV);
+        if (TexturePixelLookup.isTransparent(client, m, uAtlas, vAtlas)) {
+            return false;
+        }
+
+        if (snapshot != null) {
+            Vec3 toPt = worldPt.subtract(snapshot.position());
+            double dist = toPt.length();
+            if (dist > 1e-4) {
+                if (dist > maxRaycastDistance + 0.05) {
+                    return false;
+                }
+                ModelRaycaster.TexelHit blocker = ModelRaycaster.raycastVisibleTexel(
+                        client, level, snapshot.position(), toPt, dist + 0.05);
+                if (blocker != null) {
+                    SurfaceKey blockerKey = SurfaceKey.of(blocker.pos(), blocker.surfaceId());
+                    if (!blockerKey.equals(ms.key) && blocker.distance() < dist - 0.03) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private void pushUndoBatch(List<SurfaceUndoEntry> entries) {
+        if (undoStack.size() >= MAX_UNDO_HISTORY) {
+            undoStack.removeLast();
+        }
+        undoStack.push(entries);
+        redoStack.clear();
+    }
+
+    private static int resolveFaceCode(BakedModelCache.ModelSurface s, Vec3 n) {
+        if (s.cullDirection() != null) {
+            return s.cullDirection().get3DDataValue();
+        }
+        double ax = Math.abs(n.x);
+        double ay = Math.abs(n.y);
+        double az = Math.abs(n.z);
+        if (ax >= 0.99 && ay < 0.05 && az < 0.05) {
+            return (n.x >= 0 ? Direction.EAST : Direction.WEST).get3DDataValue();
+        }
+        if (ay >= 0.99 && ax < 0.05 && az < 0.05) {
+            return (n.y >= 0 ? Direction.UP : Direction.DOWN).get3DDataValue();
+        }
+        if (az >= 0.99 && ax < 0.05 && ay < 0.05) {
+            return (n.z >= 0 ? Direction.SOUTH : Direction.NORTH).get3DDataValue();
+        }
+        return 6; // FaceArbitrary на Go-сервере.
+    }
+
+    private static long fnv1aString(long h, String s) {
+        for (int i = 0; i < s.length(); i++) {
+            h ^= (s.charAt(i) & 0xFFFF);
+            h *= 0x100000001b3L;
+        }
+        return h;
+    }
+}

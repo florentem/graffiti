@@ -1,0 +1,54 @@
+# Gradle & Java build outputs
+.gradle/
+build/
+out/
+bin/
+*.class
+*.jar
+!mod/gradle/wrapper/gradle-wrapper.jar
+hs_err_pid*.log
+replay_pid*.log
+
+# Minecraft / Fabric dev runtime
+run/
+logs/
+.fabric/
+remappedSrc/
+
+# Go binaries & test outputs
+server/graffiti-server
+server/cmd/graffiti-server/graffiti-server
+*.exe
+*.test
+*.out
+
+# Server runtime data, databases, sockets & local configs
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sock
+config.json
+whitelist.json
+admins.json
+mirrors.json
+graffiti-client.json
+.env
+.env.*
+*.pem
+*.key
+*.crt
+
+# IDE & OS
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.settings/
+.project
+.classpath
+.DS_Store
+Thumbs.db
+*~

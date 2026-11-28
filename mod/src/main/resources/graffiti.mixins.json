@@ -1,0 +1,24 @@
+{
+  "required": true,
+  "package": "dev.graffiti.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "BiomeManagerAccessor",
+    "CameraAccessor",
+    "CameraFreezeMixin",
+    "ClientPacketListenerMixin",
+    "CustomPacketPayloadSnifferMixin",
+    "GameRendererFreezeMixin",
+    "HudFreezeMixin",
+    "ProjectionZoomMixin",
+    "RenderSetupAccessor",
+    "RenderTypeAccessor",
+    "SpriteContentsAccessor"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  },
+  "overwrites": {
+    "requireAnnotations": true
+  }
+}

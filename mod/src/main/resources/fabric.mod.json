@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "graffiti",
+  "version": "${version}",
+  "name": "Graffiti",
+  "description": "Multiplayer block-face graffiti mod for Minecraft 26.3 (Fabric client).",
+  "authors": [
+    "Graffiti"
+  ],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "dev.graffiti.GraffitiClientMod"
+    ]
+  },
+  "mixins": [
+    "graffiti.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~26.3",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}

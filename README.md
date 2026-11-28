@@ -1,0 +1,48 @@
+# Graffiti
+
+Client-side Fabric mod (`mod/`) and standalone Go sync server (`server/`) for painting persistent 2D pixel layers onto 3D Minecraft block and `BlockEntity` surfaces without server-side Minecraft plugins.
+
+## Layout & Stack
+
+- `mod/` — Fabric client mod (Minecraft `26.3`, Java `25`, Fabric Loader `>=0.20.1`, Fabric API `0.166.2+26.3`, Fabric Loom `1.19-SNAPSHOT`, MIT)
+- `server/` — Standalone Go `1.26` server (`cmd/graffiti-server`, SQLite via `modernc.org/sqlite`, WebSocket via `github.com/coder/websocket`)
+
+## Build & Test
+
+### Client Mod (`mod/`)
+
+```bash
+cd mod
+./gradlew test build
+# Output: mod/build/libs/graffiti-0.1.0.jar
+```
+
+### Sync Server (`server/`)
+
+```bash
+cd server
+go test ./...
+go build ./cmd/graffiti-server
+```
+
+Docker Compose builds a non-root distroless image (`gcr.io/distroless/static-debian12:nonroot`) exposing port `8080` (`127.0.0.1:8080` by default) with persistent `/data` storage:
+
+```bash
+cd server
+docker compose up -d --build
+```
+
+## Architecture
+
+- **Binary Protocol v2** (`server/internal/protocol`, `mod/src/main/java/dev/graffiti/net/GraffitiProtocol.java`): Big-endian `8`-byte framed messages over WebSocket (`/ws` and `/`; healthcheck at `/healthz`).
+- **Auth & Roles**: Challenge-response Mojang session verification (`MsgHello` -> `MsgAuthChallenge` -> `MsgAuth`/`MsgAuthAck`) with resumable session tokens. Access requires `whitelist.json`; admin privileges are stored independently in `admins.json` (live-updated via `MsgRoleUpdate`).
+- **Backend World Resolution**: Maps server mirror addresses (`mirrors.json`) and identifies backend worlds via `external_world_id` plugin channels (`xaerominimap:main`, `xaeroworldmap:main`, `worldinfo:world_id`), falling back to `BiomeZoomSeed` and chunk fingerprints.
+- **Sync & Moderation**: Viewport chunk-radius subscriptions (`MsgSubscribe` -> `MsgSnapshot`), drawing uploads (`MsgCreate` -> `MsgUpdatePush`), and admin-only soft deletion (`MsgDelete` -> `MsgDeletePush`).
+- **Surface Projection & Palette**: Raycasts baked block and `BlockEntity` geometry (`mod/src/main/java/dev/graffiti/raycast/`), stores projected surface quads (`QuadVerts`), and compresses RGBA8 binary-alpha texels (`zlib`) quantized to Minecraft's survival `61 x 3` `MapColor` palette (`HIGH`, `NORMAL`, `LOW`).
+- **Localization**: Client strings in `mod/src/main/resources/assets/graffiti/lang/` (`en_us.json`, `ru_ru.json`); server logs and CLI responses are English-only.
+
+## Dev Reference
+
+- **Client**: Press `G` (`/graffiti select`) to freeze the camera and select/draw; admins can isolate and delete existing layers. Commands: `/graffiti context` (`/graffiti status`), `/graffiti selection [clear]`, `/graffiti reconnect`, `/graffiti reload`. Config: `.minecraft/config/graffiti-client.json` (`serverUrl` defaults to `ws://127.0.0.1:8080/ws`).
+- **Server CLI** (stdin or `graffiti-server ctl <cmd>` via `graffiti-ctl.sock`): `whitelist <add|remove|list>`, `admin <add|remove|list>`, `mirror <add|remove|list>`, `backend <list|rename|merge>`, `help`, `stop`.
+- **Server Config / Env**: Defaults to `./data` (`/data` in Docker) storing `config.json` (`config_version: 2`), `graffiti.db`, `whitelist.json`, `admins.json`, `mirrors.json`, and `graffiti-ctl.sock`. Env overrides: `GRAFFITI_LISTEN_ADDR`, `GRAFFITI_DATA_DIR`, `GRAFFITI_DB_PATH`, `GRAFFITI_WHITELIST_PATH`, `GRAFFITI_ADMINS_PATH`, `GRAFFITI_MIRRORS_PATH`, `GRAFFITI_CONTROL_SOCKET`, `GRAFFITI_LOG_LEVEL`, `GRAFFITI_TLS_ENABLED`, `GRAFFITI_TLS_CERT`, `GRAFFITI_TLS_KEY`.
