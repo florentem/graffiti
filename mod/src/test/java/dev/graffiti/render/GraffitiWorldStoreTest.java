@@ -128,4 +128,35 @@ class GraffitiWorldStoreTest {
         assertTrue(store.removeLocalStandaloneDrawing(localSummaries.get(1).drawingId()));
         assertTrue(store.getDrawingSummaries(false, true).isEmpty());
     }
+
+    @Test
+    void repeatedSnapshotKeepsKnownServerLayersSoTexturesAreNotReuploaded() {
+        GraffitiWorldStore store = new GraffitiWorldStore();
+        byte[] qv = RayTriangleMath.packQuadVerts(
+                new Vector3f(1, 1, 0),
+                new Vector3f(1, 0, 0),
+                new Vector3f(0, 0, 0),
+                new Vector3f(0, 1, 0));
+        int[] px = new int[16 * 16];
+        px[0] = MapArtPalette.argb(4, MapArtPalette.Tone.HIGH);
+        GraffitiProtocol.WireLayer a = new GraffitiProtocol.WireLayer(
+                55L, 7L, UUID.randomUUID(), "Alex", 1000L, 5, 64, 5, 2, 2, qv, 1, 16, 16, 123L, px);
+        GraffitiProtocol.WireLayer b = new GraffitiProtocol.WireLayer(
+                56L, 8L, UUID.randomUUID(), "Steve", 2000L, 6, 64, 5, 2, 2, qv, 1, 16, 16, 123L, px);
+
+        store.applySnapshotBatch(new GraffitiProtocol.SnapshotBatch(0, 1, List.of(a)));
+        GraffitiLayerData first = store.collectRenderableLayers().get(0).data();
+
+        store.applySnapshotBatch(new GraffitiProtocol.SnapshotBatch(0, 1, List.of(a, b)));
+        List<GraffitiWorldStore.RenderableLayer> after = store.collectRenderableLayers();
+        assertEquals(2, after.size());
+        assertSame(first, after.get(0).data());
+        assertEquals(first.revision(), after.get(0).data().revision());
+        assertEquals(56L, after.get(1).data().drawingId());
+
+        // Слой, которого нет в новом снимке, уходит.
+        store.applySnapshotBatch(new GraffitiProtocol.SnapshotBatch(0, 1, List.of(b)));
+        assertEquals(1, store.collectRenderableLayers().size());
+        assertEquals(56L, store.collectRenderableLayers().get(0).data().drawingId());
+    }
 }
