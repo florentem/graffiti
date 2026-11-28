@@ -191,9 +191,16 @@ public final class GraffitiWorldStore {
             expectedSnapshotBatches = batch.batchTotal();
         }
 
+        // Серверный слой с тем же ключом неизменяем (рисунки только создаются и удаляются целиком),
+        // поэтому известный экземпляр переиспользуется: та же ревизия — нет перезаливки атласа и пересборки склеек.
+        Map<String, GraffitiLayerData> known = new HashMap<>(serverLayers.size() * 2);
+        for (GraffitiLayerData existing : serverLayers) {
+            known.put(existing.cacheKey(), existing);
+        }
         List<GraffitiLayerData> converted = new ArrayList<>(batch.layers().size());
         for (GraffitiProtocol.WireLayer wl : batch.layers()) {
-            converted.add(fromWireLayer(wl));
+            GraffitiLayerData existing = known.get(serverCacheKey(wl));
+            converted.add(existing != null ? existing : fromWireLayer(wl));
         }
         incomingSnapshotBatches.put(batch.batchIndex(), converted);
 
@@ -350,11 +357,14 @@ public final class GraffitiWorldStore {
         return out;
     }
 
+    private static String serverCacheKey(GraffitiProtocol.WireLayer wl) {
+        return "srv:" + wl.drawingId() + ":" + BlockPos.asLong(wl.blockX(), wl.blockY(), wl.blockZ()) + ":" + wl.surfaceId();
+    }
+
     private GraffitiLayerData fromWireLayer(GraffitiProtocol.WireLayer wl) {
         BlockPos pos = new BlockPos(wl.blockX(), wl.blockY(), wl.blockZ());
-        String key = "srv:" + wl.drawingId() + ":" + pos.asLong() + ":" + wl.surfaceId();
         return GraffitiLayerData.fromQuadVerts48(
-                key,
+                serverCacheKey(wl),
                 wl.drawingId(),
                 wl.seq(),
                 wl.authorName(),
