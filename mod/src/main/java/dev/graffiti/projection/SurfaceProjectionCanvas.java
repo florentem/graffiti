@@ -98,7 +98,7 @@ public final class SurfaceProjectionCanvas {
 
         GraffitiLayerData toImmutableLayerData() {
             return new GraffitiLayerData(
-                    "live:" + key.packedPos() + ":" + surfaceId,
+                    LIVE_KEY_PREFIX + key.packedPos() + ":" + surfaceId,
                     0L,
                     0L,
                     "",
@@ -120,6 +120,9 @@ public final class SurfaceProjectionCanvas {
 
     private record SurfaceUndoEntry(MutableSurface surface, int[] snapshotPixels) {
     }
+
+    /** Префикс cacheKey слоёв живого черновика: рендерер рисует их отдельно поверх склейки. */
+    public static final String LIVE_KEY_PREFIX = "live:";
 
     private static final AtomicLong REVISION_SEQ = new AtomicLong(1L);
 

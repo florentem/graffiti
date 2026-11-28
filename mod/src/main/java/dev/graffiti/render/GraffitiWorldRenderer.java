@@ -3,6 +3,7 @@ package dev.graffiti.render;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.vertex.PoseStack;
 import dev.graffiti.projection.GraffitiLayerData;
+import dev.graffiti.projection.SurfaceKey;
 import dev.graffiti.projection.SurfaceProjectionCanvas;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
@@ -26,12 +27,15 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 3D-рендерер граффити прямо на квадах моделей блоков в мире (живой черновик + локальные и серверные рисунки).
+ * Стопка слоёв одной поверхности склеивается в одну картинку (LayerCompositor), живой черновик рисуется поверх.
  * Пиксели слоёв лежат в общем атласе (LayerAtlas): один вызов отрисовки на страницу атласа, а не на слой.
  * Использует LevelRenderEvents.COLLECT_SUBMITS и RenderTypes.entityCutoutZOffset,
  * обеспечивая глубину, затенение по освещённости мира и отсутствие Z-fighting.
@@ -45,11 +49,23 @@ public final class GraffitiWorldRenderer {
         long lastUsedFrame;
     }
 
+    private static final class CachedComposite {
+        final long signature;
+        final GraffitiLayerData data;
+        long lastUsedFrame;
+
+        CachedComposite(long signature, GraffitiLayerData data) {
+            this.signature = signature;
+            this.data = data;
+        }
+    }
+
     /** Квад в координатах относительно камеры: 4 вершины × (x, y, z, u, v). */
     private record AtlasQuad(float[] verts, int light, float nx, float ny, float nz) {
     }
 
     private static final AtomicInteger TEX_SEQ = new AtomicInteger();
+    private static final AtomicLong COMPOSITE_REVISION_SEQ = new AtomicLong();
     // Постоянное радиальное масштабирование к камере (дополнительно к VIEW_OFFSET_Z_LAYERING):
     // исключает Z-fighting без смещения вдоль нормали, поэтому на внешних углах нет щелей.
     private static final double BASE_CAMERA_Z_PULL = 0.00045;
@@ -62,6 +78,7 @@ public final class GraffitiWorldRenderer {
     private final GraffitiWorldStore store;
     private final LayerAtlas atlas = new LayerAtlas();
     private final Map<String, CachedLayer> layerCache = new HashMap<>();
+    private final Map<SurfaceKey, CachedComposite> compositeCache = new HashMap<>();
     // BlockState — общие неизменяемые экземпляры, поэтому хеш (строковый и дорогой) считаем один раз на состояние.
     private final Map<BlockState, Long> blockHashCache = new IdentityHashMap<>();
     private long frameCounter = 0L;
@@ -81,6 +98,7 @@ public final class GraffitiWorldRenderer {
             releasePage(tm, page);
         }
         layerCache.clear();
+        compositeCache.clear();
         blockHashCache.clear();
     }
 
@@ -104,42 +122,31 @@ public final class GraffitiWorldRenderer {
         Frustum frustum = camera.cullFrustum;
         Map<LayerAtlas.Page, List<AtlasQuad>> quadsByPage = new HashMap<>();
 
+        // Сохранённые слои группируются по поверхности (в порядке стопки снизу вверх), живой черновик — отдельно поверх.
+        Map<SurfaceKey, List<GraffitiLayerData>> bySurface = new LinkedHashMap<>();
+        List<GraffitiLayerData> live = new ArrayList<>();
         for (GraffitiWorldStore.RenderableLayer rl : layers) {
             GraffitiLayerData d = rl.data();
-            BlockPos pos = d.blockPos();
-            if (!level.getChunkSource().hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) {
-                continue;
+            if (d.cacheKey().startsWith(SurfaceProjectionCanvas.LIVE_KEY_PREFIX)) {
+                live.add(d);
+            } else {
+                bySurface.computeIfAbsent(SurfaceKey.of(d.blockPos(), d.surfaceId()), k -> new ArrayList<>(2)).add(d);
             }
-            BlockState state = level.getBlockState(pos);
-            if (state.isAir()) {
-                continue;
-            }
-            if (d.blockHash() != 0L
-                    && blockHashCache.computeIfAbsent(state, SurfaceProjectionCanvas::computeBlockStateHash) != d.blockHash()) {
-                continue;
-            }
+        }
 
-            Vec3 n = d.normal();
-            if (!isQuadFrontFacing(camPos, pos, d.p0(), n)) {
+        for (Map.Entry<SurfaceKey, List<GraffitiLayerData>> entry : bySurface.entrySet()) {
+            List<GraffitiLayerData> valid = filterValidForCurrentBlock(level, entry.getValue());
+            if (valid.isEmpty()) {
                 continue;
             }
-            // Квады моделей могут чуть выходить за пределы блока, поэтому коробка с запасом.
-            if (frustum != null && !frustum.isVisible(new AABB(pos).inflate(0.5))) {
-                continue;
+            GraffitiLayerData top = valid.size() == 1 ? valid.get(0) : getOrBuildComposite(entry.getKey(), valid);
+            appendQuad(tm, level, camPos, frustum, quadsByPage, top, 0);
+        }
+        for (GraffitiLayerData d : live) {
+            if (!filterValidForCurrentBlock(level, List.of(d)).isEmpty()) {
+                int stack = bySurface.containsKey(SurfaceKey.of(d.blockPos(), d.surfaceId())) ? 1 : 0;
+                appendQuad(tm, level, camPos, frustum, quadsByPage, d, stack);
             }
-
-            CachedLayer cached = getOrUploadLayer(tm, d);
-            if (cached == null) {
-                continue;
-            }
-            cached.lastUsedFrame = frameCounter;
-
-            float nx = (float) n.x;
-            float ny = (float) n.y;
-            float nz = (float) n.z;
-            int packedLight = computeSurfaceLight(level, pos, d.p0(), d.p1(), d.p2(), d.p3(), nx, ny, nz);
-            quadsByPage.computeIfAbsent(cached.slot.page(), k -> new ArrayList<>())
-                    .add(new AtlasQuad(buildVerts(camPos, rl, cached), packedLight, nx, ny, nz));
         }
 
         PoseStack poseStack = context.poseStack();
@@ -171,11 +178,88 @@ public final class GraffitiWorldRenderer {
         pruneIdleLayers(tm);
     }
 
-    /** Вершины квада относительно камеры с тем же радиальным масштабом, что раньше давал poseStack (scale, затем translate). */
-    private static float[] buildVerts(Vec3 camPos, GraffitiWorldStore.RenderableLayer rl, CachedLayer cached) {
-        GraffitiLayerData d = rl.data();
+    /** Слои стопки, которые ещё подходят к блоку на этой позиции (блок не сменился). Все слои группы на одном блоке. */
+    private List<GraffitiLayerData> filterValidForCurrentBlock(ClientLevel level, List<GraffitiLayerData> stack) {
+        BlockPos pos = stack.get(0).blockPos();
+        if (!level.getChunkSource().hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) {
+            return List.of();
+        }
+        BlockState state = level.getBlockState(pos);
+        if (state.isAir()) {
+            return List.of();
+        }
+        long currentHash = blockHashCache.computeIfAbsent(state, SurfaceProjectionCanvas::computeBlockStateHash);
+        List<GraffitiLayerData> out = new ArrayList<>(stack.size());
+        for (GraffitiLayerData d : stack) {
+            if (d.blockHash() == 0L || d.blockHash() == currentHash) {
+                out.add(d);
+            }
+        }
+        return out;
+    }
+
+    /** Склейка стопки; пересобирается только если состав или ревизии слоёв поменялись. */
+    private GraffitiLayerData getOrBuildComposite(SurfaceKey key, List<GraffitiLayerData> bottomToTop) {
+        long signature = 1L;
+        for (GraffitiLayerData d : bottomToTop) {
+            signature = signature * 31L + d.cacheKey().hashCode();
+            signature = signature * 31L + d.revision();
+        }
+        CachedComposite cached = compositeCache.get(key);
+        if (cached == null || cached.signature != signature) {
+            GraffitiLayerData top = bottomToTop.get(bottomToTop.size() - 1);
+            int w = LayerCompositor.compositeWidth(bottomToTop);
+            int h = LayerCompositor.compositeHeight(bottomToTop);
+            GraffitiLayerData data = new GraffitiLayerData(
+                    "composite:" + key.packedPos() + ":" + key.surfaceId(),
+                    top.drawingId(), top.seq(), top.authorName(),
+                    top.blockPos(), top.surfaceId(), top.face(),
+                    top.p0(), top.p1(), top.p2(), top.p3(), top.normal(),
+                    w, h, top.blockHash(),
+                    LayerCompositor.composite(bottomToTop, w, h),
+                    COMPOSITE_REVISION_SEQ.incrementAndGet());
+            cached = new CachedComposite(signature, data);
+            compositeCache.put(key, cached);
+        }
+        cached.lastUsedFrame = frameCounter;
+        return cached.data;
+    }
+
+    private void appendQuad(
+            TextureManager tm,
+            ClientLevel level,
+            Vec3 camPos,
+            Frustum frustum,
+            Map<LayerAtlas.Page, List<AtlasQuad>> quadsByPage,
+            GraffitiLayerData d,
+            int stackIndex) {
         BlockPos pos = d.blockPos();
-        double scale = computeLayerCameraScale(rl.stackIndex());
+        Vec3 n = d.normal();
+        if (!isQuadFrontFacing(camPos, pos, d.p0(), n)) {
+            return;
+        }
+        // Квады моделей могут чуть выходить за пределы блока, поэтому коробка с запасом.
+        if (frustum != null && !frustum.isVisible(new AABB(pos).inflate(0.5))) {
+            return;
+        }
+        CachedLayer cached = getOrUploadLayer(tm, d);
+        if (cached == null) {
+            return;
+        }
+        cached.lastUsedFrame = frameCounter;
+
+        float nx = (float) n.x;
+        float ny = (float) n.y;
+        float nz = (float) n.z;
+        int packedLight = computeSurfaceLight(level, pos, d.p0(), d.p1(), d.p2(), d.p3(), nx, ny, nz);
+        quadsByPage.computeIfAbsent(cached.slot.page(), k -> new ArrayList<>())
+                .add(new AtlasQuad(buildVerts(camPos, d, stackIndex, cached), packedLight, nx, ny, nz));
+    }
+
+    /** Вершины квада относительно камеры с тем же радиальным масштабом, что раньше давал poseStack (scale, затем translate). */
+    private static float[] buildVerts(Vec3 camPos, GraffitiLayerData d, int stackIndex, CachedLayer cached) {
+        BlockPos pos = d.blockPos();
+        double scale = computeLayerCameraScale(stackIndex);
         double ox = pos.getX() - camPos.x;
         double oy = pos.getY() - camPos.y;
         double oz = pos.getZ() - camPos.z;
@@ -263,6 +347,7 @@ public final class GraffitiWorldRenderer {
     }
 
     private void pruneIdleLayers(TextureManager tm) {
+        compositeCache.values().removeIf(c -> frameCounter - c.lastUsedFrame > TEXTURE_IDLE_GC_FRAMES);
         if (layerCache.isEmpty()) {
             return;
         }
