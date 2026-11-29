@@ -11,7 +11,9 @@ import java.net.http.HttpClient;
 import java.net.http.WebSocket;
 import java.nio.ByteBuffer;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -30,6 +32,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class GraffitiWsClient {
     private static final Logger LOGGER = LoggerFactory.getLogger("GraffitiWs");
     private static final long TOKEN_SAFETY_MARGIN_MS = 30_000L;
+    private static final int MAX_OUTBOUND_QUEUE = 512;
+    private static final int MAX_INBOUND_FRAME_BYTES = 16 * 1024 * 1024;
 
     /**
      * Абстракция Mojang-аутентификации (выделена для тестируемости).
@@ -113,6 +117,9 @@ public final class GraffitiWsClient {
     private MojangAuthenticator.SessionCredentials currentCredentials;
     private ScheduledFuture<?> pingTask;
 
+    private final Deque<byte[]> outboundQueue = new ArrayDeque<>();
+    private boolean sendInFlight = false;
+
     /** Буфер фрагментированных входящих binary-сообщений WebSocket. */
     private final List<byte[]> partialBinaryChunks = new ArrayList<>();
     private int partialBinaryLength = 0;
@@ -137,11 +144,16 @@ public final class GraffitiWsClient {
                 .build();
     }
 
+    public void connect(Minecraft minecraft) {
+        connect(minecraft, false);
+    }
+
     /**
      * Запускает подключение к Go-серверу, если оно ещё не активно.
+     * При force=true игнорирует autoConnect=false (используется в /graffiti reconnect).
      */
-    public void connect(Minecraft minecraft) {
-        if (!config.isAutoConnect()) {
+    public void connect(Minecraft minecraft, boolean force) {
+        if (!force && !config.isAutoConnect()) {
             synchronized (lock) {
                 state = ConnectionState.DISCONNECTED;
                 lastStatusMessage = GraffitiText.tr("graffiti.ws.status.autoconnect_disabled");
@@ -182,6 +194,8 @@ public final class GraffitiWsClient {
         }
 
         cancelPingLocked();
+        outboundQueue.clear();
+        sendInFlight = false;
         if (activeSocket != null) {
             try {
                 activeSocket.abort();
@@ -230,6 +244,8 @@ public final class GraffitiWsClient {
         synchronized (lock) {
             connectionGeneration++;
             cancelPingLocked();
+            outboundQueue.clear();
+            sendInFlight = false;
             toClose = activeSocket;
             activeSocket = null;
             partialBinaryChunks.clear();
@@ -327,7 +343,21 @@ public final class GraffitiWsClient {
         }
         int reqId = nextReqId();
         byte[] frame = GraffitiProtocol.encodeCreate(reqId, layers);
+        if (frame.length > 1048576) {
+            return -1;
+        }
         return sendBytesIfActive(frame) ? reqId : -1;
+    }
+
+    public int allocateRequestId() {
+        return nextReqId();
+    }
+
+    public boolean sendPreparedCreateFrame(byte[] frame) {
+        if (!isAuthenticated() || frame == null || frame.length > 1048576) {
+            return false;
+        }
+        return sendBytesIfActive(frame);
     }
 
     /**
@@ -354,18 +384,55 @@ public final class GraffitiWsClient {
     }
 
     private boolean sendBytes(int expectedGen, byte[] data) {
-        WebSocket ws;
+        WebSocket wsToSend = null;
+        byte[] payloadToSend = null;
         synchronized (lock) {
             if (expectedGen != connectionGeneration || activeSocket == null) {
                 return false;
             }
-            ws = activeSocket;
+            if (outboundQueue.size() >= MAX_OUTBOUND_QUEUE) {
+                LOGGER.warn("Outbound WS queue full ({}), dropping connection", MAX_OUTBOUND_QUEUE);
+                executor.execute(() -> handleConnectFailure(
+                        expectedGen, GraffitiText.tr("graffiti.ws.status.send_failed", "queue overflow")));
+                return false;
+            }
+            outboundQueue.addLast(data);
+            if (!sendInFlight) {
+                sendInFlight = true;
+                wsToSend = activeSocket;
+                payloadToSend = outboundQueue.pollFirst();
+            }
         }
-        ws.sendBinary(ByteBuffer.wrap(data), true).exceptionally(err -> {
-            handleConnectFailure(expectedGen, GraffitiText.tr("graffiti.ws.status.send_failed", unwrapMessage(err)));
-            return null;
-        });
+        if (wsToSend != null && payloadToSend != null) {
+            dispatchBinarySend(expectedGen, wsToSend, payloadToSend);
+        }
         return true;
+    }
+
+    private void dispatchBinarySend(int expectedGen, WebSocket ws, byte[] payload) {
+        ws.sendBinary(ByteBuffer.wrap(payload), true).whenComplete((ignored, err) -> {
+            if (err != null) {
+                handleConnectFailure(expectedGen, GraffitiText.tr("graffiti.ws.status.send_failed", unwrapMessage(err)));
+                return;
+            }
+            WebSocket nextWs = null;
+            byte[] nextPayload = null;
+            synchronized (lock) {
+                if (expectedGen != connectionGeneration || activeSocket != ws) {
+                    sendInFlight = false;
+                    return;
+                }
+                if (!outboundQueue.isEmpty()) {
+                    nextWs = ws;
+                    nextPayload = outboundQueue.pollFirst();
+                } else {
+                    sendInFlight = false;
+                }
+            }
+            if (nextWs != null && nextPayload != null) {
+                dispatchBinarySend(expectedGen, nextWs, nextPayload);
+            }
+        });
     }
 
     private void handleConnectFailure(int gen, String reason) {
@@ -375,6 +442,8 @@ public final class GraffitiWsClient {
                 return;
             }
             cancelPingLocked();
+            outboundQueue.clear();
+            sendInFlight = false;
             activeSocket = null;
             if (state != ConnectionState.DISCONNECTED) {
                 isAdmin = false;
@@ -536,14 +605,17 @@ public final class GraffitiWsClient {
             if (gen != connectionGeneration) {
                 return;
             }
-            if (state != ConnectionState.AUTHENTICATED && usedTokenAuthInAttempt && !retriedAfterStaleToken) {
+            if (state != ConnectionState.AUTHENTICATED
+                    && err.code() == 2
+                    && usedTokenAuthInAttempt
+                    && !retriedAfterStaleToken) {
                 cachedSession = null;
                 retriedAfterStaleToken = true;
                 shouldFallbackToMojang = true;
             } else {
                 lastStatusMessage = GraffitiText.tr("graffiti.ws.status.server_error", err.code(), err.message());
-                // 3=ErrNotWhitelisted, 2=ErrUnauthorized/ErrBadProtocol — не пытаемся спамить переподключением.
-                if (err.code() == 3 || err.code() == 2) {
+                // 3=ErrNotWhitelisted, 2=ErrUnauthorized, 1=ErrBadProtocol — не пытаемся спамить переподключением.
+                if (err.code() == 3 || err.code() == 2 || err.code() == 1) {
                     autoReconnectEligible = false;
                 }
                 if (state != ConnectionState.AUTHENTICATED) {
@@ -617,28 +689,44 @@ public final class GraffitiWsClient {
             data.get(chunk);
 
             byte[] complete = null;
+            boolean tooLarge = false;
             synchronized (lock) {
                 if (gen != connectionGeneration) {
                     return null;
                 }
                 if (last && partialBinaryChunks.isEmpty()) {
-                    complete = chunk;
+                    if (chunk.length > MAX_INBOUND_FRAME_BYTES) {
+                        tooLarge = true;
+                    } else {
+                        complete = chunk;
+                    }
                 } else {
-                    partialBinaryChunks.add(chunk);
-                    partialBinaryLength += chunk.length;
-                    if (last) {
-                        complete = new byte[partialBinaryLength];
-                        int offset = 0;
-                        for (byte[] part : partialBinaryChunks) {
-                            System.arraycopy(part, 0, complete, offset, part.length);
-                            offset += part.length;
-                        }
+                    if ((long) partialBinaryLength + chunk.length > MAX_INBOUND_FRAME_BYTES) {
                         partialBinaryChunks.clear();
                         partialBinaryLength = 0;
+                        tooLarge = true;
+                    } else {
+                        partialBinaryChunks.add(chunk);
+                        partialBinaryLength += chunk.length;
+                        if (last) {
+                            complete = new byte[partialBinaryLength];
+                            int offset = 0;
+                            for (byte[] part : partialBinaryChunks) {
+                                System.arraycopy(part, 0, complete, offset, part.length);
+                                offset += part.length;
+                            }
+                            partialBinaryChunks.clear();
+                            partialBinaryLength = 0;
+                        }
                     }
                 }
             }
 
+            if (tooLarge) {
+                webSocket.abort();
+                handleConnectFailure(gen, GraffitiText.tr("graffiti.ws.status.frame_too_large"));
+                return null;
+            }
             if (complete != null) {
                 handleFrame(minecraft, gen, complete);
             }
@@ -657,6 +745,8 @@ public final class GraffitiWsClient {
                     return null;
                 }
                 cancelPingLocked();
+                outboundQueue.clear();
+                sendInFlight = false;
                 activeSocket = null;
                 isAdmin = false;
                 if (state != ConnectionState.DISCONNECTED) {
@@ -675,7 +765,7 @@ public final class GraffitiWsClient {
 
         @Override
         public void onError(WebSocket webSocket, Throwable error) {
-            handleConnectFailure(gen, "WebSocket error: " + unwrapMessage(error));
+            handleConnectFailure(gen, GraffitiText.tr("graffiti.ws.status.ws_error", unwrapMessage(error)));
         }
     }
 }

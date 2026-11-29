@@ -61,9 +61,12 @@ type Client struct {
 	contextRL     *tokenBucket
 	createRL      *tokenBucket
 	fingerprintRL *tokenBucket
+	subscribeRL   *tokenBucket
+	deleteRL      *tokenBucket
 
 	mu             sync.RWMutex
 	helloDone      bool
+	authAttempts   int
 	challengeID    string
 	challengeExp   time.Time
 	authed         bool
@@ -75,15 +78,24 @@ type Client struct {
 	sub            chunkSub
 }
 
+const (
+	maxSnapshotBatchBytes  = 512 * 1024
+	wireLayerBaseOverhead  = 96
+	maxAuthAttemptsPerConn = 3
+	mojangVerifyTimeout    = 15 * time.Second
+)
+
 func newClient(hub *Hub, conn *websocket.Conn, remoteAddr string) *Client {
 	return &Client{
 		hub:           hub,
 		conn:          conn,
 		remoteAddr:    remoteAddr,
-		sendCh:        make(chan outboundItem, 128),
+		sendCh:        make(chan outboundItem, 256),
 		contextRL:     newTokenBucket(hub.cfg.WorldContextRatePerMin, hub.cfg.WorldContextBurst),
 		createRL:      newTokenBucket(hub.cfg.CreateRatePerMin, hub.cfg.CreateBurst),
 		fingerprintRL: newTokenBucket(hub.cfg.FingerprintRatePerMin, hub.cfg.FingerprintBurst),
+		subscribeRL:   newTokenBucket(120, 20),
+		deleteRL:      newTokenBucket(60, 15),
 	}
 }
 
@@ -129,8 +141,26 @@ func (c *Client) writeLoop(ctx context.Context) {
 }
 
 func (c *Client) readLoop(ctx context.Context) {
+	preAuthTimeout := c.hub.preAuthTimeout
+	if preAuthTimeout <= 0 {
+		preAuthTimeout = defaultPreAuthTimeout
+	}
+	idleTimeout := c.hub.idleReadTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultIdleReadTimeout
+	}
+	authDeadline := time.Now().Add(preAuthTimeout)
+
 	for {
-		msgType, data, err := c.conn.Read(ctx)
+		var readCtx context.Context
+		var readCancel context.CancelFunc
+		if c.isAuthenticated() {
+			readCtx, readCancel = context.WithTimeout(ctx, idleTimeout)
+		} else {
+			readCtx, readCancel = context.WithDeadline(ctx, authDeadline)
+		}
+		msgType, data, err := c.conn.Read(readCtx)
+		readCancel()
 		if err != nil {
 			return
 		}
@@ -201,6 +231,15 @@ func (c *Client) handleHello(frame protocol.Frame) {
 		c.sendError(frame.RequestID, protocol.ErrBadProtocol, err.Error())
 		return
 	}
+	c.mu.Lock()
+	if c.helloDone {
+		c.mu.Unlock()
+		c.sendErrorAndClose(frame.RequestID, protocol.ErrBadProtocol, "duplicate Hello handshake",
+			websocket.StatusProtocolError, "duplicate hello")
+		return
+	}
+	c.mu.Unlock()
+
 	serverID, err := auth.GenerateServerID()
 	if err != nil {
 		c.sendError(frame.RequestID, protocol.ErrInternal, "failed to generate auth challenge")
@@ -209,6 +248,12 @@ func (c *Client) handleHello(frame protocol.Frame) {
 	exp := time.Now().Add(time.Duration(c.hub.cfg.AuthChallengeTTLSeconds) * time.Second)
 
 	c.mu.Lock()
+	if c.helloDone {
+		c.mu.Unlock()
+		c.sendErrorAndClose(frame.RequestID, protocol.ErrBadProtocol, "duplicate Hello handshake",
+			websocket.StatusProtocolError, "duplicate hello")
+		return
+	}
 	c.helloDone = true
 	c.challengeID = serverID
 	c.challengeExp = exp
@@ -228,8 +273,28 @@ func (c *Client) handleAuth(ctx context.Context, frame protocol.Frame) {
 		return
 	}
 
+	c.mu.Lock()
+	if c.authed {
+		c.mu.Unlock()
+		c.sendError(frame.RequestID, protocol.ErrBadProtocol, "already authenticated")
+		return
+	}
+	c.authAttempts++
+	attempts := c.authAttempts
+	c.mu.Unlock()
+	if attempts > maxAuthAttemptsPerConn {
+		c.sendErrorAndClose(frame.RequestID, protocol.ErrUnauthorized, "too many authentication attempts",
+			websocket.StatusPolicyViolation, "too many auth attempts")
+		return
+	}
+
 	switch msg.Mode {
 	case protocol.AuthModeMojang:
+		if !isValidMojangUsername(msg.Username) {
+			c.sendErrorAndClose(frame.RequestID, protocol.ErrBadProtocol, "invalid Minecraft username",
+				websocket.StatusPolicyViolation, "invalid username")
+			return
+		}
 		c.mu.Lock()
 		challenge := c.challengeID
 		challengeExp := c.challengeExp
@@ -242,7 +307,9 @@ func (c *Client) handleAuth(ctx context.Context, frame protocol.Frame) {
 			return
 		}
 
-		prof, err := c.hub.mojang.HasJoined(ctx, msg.Username, challenge)
+		mojangCtx, mojangCancel := context.WithTimeout(ctx, mojangVerifyTimeout)
+		prof, err := c.hub.mojang.HasJoined(mojangCtx, msg.Username, challenge)
+		mojangCancel()
 		if err != nil {
 			if errors.Is(err, mojang.ErrNotFound) {
 				c.hub.log.Info("Mojang auth rejected", "remote", c.remoteAddr, "username", msg.Username)
@@ -282,7 +349,9 @@ func (c *Client) handleAuth(ctx context.Context, frame protocol.Frame) {
 			c.sendError(frame.RequestID, protocol.ErrUnauthorized, "session token is invalid or expired")
 			return
 		}
-		sess.Name = entry.Name
+		if sess.Name == "" && entry.Name != "" {
+			sess.Name = entry.Name
+		}
 		c.completeAuth(frame.RequestID, sess, "token")
 	}
 }
@@ -485,6 +554,11 @@ func (c *Client) handleChunkFingerprints(ctx context.Context, frame protocol.Fra
 }
 
 func (c *Client) handleSubscribe(ctx context.Context, frame protocol.Frame) {
+	if !c.subscribeRL.Allow() {
+		c.sendError(frame.RequestID, protocol.ErrRateLimited, "too many subscribe requests (rate limit)")
+		return
+	}
+
 	msg, err := protocol.DecodeSubscribe(frame.Payload)
 	if err != nil {
 		c.sendError(frame.RequestID, protocol.ErrBadProtocol, err.Error())
@@ -538,40 +612,62 @@ func (c *Client) handleSubscribe(ctx context.Context, frame protocol.Frame) {
 }
 
 func (c *Client) sendSnapshotBatches(reqID uint32, layers []storage.StoredLayer) {
-	batchSize := c.hub.cfg.MaxSnapshotsPerMessage
-	if batchSize <= 0 {
-		batchSize = 512
+	maxCount := c.hub.cfg.MaxSnapshotsPerMessage
+	if maxCount <= 0 {
+		maxCount = 512
 	}
-	if len(layers) == 0 {
-		c.enqueue(protocol.EncodeSnapshot(reqID, protocol.SnapshotMsg{
-			BatchIndex: 0,
-			BatchTotal: 1,
-			Layers:     nil,
-		}))
-		return
+	maxBytes := maxSnapshotBatchBytes
+	if limit := int(c.hub.cfg.MaxMessageBytes / 2); limit >= 4096 && limit < maxBytes {
+		maxBytes = limit
 	}
 
-	totalBatches := (len(layers) + batchSize - 1) / batchSize
-	for i := 0; i < totalBatches; i++ {
-		start := i * batchSize
-		end := start + batchSize
-		if end > len(layers) {
-			end = len(layers)
-		}
-		wire := make([]protocol.WireLayer, 0, end-start)
-		for _, sl := range layers[start:end] {
-			wl, err := toWireLayer(sl)
-			if err != nil {
-				continue
-			}
-			wire = append(wire, wl)
-		}
+	batches := buildSnapshotBatches(layers, maxCount, maxBytes)
+	totalBatches := uint16(len(batches))
+	for i, batch := range batches {
 		c.enqueue(protocol.EncodeSnapshot(reqID, protocol.SnapshotMsg{
 			BatchIndex: uint16(i),
-			BatchTotal: uint16(totalBatches),
-			Layers:     wire,
+			BatchTotal: totalBatches,
+			Layers:     batch,
 		}))
 	}
+}
+
+func buildSnapshotBatches(layers []storage.StoredLayer, maxCount, maxBytes int) [][]protocol.WireLayer {
+	if maxCount <= 0 {
+		maxCount = 512
+	}
+	if maxBytes <= 0 {
+		maxBytes = maxSnapshotBatchBytes
+	}
+	if len(layers) == 0 {
+		return [][]protocol.WireLayer{nil}
+	}
+
+	var batches [][]protocol.WireLayer
+	var current []protocol.WireLayer
+	currentBytes := 0
+
+	for _, sl := range layers {
+		wl, err := toWireLayer(sl)
+		if err != nil {
+			continue
+		}
+		estBytes := wireLayerBaseOverhead + len(wl.Texels)
+		if len(current) > 0 && (len(current) >= maxCount || currentBytes+estBytes > maxBytes) {
+			batches = append(batches, current)
+			current = nil
+			currentBytes = 0
+		}
+		current = append(current, wl)
+		currentBytes += estBytes
+	}
+	if len(current) > 0 {
+		batches = append(batches, current)
+	}
+	if len(batches) == 0 {
+		return [][]protocol.WireLayer{nil}
+	}
+	return batches
 }
 
 func (c *Client) handleCreate(ctx context.Context, frame protocol.Frame) {
@@ -597,7 +693,7 @@ func (c *Client) handleCreate(ctx context.Context, frame protocol.Frame) {
 		return
 	}
 	if _, _, stillValid := c.hub.mirrors.Resolve(w.normalizedAddr); !stillValid {
-		c.resetWorldContext("server mirror is no longer registered")
+		c.resetWorldContext(frame.RequestID, "server mirror is no longer registered")
 		return
 	}
 
@@ -652,6 +748,11 @@ func (c *Client) handleCreate(ctx context.Context, frame protocol.Frame) {
 }
 
 func (c *Client) handleDelete(ctx context.Context, frame protocol.Frame) {
+	if !c.deleteRL.Allow() {
+		c.sendError(frame.RequestID, protocol.ErrRateLimited, "too many delete requests (rate limit)")
+		return
+	}
+
 	msg, err := protocol.DecodeDelete(frame.Payload)
 	if err != nil {
 		c.sendError(frame.RequestID, protocol.ErrBadProtocol, err.Error())
@@ -677,7 +778,7 @@ func (c *Client) handleDelete(ctx context.Context, frame protocol.Frame) {
 		return
 	}
 	if _, _, stillValid := c.hub.mirrors.Resolve(w.normalizedAddr); !stillValid {
-		c.resetWorldContext("server mirror is no longer registered")
+		c.resetWorldContext(frame.RequestID, "server mirror is no longer registered")
 		return
 	}
 
@@ -775,12 +876,25 @@ func (c *Client) usesAnyMirror(addrs map[string]struct{}) bool {
 	return ok
 }
 
-func (c *Client) resetWorldContext(reason string) {
+func (c *Client) resetWorldContext(reqID uint32, reason string) {
 	c.mu.Lock()
 	c.world = worldCtxState{}
 	c.sub = chunkSub{}
 	c.mu.Unlock()
-	c.sendError(0, protocol.ErrUnknownServer, reason)
+	c.sendError(reqID, protocol.ErrUnknownServer, reason)
+}
+
+func isValidMojangUsername(name string) bool {
+	if len(name) < 1 || len(name) > 32 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		if ch <= 0x20 || ch >= 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Client) rebindMergedBackend(sourceID, targetID int64, targetName string) bool {

@@ -85,10 +85,24 @@ func (c *Client) LookupUUID(ctx context.Context, username string) (Profile, erro
 	}
 
 	if c.cacheTTL > 0 {
+		now := time.Now()
 		c.mu.Lock()
+		if len(c.profileCache) >= 512 {
+			for k, v := range c.profileCache {
+				if !now.Before(v.expiresAt) {
+					delete(c.profileCache, k)
+				}
+			}
+			for k := range c.profileCache {
+				if len(c.profileCache) < 512 {
+					break
+				}
+				delete(c.profileCache, k)
+			}
+		}
 		c.profileCache[key] = cachedProfile{
 			profile:   prof,
-			expiresAt: time.Now().Add(c.cacheTTL),
+			expiresAt: now.Add(c.cacheTTL),
 		}
 		c.mu.Unlock()
 	}

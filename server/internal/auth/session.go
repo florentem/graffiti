@@ -21,11 +21,12 @@ type Session struct {
 
 // SessionStore управляет краткоживущими токенами сессий в оперативной памяти.
 type SessionStore struct {
-	mu      sync.RWMutex
-	ttl     time.Duration
-	maxAge  time.Duration
-	byToken map[string]*Session
-	byUUID  map[string]map[string]struct{}
+	mu         sync.RWMutex
+	ttl        time.Duration
+	maxAge     time.Duration
+	lastPruned time.Time
+	byToken    map[string]*Session
+	byUUID     map[string]map[string]struct{}
 }
 
 // NewSessionStore создаёт хранилище токенов в памяти.
@@ -64,7 +65,9 @@ func (s *SessionStore) Issue(uuid string, uuidBytes [16]byte, name string) (Sess
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pruneLocked(now)
+	if now.Sub(s.lastPruned) >= 30*time.Second || len(s.byToken) > 10000 {
+		s.pruneLocked(now)
+	}
 	s.byToken[token] = sess
 	if s.byUUID[uuid] == nil {
 		s.byUUID[uuid] = make(map[string]struct{})
@@ -82,7 +85,9 @@ func (s *SessionStore) ValidateAndRefresh(uuid, token string) (Session, bool) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pruneLocked(now)
+	if now.Sub(s.lastPruned) >= 30*time.Second {
+		s.pruneLocked(now)
+	}
 
 	sess, ok := s.byToken[token]
 	if !ok {
@@ -148,6 +153,7 @@ func (s *SessionStore) deleteTokenLocked(token, uuid string) {
 }
 
 func (s *SessionStore) pruneLocked(now time.Time) {
+	s.lastPruned = now
 	for tok, sess := range s.byToken {
 		if now.After(sess.ExpiresAt) || now.After(sess.MaxValidUntil) {
 			s.deleteTokenLocked(tok, sess.UUID)

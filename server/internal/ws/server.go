@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,7 +22,14 @@ import (
 	"graffiti-server/internal/storage"
 )
 
-// Hub управляет WebSocket-подключениями, подписками и рассылкой обновлений граффити.
+const (
+	defaultMaxClients      = 1024
+	defaultMaxClientsPerIP = 16
+	defaultPreAuthTimeout  = 20 * time.Second
+	defaultIdleReadTimeout = 180 * time.Second
+)
+
+// Hub manages WebSocket connections, chunk subscriptions, and graffiti broadcasts.
 type Hub struct {
 	cfg       *config.Config
 	log       *slog.Logger
@@ -33,11 +42,18 @@ type Hub struct {
 
 	httpServer *http.Server
 
-	mu      sync.RWMutex
-	clients map[*Client]struct{}
+	maxClients      int
+	maxClientsPerIP int
+	preAuthTimeout  time.Duration
+	idleReadTimeout time.Duration
+
+	mu          sync.RWMutex
+	clients     map[*Client]struct{}
+	activeConns int
+	ipConns     map[string]int
 }
 
-// NewHub создаёт WebSocket-сервер граффити.
+// NewHub creates the graffiti WebSocket server.
 func NewHub(
 	cfg *config.Config,
 	log *slog.Logger,
@@ -49,15 +65,20 @@ func NewHub(
 	mojangClient *mojang.Client,
 ) *Hub {
 	h := &Hub{
-		cfg:       cfg,
-		log:       log,
-		store:     store,
-		whitelist: whitelist,
-		admins:    admins,
-		sessions:  sessions,
-		mirrors:   mirrorsStore,
-		mojang:    mojangClient,
-		clients:   make(map[*Client]struct{}),
+		cfg:             cfg,
+		log:             log,
+		store:           store,
+		whitelist:       whitelist,
+		admins:          admins,
+		sessions:        sessions,
+		mirrors:         mirrorsStore,
+		mojang:          mojangClient,
+		maxClients:      defaultMaxClients,
+		maxClientsPerIP: defaultMaxClientsPerIP,
+		preAuthTimeout:  defaultPreAuthTimeout,
+		idleReadTimeout: defaultIdleReadTimeout,
+		clients:         make(map[*Client]struct{}),
+		ipConns:         make(map[string]int),
 	}
 
 	mux := http.NewServeMux()
@@ -69,6 +90,7 @@ func NewHub(
 		Addr:              cfg.ListenAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	return h
 }
@@ -143,7 +165,7 @@ func (h *Hub) InvalidateMirrors(removedNormalizedAddrs []string) int {
 	invalidated := 0
 	for _, c := range h.snapshotClients() {
 		if c.usesAnyMirror(set) {
-			c.resetWorldContext("server mirror was removed by administrator")
+			c.resetWorldContext(0, "server mirror was removed by administrator")
 			invalidated++
 		}
 	}
@@ -214,21 +236,114 @@ func (h *Hub) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	clientIP := resolveRemoteAddr(r)
+	if status, msg := h.reserveConnSlot(clientIP); status != 0 {
+		h.log.Warn("WebSocket connection rejected by limit", "remote", clientIP, "status", status, "reason", msg)
+		http.Error(w, msg, status)
+		return
+	}
+	defer h.releaseConnSlot(clientIP)
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		Subprotocols:       []string{"graffiti.v1"},
-		InsecureSkipVerify: true, // Не-браузерные Java-клиенты могут слать произвольный или пустой Origin.
+		InsecureSkipVerify: true, // Non-browser Java clients may send arbitrary or empty Origin headers.
 	})
 	if err != nil {
-		h.log.Debug("WebSocket accept error", "remote", r.RemoteAddr, "err", err)
+		h.log.Debug("WebSocket accept error", "remote", clientIP, "err", err)
 		return
 	}
 	conn.SetReadLimit(h.cfg.MaxMessageBytes)
 
-	client := newClient(h, conn, r.RemoteAddr)
+	client := newClient(h, conn, clientIP)
 	h.addClient(client)
 	defer h.removeClient(client)
 
 	client.run(r.Context())
+}
+
+func (h *Hub) reserveConnSlot(clientIP string) (int, string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.maxClients > 0 && h.activeConns >= h.maxClients {
+		return http.StatusServiceUnavailable, "server connection limit reached"
+	}
+	if h.maxClientsPerIP > 0 && clientIP != "" && h.ipConns[clientIP] >= h.maxClientsPerIP {
+		return http.StatusTooManyRequests, "too many concurrent connections from your IP"
+	}
+	h.activeConns++
+	if clientIP != "" {
+		h.ipConns[clientIP]++
+	}
+	return 0, ""
+}
+
+func (h *Hub) releaseConnSlot(clientIP string) {
+	h.mu.Lock()
+	if h.activeConns > 0 {
+		h.activeConns--
+	}
+	if clientIP != "" {
+		if n := h.ipConns[clientIP]; n <= 1 {
+			delete(h.ipConns, clientIP)
+		} else {
+			h.ipConns[clientIP] = n - 1
+		}
+	}
+	h.mu.Unlock()
+}
+
+func resolveRemoteAddr(r *http.Request) string {
+	peerAddr, peerOK := parseAddrHost(r.RemoteAddr)
+	if !peerOK {
+		return strings.TrimSpace(r.RemoteAddr)
+	}
+	if isTrustedProxyAddr(peerAddr) {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			var fallback netip.Addr
+			for i := len(parts) - 1; i >= 0; i-- {
+				addr, ok := parseAddrHost(parts[i])
+				if !ok {
+					continue
+				}
+				if !fallback.IsValid() {
+					fallback = addr
+				}
+				if !isTrustedProxyAddr(addr) {
+					return addr.String()
+				}
+			}
+			if fallback.IsValid() {
+				return fallback.String()
+			}
+		}
+		if xri := r.Header.Get("X-Real-IP"); xri != "" {
+			if addr, ok := parseAddrHost(xri); ok {
+				return addr.String()
+			}
+		}
+	}
+	return peerAddr.String()
+}
+
+func parseAddrHost(raw string) (netip.Addr, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return netip.Addr{}, false
+	}
+	if host, _, err := net.SplitHostPort(trimmed); err == nil {
+		trimmed = host
+	}
+	trimmed = strings.TrimPrefix(strings.TrimSuffix(trimmed, "]"), "[")
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func isTrustedProxyAddr(addr netip.Addr) bool {
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
 }
 
 func (h *Hub) addClient(c *Client) {

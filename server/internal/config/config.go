@@ -225,6 +225,9 @@ func (c *Config) validate() error {
 	if c.SessionTTLSeconds <= 0 || c.SessionMaxAgeSeconds < c.SessionTTLSeconds {
 		return errors.New("invalid session_ttl_seconds / session_max_age_seconds")
 	}
+	if c.AuthChallengeTTLSeconds <= 0 {
+		return errors.New("auth_challenge_ttl_seconds must be > 0")
+	}
 	if c.MaxMessageBytes < 1024 || c.MaxLayersPerDrawing <= 0 || c.MaxTexelsPerDrawing <= 0 {
 		return errors.New("invalid message or drawing size limits")
 	}
@@ -233,6 +236,15 @@ func (c *Config) validate() error {
 	}
 	if c.MinTexelResolution <= 0 || c.MaxTexelResolution < c.MinTexelResolution {
 		return errors.New("invalid min_texel_resolution / max_texel_resolution")
+	}
+	if c.MaxSubscribeRadiusChunks <= 0 {
+		return errors.New("max_subscribe_radius_chunks must be > 0")
+	}
+	if c.MaxSnapshotsPerMessage <= 0 {
+		return errors.New("max_snapshots_per_message must be > 0")
+	}
+	if c.MaxFingerprintsPerMsg <= 0 || c.MaxFingerprintsPerMsg > 65535 {
+		return errors.New("max_fingerprints_per_msg must be between 1 and 65535")
 	}
 	return nil
 }

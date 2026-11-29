@@ -60,3 +60,25 @@ func TestLoadOrCreateMigratesLegacyConfig(t *testing.T) {
 		t.Fatalf("ручные настройки v2 перезаписаны при загрузке: %+v", reloaded)
 	}
 }
+
+func TestValidateRejectsInvalidBounds(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{name: "zero auth challenge ttl", mutate: func(c *Config) { c.AuthChallengeTTLSeconds = 0 }},
+		{name: "zero subscribe radius", mutate: func(c *Config) { c.MaxSubscribeRadiusChunks = 0 }},
+		{name: "zero snapshots per msg", mutate: func(c *Config) { c.MaxSnapshotsPerMessage = 0 }},
+		{name: "zero fingerprints", mutate: func(c *Config) { c.MaxFingerprintsPerMsg = 0 }},
+		{name: "overflow uint16 fingerprints", mutate: func(c *Config) { c.MaxFingerprintsPerMsg = 65536 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			tc.mutate(&cfg)
+			if err := cfg.validate(); err == nil {
+				t.Fatalf("expected validate() error for case %q", tc.name)
+			}
+		})
+	}
+}
