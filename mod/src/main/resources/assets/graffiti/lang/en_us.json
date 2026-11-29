@@ -261,5 +261,8 @@
   "graffiti.drawing.banner.draw_before_save": "Paint at least one stroke on a surface before saving",
   "graffiti.drawing.banner.reframe_confirm": "Click Reframe again within 4s to reselect area (draft will be discarded)",
   "graffiti.drawing.banner.preview_readonly": "Preview: %s (layer %s/%s, #%s) — read-only",
-  "graffiti.drawing.banner.local_mode": "Local mode (not uploaded to server)"
+  "graffiti.drawing.banner.local_mode": "Local mode (not uploaded to server)",
+
+  "graffiti.palette.slot.tooltip_empty": "Saved color %s: empty. Drag a color here or Shift+click to save the active one",
+  "graffiti.palette.slot.tooltip_filled": "Saved color %s: click to use, drag a color here to replace, Shift+click to overwrite, RMB to clear"
 }

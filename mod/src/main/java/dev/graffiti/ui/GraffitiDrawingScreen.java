@@ -54,26 +54,11 @@ public final class GraffitiDrawingScreen extends Screen {
         LAYERS
     }
 
-    private record Rect(int x, int y, int w, int h) {
-        boolean contains(double px, double py) {
-            return px >= x && px < x + w && py >= y && py < y + h;
-        }
-
-        int right() {
-            return x + w;
-        }
-
-        int bottom() {
-            return y + h;
-        }
-    }
-
     private static final int SIDE_PANEL_W = 132;
     private static final int SWATCH_COLS = 9;
     private static final int SWATCH_ROWS = 7;
     private static final int LAYER_ROW_H = 17;
     private static final int VISIBLE_LAYER_ROWS = 6;
-    private static final MapArtPalette.Tone[] TONES = MapArtPalette.Tone.values();
 
     private final GraffitiConfig config;
     private final SelectionController controller;
@@ -83,8 +68,6 @@ public final class GraffitiDrawingScreen extends Screen {
 
     private BrushTool activeTool = BrushTool.ROUND_BRUSH;
     private GraffitiCanvas.BrushShape activeShape = GraffitiCanvas.BrushShape.ROUND;
-    private MapArtPalette.Entry activeEntry = MapArtPalette.getEntryByMapId(1);
-    private MapArtPalette.Tone activeTone = MapArtPalette.Tone.NORMAL;
     private float brushRadiusGuiPx = 7.0f;
     private boolean panelsVisible = true;
     private PanelTab activeTab = PanelTab.BRUSHES;
@@ -148,15 +131,8 @@ public final class GraffitiDrawingScreen extends Screen {
     private Rect redoBtnRect = new Rect(0, 0, 0, 0);
     private Rect clearBtnRect = new Rect(0, 0, 0, 0);
 
-    private int activePreviewX;
-    private int activePreviewY;
     private int dividerY;
-    private final Rect[] toneRects = new Rect[TONES.length];
-    private final Rect[] swatchRects = new Rect[MapArtPalette.baseColorCount()];
-    private int swatchGridX;
-    private int swatchGridY;
-    private int swatchGridW;
-    private int swatchGridH;
+    private final PaletteWidget palette;
 
     private Rect newLayerBtnRect = new Rect(0, 0, 0, 0);
     private Rect layerListRect = new Rect(0, 0, 0, 0);
@@ -184,6 +160,7 @@ public final class GraffitiDrawingScreen extends Screen {
                 config.getTexelResolution(),
                 config.getMaxRaycastDistance());
         this.viewWindow = selection.window();
+        this.palette = new PaletteWidget(config);
     }
 
     @Override
@@ -230,6 +207,7 @@ public final class GraffitiDrawingScreen extends Screen {
         renderBrushCursor(gui, mouseX, mouseY);
 
         super.extractRenderState(gui, mouseX, mouseY, partialTick);
+        palette.renderDragOverlay(gui, mouseX, mouseY);
     }
 
     public List<GraffitiLayerData> consumeUnsavedLayersForDisconnect() {
@@ -248,6 +226,10 @@ public final class GraffitiDrawingScreen extends Screen {
         double my = event.y();
 
         if (event.button() == InputConstants.MOUSE_BUTTON_RIGHT) {
+            if (panelsVisible && activeTab == PanelTab.BRUSHES
+                    && palette.mouseClicked(mx, my, 1, false) != PaletteWidget.ClickResult.NONE) {
+                return true;
+            }
             if (dragTarget == UiDragTarget.CANVAS_STROKE || dragTarget == UiDragTarget.CANVAS_LINE) {
                 surfaceCanvas.cancelActiveStroke();
                 dragTarget = UiDragTarget.NONE;
@@ -336,6 +318,9 @@ public final class GraffitiDrawingScreen extends Screen {
         }
         double mx = event.x();
         double my = event.y();
+        if (palette.mouseDragged(mx, my)) {
+            return true;
+        }
 
         if (dragTarget == UiDragTarget.PANEL_MOVE) {
             hasCustomPanelPos = true;
@@ -399,6 +384,9 @@ public final class GraffitiDrawingScreen extends Screen {
 
     @Override
     public boolean mouseReleased(MouseButtonEvent event) {
+        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT && palette.mouseReleased(event.x(), event.y())) {
+            return true;
+        }
         if (event.button() == InputConstants.MOUSE_BUTTON_MIDDLE && dragTarget == UiDragTarget.VIEW_PAN) {
             dragTarget = UiDragTarget.NONE;
             return true;
@@ -486,7 +474,11 @@ public final class GraffitiDrawingScreen extends Screen {
             return true;
         }
         if (hasShiftDownPublic()) {
-            activeTone = scrollY > 0 ? activeTone.lighter() : activeTone.darker();
+            if (scrollY > 0) {
+                palette.lighter();
+            } else {
+                palette.darker();
+            }
             return true;
         }
         float step = scrollY > 0 ? (brushRadiusGuiPx < 6.0f ? 1.0f : 2.0f) : (brushRadiusGuiPx <= 6.0f ? -1.0f : -2.0f);
@@ -545,11 +537,11 @@ public final class GraffitiDrawingScreen extends Screen {
             return true;
         }
         if (event.isUp()) {
-            activeTone = activeTone.lighter();
+            palette.lighter();
             return true;
         }
         if (event.isDown()) {
-            activeTone = activeTone.darker();
+            palette.darker();
             return true;
         }
 
@@ -782,11 +774,9 @@ public final class GraffitiDrawingScreen extends Screen {
     }
 
     private void applyPickedColor(int argb) {
-        MapArtPalette.ColorSelection match = MapArtPalette.nearest(argb);
-        activeEntry = match.entry();
-        activeTone = match.tone();
+        palette.pick(argb);
         setBanner(GraffitiText.tr("graffiti.drawing.banner.eyedropper",
-                activeTone.label(), ColorUtils.toHexRgb(currentActiveArgb())), 1600L);
+                palette.tone().label(), ColorUtils.toHexRgb(currentActiveArgb())), 1600L);
     }
 
     private void handleConfirmAction() {
@@ -936,54 +926,8 @@ public final class GraffitiDrawingScreen extends Screen {
 
         gui.fill(sidePanelRect.x() + 7, dividerY, sidePanelRect.right() - 7, dividerY + 1, 0xFF282B31);
 
-        // 4. Активный цвет (превью и HEX) + 3 тона выживания.
-        int currentArgb = currentActiveArgb();
-        gui.fill(activePreviewX, activePreviewY, activePreviewX + 18, activePreviewY + 14, currentArgb);
-        drawBorder(gui, activePreviewX, activePreviewY, activePreviewX + 18, activePreviewY + 14, 1, 0xFFE5E7EB);
-        gui.text(font, ColorUtils.toHexRgb(currentArgb), activePreviewX + 23, activePreviewY + 3, 0xFFD1D5DB, false);
-
-        for (int i = 0; i < TONES.length; i++) {
-            MapArtPalette.Tone t = TONES[i];
-            Rect r = toneRects[i];
-            int toneColor = activeEntry.argb(t);
-            boolean selected = activeTone == t;
-            boolean hovered = r.contains(mx, my);
-
-            gui.fill(r.x(), r.y(), r.right(), r.y() + 5, toneColor);
-            gui.fill(r.x(), r.y() + 5, r.right(), r.bottom(), selected ? 0xFF2B2E36 : 0xFF17191D);
-            int border = selected ? 0xFFF3F4F6 : (hovered ? 0xFF7B808C : 0xFF32353D);
-            drawBorder(gui, r.x(), r.y(), r.right(), r.bottom(), 1, border);
-
-            gui.centeredText(font, t.shortLabel(), r.x() + r.w() / 2, r.y() + 6, selected ? 0xFFF9FAFB : 0xFFB8BDC7);
-        }
-
-        // 5. Сплошная компактная сетка палитры 9×7 без отступов между цветами.
-        gui.fill(swatchGridX, swatchGridY, swatchGridX + swatchGridW, swatchGridY + swatchGridH, 0xFF0E0F12);
-        List<MapArtPalette.Entry> entries = MapArtPalette.entries();
-        int selectedIdx = -1;
-        int hoveredIdx = -1;
-        for (int i = 0; i < entries.size(); i++) {
-            MapArtPalette.Entry e = entries.get(i);
-            Rect r = swatchRects[i];
-            int color = e.argb(activeTone);
-            gui.fill(r.x(), r.y(), r.right(), r.bottom(), color);
-            if (e.mapColorId() == activeEntry.mapColorId()) {
-                selectedIdx = i;
-            }
-            if (r.contains(mx, my)) {
-                hoveredIdx = i;
-            }
-        }
-        drawBorder(gui, swatchGridX - 1, swatchGridY - 1, swatchGridX + swatchGridW + 1, swatchGridY + swatchGridH + 1, 1, 0xFF282B31);
-        if (hoveredIdx >= 0 && hoveredIdx != selectedIdx) {
-            Rect hr = swatchRects[hoveredIdx];
-            drawBorder(gui, hr.x(), hr.y(), hr.right(), hr.bottom(), 1, 0xFFE5E7EB);
-        }
-        if (selectedIdx >= 0) {
-            Rect sr = swatchRects[selectedIdx];
-            drawBorder(gui, sr.x() - 1, sr.y() - 1, sr.right() + 1, sr.bottom() + 1, 1, 0xFF000000);
-            drawBorder(gui, sr.x(), sr.y(), sr.right(), sr.bottom(), 1, 0xFFFFFFFF);
-        }
+        // 4. Активный цвет, тона, палитра и избранные слоты.
+        palette.render(gui, font, mx, my);
     }
 
     private void renderLayersTab(GuiGraphicsExtractor gui, int mx, int my) {
@@ -1323,23 +1267,13 @@ public final class GraffitiDrawingScreen extends Screen {
                 return true;
             }
         }
-        for (int i = 0; i < TONES.length; i++) {
-            if (toneRects[i].contains(mx, my)) {
-                activeTone = TONES[i];
-                return true;
-            }
+        PaletteWidget.ClickResult paletteClick = palette.mouseClicked(mx, my, 0, hasShiftDownPublic());
+        if (paletteClick == PaletteWidget.ClickResult.COLOR_CHOSEN
+                && (activeTool == BrushTool.ERASER || activeTool == BrushTool.EYEDROPPER)) {
+            selectTool(activeShape == GraffitiCanvas.BrushShape.SQUARE ? BrushTool.SQUARE_BRUSH : BrushTool.ROUND_BRUSH);
         }
-        List<MapArtPalette.Entry> entries = MapArtPalette.entries();
-        for (int i = 0; i < entries.size(); i++) {
-            if (swatchRects[i].contains(mx, my)) {
-                activeEntry = entries.get(i);
-                if (activeTool == BrushTool.ERASER || activeTool == BrushTool.EYEDROPPER) {
-                    selectTool(activeShape == GraffitiCanvas.BrushShape.SQUARE
-                            ? BrushTool.SQUARE_BRUSH
-                            : BrushTool.ROUND_BRUSH);
-                }
-                return true;
-            }
+        if (paletteClick != PaletteWidget.ClickResult.NONE) {
+            return true;
         }
         startPanelDrag(mx, my);
         return true;
@@ -1413,7 +1347,7 @@ public final class GraffitiDrawingScreen extends Screen {
         }
 
         boolean showTabs = controller.canManageLayers();
-        int panelH = showTabs ? 255 : 247;
+        int panelH = showTabs ? 270 : 262;
         int defaultPanelTop = height >= panelH + 28 ? Math.max(24, (height - panelH) / 2) : Math.max(2, (height - panelH) / 2);
 
         int maxPanelX = Math.max(2, width - SIDE_PANEL_W - 2);
@@ -1498,32 +1432,7 @@ public final class GraffitiDrawingScreen extends Screen {
         dividerY = curY;
         curY += showTabs ? 4 : 5;
 
-        // Превью активного цвета и HEX.
-        activePreviewX = innerX;
-        activePreviewY = curY;
-        curY += 17;
-
-        // 3 кнопки тонов.
-        int toneGap = 3;
-        int toneW = (innerW - toneGap * 2) / 3;
-        int toneH = showTabs ? 16 : 17;
-        for (int i = 0; i < TONES.length; i++) {
-            toneRects[i] = new Rect(innerX + i * (toneW + toneGap), curY, toneW, toneH);
-        }
-        curY += toneH + (showTabs ? 3 : 4);
-
-        // Сплошная сетка палитры 9×7.
-        int cellW = 13;
-        int cellH = 11;
-        swatchGridW = SWATCH_COLS * cellW;
-        swatchGridH = SWATCH_ROWS * cellH;
-        swatchGridX = px + (SIDE_PANEL_W - swatchGridW) / 2;
-        swatchGridY = curY;
-        for (int i = 0; i < swatchRects.length; i++) {
-            int col = i % SWATCH_COLS;
-            int row = i / SWATCH_COLS;
-            swatchRects[i] = new Rect(swatchGridX + col * cellW, swatchGridY + row * cellH, cellW, cellH);
-        }
+        palette.layout(innerX, innerW, px + SIDE_PANEL_W / 2, curY);
 
         // Компоновка вкладки «Слои».
         int layerY = contentTopY;
@@ -1584,7 +1493,7 @@ public final class GraffitiDrawingScreen extends Screen {
     }
 
     private int currentActiveArgb() {
-        return activeEntry.argb(activeTone);
+        return palette.activeArgb();
     }
 
     private FrozenCameraSnapshot.NormalizedWindow view() {

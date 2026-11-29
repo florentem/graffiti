@@ -68,4 +68,24 @@ class GraffitiConfigTest {
         assertFalse(reloadedPos.hasCustomPanelPosition());
         assertEquals(-1.0, reloadedPos.getPanelPosX(), 1e-6);
     }
+
+    @Test
+    void savedColorsPersistAndRejectColorsOutsideThePalette() throws Exception {
+        Path cfgPath = tempDir.resolve("graffiti-client.json");
+        GraffitiConfig cfg = GraffitiConfig.loadOrCreate(cfgPath);
+        int green = dev.graffiti.canvas.MapArtPalette.argb(7, dev.graffiti.canvas.MapArtPalette.Tone.LOW);
+        assertEquals(0, cfg.getSavedColor(0));
+
+        cfg.setSavedColor(4, green);
+        cfg.setSavedColor(5, 0xFF123457); // не из палитры — слот остаётся пустым
+        GraffitiConfig reloaded = GraffitiConfig.loadOrCreate(cfgPath);
+        assertEquals(green, reloaded.getSavedColor(4));
+        assertEquals(0, reloaded.getSavedColor(5));
+
+        Files.writeString(cfgPath, "{ \"savedColors\": [" + green + ", 305419896] }");
+        reloaded.reloadFromDisk(cfgPath);
+        assertEquals(green, reloaded.getSavedColor(0));
+        assertEquals(0, reloaded.getSavedColor(1), "цвет вне палитры из файла отбрасывается");
+        assertEquals(0, reloaded.getSavedColor(8), "короткий массив дополняется до 9 слотов");
+    }
 }

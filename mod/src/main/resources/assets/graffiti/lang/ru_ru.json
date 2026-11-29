@@ -261,5 +261,8 @@
   "graffiti.drawing.banner.draw_before_save": "Нарисуйте хотя бы один мазок на гранях перед сохранением",
   "graffiti.drawing.banner.reframe_confirm": "Нажмите «Рамка» ещё раз в течение 4 с, чтобы перевыделить область (набросок сбросится)",
   "graffiti.drawing.banner.preview_readonly": "Просмотр: %s (слой %s/%s, #%s) — только просмотр",
-  "graffiti.drawing.banner.local_mode": "Локальный режим (без отправки на сервер)"
+  "graffiti.drawing.banner.local_mode": "Локальный режим (без отправки на сервер)",
+
+  "graffiti.palette.slot.tooltip_empty": "Избранный цвет %s: пусто. Перетащите сюда цвет или Shift+клик — сохранить активный",
+  "graffiti.palette.slot.tooltip_filled": "Избранный цвет %s: клик — выбрать, перетащите цвет сюда для замены, Shift+клик — перезаписать, ПКМ — очистить"
 }
