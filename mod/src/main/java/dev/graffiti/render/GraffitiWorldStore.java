@@ -459,6 +459,31 @@ public final class GraffitiWorldStore {
         return getRenderSnapshot().layers();
     }
 
+    /**
+     * Исходный цвет (из данных слоя, без освещения и теней) верхнего видимого непрозрачного граффити
+     * в точке (u, v) ∈ [0..1) поверхности. Учитывает ровно то, что сейчас рисуется: режим просмотра слоя,
+     * живой черновик поверх и слои, которые не подходят к текущему блоку. null — граффити в этой точке нет.
+     */
+    public synchronized Integer sampleTopVisibleColor(BlockPos pos, int surfaceId, double u, double v, long currentBlockHash) {
+        List<RenderableLayer> layers = getRenderSnapshot().layers();
+        for (int i = layers.size() - 1; i >= 0; i--) {
+            GraffitiLayerData d = layers.get(i).data();
+            if (d.surfaceId() != surfaceId || !pos.equals(d.blockPos())) {
+                continue;
+            }
+            if (d.blockHash() != 0L && d.blockHash() != currentBlockHash) {
+                continue;
+            }
+            int tx = Math.max(0, Math.min(d.width() - 1, (int) Math.floor(u * d.width())));
+            int ty = Math.max(0, Math.min(d.height() - 1, (int) Math.floor(v * d.height())));
+            int argb = d.pixelsArgb()[ty * d.width() + tx];
+            if ((argb >>> 24) == 255) {
+                return argb;
+            }
+        }
+        return null;
+    }
+
     private List<RenderableLayer> buildRenderableLayers() {
         if (previewTarget != null) {
             List<GraffitiLayerData> source = previewTarget.local() ? localStandaloneDrawings : serverLayers;

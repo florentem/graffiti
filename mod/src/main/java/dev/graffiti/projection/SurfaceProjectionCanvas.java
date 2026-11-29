@@ -453,30 +453,6 @@ public final class SurfaceProjectionCanvas {
         }
     }
 
-    /**
-     * Проверяет попадание луча в уже нарисованное 3D-граффити на поверхности (для Пипетки).
-     * Возвращает null, если по лучу ещё ничего не нарисовано на холсте.
-     */
-    public synchronized Integer samplePaintedColorAlongRay(
-            Minecraft client,
-            ClientLevel level,
-            Vec3 origin,
-            Vec3 dir) {
-        ModelRaycaster.TexelHit hit = ModelRaycaster.raycastVisibleTexel(client, level, origin, dir, maxRaycastDistance);
-        if (hit == null) {
-            return null;
-        }
-        SurfaceKey key = SurfaceKey.of(hit.pos(), hit.surfaceId());
-        MutableSurface ms = surfaces.get(key);
-        if (ms == null) {
-            return null;
-        }
-        int tx = Math.max(0, Math.min(ms.width - 1, (int) Math.floor(hit.quadU() * ms.width)));
-        int ty = Math.max(0, Math.min(ms.height - 1, (int) Math.floor(hit.quadV() * ms.height)));
-        int argb = ms.pixels[ty * ms.width + tx];
-        return (argb >>> 24) == 255 ? argb : null;
-    }
-
     public synchronized boolean canUndo() {
         return !undoStack.isEmpty();
     }

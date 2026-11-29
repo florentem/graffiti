@@ -755,15 +755,17 @@ public final class GraffitiDrawingScreen extends Screen {
         double normY = Math.max(0.0, Math.min(1.0, my / height));
         Vec3 dir = selection.cameraSnapshot().screenRay(normX, normY, view());
 
-        Integer painted = isReadOnlyPreview() ? null : surfaceCanvas.samplePaintedColorAlongRay(
-                minecraft, minecraft.level, selection.cameraSnapshot().position(), dir);
-        if (painted != null) {
-            MapArtPalette.ColorSelection match = MapArtPalette.nearest(painted);
-            activeEntry = match.entry();
-            activeTone = match.tone();
-            setBanner(GraffitiText.tr("graffiti.drawing.banner.eyedropper",
-                    activeTone.label(), ColorUtils.toHexRgb(currentActiveArgb())), 1600L);
-            return;
+        // Сначала граффити (сохранённые, серверные и живой черновик — что сейчас видно), затем текстура блока.
+        // Оба источника без мирового освещения: цвет слоя из палитры, текстура — из спрайта.
+        ModelRaycaster.TexelHit hit = ModelRaycaster.raycastVisibleTexel(
+                minecraft, minecraft.level, selection.cameraSnapshot().position(), dir, config.getMaxRaycastDistance());
+        if (hit != null) {
+            long blockHash = SurfaceProjectionCanvas.computeBlockStateHash(minecraft.level.getBlockState(hit.pos()));
+            Integer painted = worldStore.sampleTopVisibleColor(hit.pos(), hit.surfaceId(), hit.quadU(), hit.quadV(), blockHash);
+            if (painted != null) {
+                applyPickedColor(painted);
+                return;
+            }
         }
 
         Integer worldRgb = ModelRaycaster.sampleVisibleTexelArgb(
@@ -773,14 +775,18 @@ public final class GraffitiDrawingScreen extends Screen {
                 dir,
                 config.getMaxRaycastDistance());
         if (worldRgb != null) {
-            MapArtPalette.ColorSelection match = MapArtPalette.nearest(worldRgb);
-            activeEntry = match.entry();
-            activeTone = match.tone();
-            setBanner(GraffitiText.tr("graffiti.drawing.banner.eyedropper",
-                    activeTone.label(), ColorUtils.toHexRgb(currentActiveArgb())), 1600L);
+            applyPickedColor(worldRgb);
             return;
         }
         setBanner(GraffitiText.tr("graffiti.drawing.banner.eyedropper_miss"), 1600L);
+    }
+
+    private void applyPickedColor(int argb) {
+        MapArtPalette.ColorSelection match = MapArtPalette.nearest(argb);
+        activeEntry = match.entry();
+        activeTone = match.tone();
+        setBanner(GraffitiText.tr("graffiti.drawing.banner.eyedropper",
+                activeTone.label(), ColorUtils.toHexRgb(currentActiveArgb())), 1600L);
     }
 
     private void handleConfirmAction() {
