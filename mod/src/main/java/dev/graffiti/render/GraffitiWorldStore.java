@@ -67,6 +67,8 @@ public final class GraffitiWorldStore {
 
     private SurfaceProjectionCanvas activeLiveCanvas;
     private PreviewTarget previewTarget;
+    /** Рисунок, который сейчас редактируется: его прежняя версия не рисуется, чтобы не двоиться с холстом. */
+    private PreviewTarget hiddenTarget;
     private final List<GraffitiLayerData> localStandaloneDrawings = new ArrayList<>();
 
     private record PendingUpload(int requestId, long ackedDrawingId, long ackedSeq, List<GraffitiLayerData> layers) {
@@ -112,6 +114,73 @@ public final class GraffitiWorldStore {
             this.previewTarget = target;
             this.renderVersion++;
         }
+    }
+
+    public synchronized void setHiddenTarget(PreviewTarget target) {
+        if (!Objects.equals(this.hiddenTarget, target)) {
+            this.hiddenTarget = target;
+            renderVersion++;
+            staticStateVersion++;
+        }
+    }
+
+    public synchronized PreviewTarget getHiddenTarget() {
+        return hiddenTarget;
+    }
+
+    /** Слои одного рисунка (серверного или локального) — для загрузки в холст при редактировании. */
+    public synchronized List<GraffitiLayerData> getDrawingLayers(PreviewTarget target) {
+        if (target == null) {
+            return List.of();
+        }
+        List<GraffitiLayerData> source = target.local() ? localStandaloneDrawings : serverLayers;
+        List<GraffitiLayerData> out = new ArrayList<>();
+        for (GraffitiLayerData d : source) {
+            if (d.drawingId() == target.drawingId()) {
+                out.add(d);
+            }
+        }
+        return out;
+    }
+
+    /** Свой ли рисунок: локальные — всегда; серверные — по UUID автора (как и проверяет сервер). */
+    public synchronized boolean isDrawingOwnedBy(PreviewTarget target, UUID playerUuid, String playerName) {
+        if (target == null) {
+            return false;
+        }
+        for (DrawingSummary summary : getDrawingSummaries(!target.local(), target.local())) {
+            if (summary.drawingId() == target.drawingId()) {
+                return summary.isOwnedBy(playerUuid, playerName);
+            }
+        }
+        return false;
+    }
+
+    /** Заменяет слои локального рисунка (правка без сервера); id и место в стеке сохраняются. */
+    public synchronized boolean replaceLocalStandaloneDrawing(long drawingId, List<GraffitiLayerData> layers) {
+        List<GraffitiLayerData> old = getDrawingLayers(new PreviewTarget(true, drawingId));
+        if (old.isEmpty() || layers == null || layers.isEmpty()) {
+            return false;
+        }
+        GraffitiLayerData first = old.get(0);
+        int insertAt = localStandaloneDrawings.indexOf(first);
+        localStandaloneDrawings.removeIf(l -> l.drawingId() == drawingId);
+        List<GraffitiLayerData> replaced = new ArrayList<>(layers.size());
+        for (GraffitiLayerData l : layers) {
+            replaced.add(new GraffitiLayerData(
+                    "local:" + drawingId + ":" + l.blockPos().asLong() + ":" + l.surfaceId(),
+                    drawingId, first.seq(), first.authorName(), l.blockPos(), l.surfaceId(), l.face(),
+                    l.p0(), l.p1(), l.p2(), l.p3(), l.normal(), l.width(), l.height(), l.blockHash(),
+                    l.pixelsArgb(), serverRevisionSeq++));
+        }
+        localStandaloneDrawings.addAll(Math.max(0, Math.min(insertAt, localStandaloneDrawings.size())), replaced);
+        if (hiddenTarget != null && hiddenTarget.local() && hiddenTarget.drawingId() == drawingId) {
+            hiddenTarget = null;
+        }
+        storeVersion++;
+        renderVersion++;
+        staticStateVersion++;
+        return true;
     }
 
     public synchronized PreviewTarget getPreviewTarget() {
@@ -173,6 +242,10 @@ public final class GraffitiWorldStore {
 
     public synchronized boolean removeServerDrawing(long drawingId) {
         boolean removed = serverLayers.removeIf(l -> l.drawingId() == drawingId);
+        if (hiddenTarget != null && !hiddenTarget.local() && hiddenTarget.drawingId() == drawingId) {
+            // Прежняя версия снята (правка применена или рисунок удалён) — скрывать больше нечего.
+            hiddenTarget = null;
+        }
         boolean prunedPending = pendingUploads.removeIf(p -> p.ackedDrawingId() == drawingId);
         if (previewTarget != null && !previewTarget.local() && previewTarget.drawingId() == drawingId) {
             previewTarget = null;
@@ -263,7 +336,11 @@ public final class GraffitiWorldStore {
         List<GraffitiLayerData> converted = new ArrayList<>(batch.layers().size());
         for (GraffitiProtocol.WireLayer wl : batch.layers()) {
             GraffitiLayerData existing = known.get(serverCacheKey(wl));
-            converted.add(existing != null ? existing : fromWireLayer(wl));
+            // Рисунок могли отредактировать: известный объект годится, только если пиксели те же.
+            boolean same = existing != null
+                    && existing.width() == wl.width() && existing.height() == wl.height()
+                    && java.util.Arrays.equals(existing.pixelsArgb(), wl.pixelsArgb());
+            converted.add(same ? existing : fromWireLayer(wl));
         }
         incomingSnapshotBatches.put(batch.batchIndex(), converted);
 
@@ -359,6 +436,9 @@ public final class GraffitiWorldStore {
         pendingUploads.clear();
         incomingSnapshotBatches.clear();
         expectedSnapshotBatches = 0;
+        if (hiddenTarget != null && !hiddenTarget.local()) {
+            hiddenTarget = null;
+        }
         if (previewTarget != null && !previewTarget.local()) {
             previewTarget = null;
         }
@@ -459,6 +539,31 @@ public final class GraffitiWorldStore {
         return getRenderSnapshot().layers();
     }
 
+    /**
+     * Исходный цвет (из данных слоя, без освещения и теней) верхнего видимого непрозрачного граффити
+     * в точке (u, v) ∈ [0..1) поверхности. Учитывает ровно то, что сейчас рисуется: режим просмотра слоя,
+     * живой черновик поверх и слои, которые не подходят к текущему блоку. null — граффити в этой точке нет.
+     */
+    public synchronized Integer sampleTopVisibleColor(BlockPos pos, int surfaceId, double u, double v, long currentBlockHash) {
+        List<RenderableLayer> layers = getRenderSnapshot().layers();
+        for (int i = layers.size() - 1; i >= 0; i--) {
+            GraffitiLayerData d = layers.get(i).data();
+            if (d.surfaceId() != surfaceId || !pos.equals(d.blockPos())) {
+                continue;
+            }
+            if (d.blockHash() != 0L && d.blockHash() != currentBlockHash) {
+                continue;
+            }
+            int tx = Math.max(0, Math.min(d.width() - 1, (int) Math.floor(u * d.width())));
+            int ty = Math.max(0, Math.min(d.height() - 1, (int) Math.floor(v * d.height())));
+            int argb = d.pixelsArgb()[ty * d.width() + tx];
+            if ((argb >>> 24) == 255) {
+                return argb;
+            }
+        }
+        return null;
+    }
+
     private List<RenderableLayer> buildRenderableLayers() {
         if (previewTarget != null) {
             List<GraffitiLayerData> source = previewTarget.local() ? localStandaloneDrawings : serverLayers;
@@ -473,9 +578,20 @@ public final class GraffitiWorldStore {
 
         ensureStaticCacheUpToDate();
 
-        List<GraffitiLayerData> liveLayers = activeLiveCanvas != null
-                ? activeLiveCanvas.exportPaintedLayers()
-                : List.of();
+        List<GraffitiLayerData> liveLayers = List.of();
+        if (activeLiveCanvas != null) {
+            List<GraffitiLayerData> painted = activeLiveCanvas.exportPaintedLayers();
+            List<GraffitiLayerData> preview = activeLiveCanvas.exportPreviewLayers();
+            if (preview.isEmpty()) {
+                liveLayers = painted;
+            } else {
+                // Превью вставки шаблона — поверх черновика.
+                List<GraffitiLayerData> merged = new ArrayList<>(painted.size() + preview.size());
+                merged.addAll(painted);
+                merged.addAll(preview);
+                liveLayers = merged;
+            }
+        }
         if (liveLayers.isEmpty()) {
             return cachedStaticLayers;
         }
@@ -494,6 +610,18 @@ public final class GraffitiWorldStore {
         return List.copyOf(out);
     }
 
+    private void addVisible(List<GraffitiLayerData> out, List<GraffitiLayerData> source, boolean local) {
+        if (hiddenTarget == null || hiddenTarget.local() != local) {
+            out.addAll(source);
+            return;
+        }
+        for (GraffitiLayerData d : source) {
+            if (d.drawingId() != hiddenTarget.drawingId()) {
+                out.add(d);
+            }
+        }
+    }
+
     private void ensureStaticCacheUpToDate() {
         if (cachedStaticStateVersion == staticStateVersion) {
             return;
@@ -506,11 +634,11 @@ public final class GraffitiWorldStore {
             return;
         }
         List<GraffitiLayerData> staticData = new ArrayList<>(totalCap);
-        staticData.addAll(serverLayers);
+        addVisible(staticData, serverLayers, false);
         for (PendingUpload pu : pendingUploads) {
             staticData.addAll(pu.layers());
         }
-        staticData.addAll(localStandaloneDrawings);
+        addVisible(staticData, localStandaloneDrawings, true);
         if (staticData.isEmpty()) {
             cachedStaticLayers = List.of();
             cachedStaticSurfaceCounts = Map.of();

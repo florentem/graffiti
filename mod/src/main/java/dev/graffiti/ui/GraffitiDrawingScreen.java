@@ -1,6 +1,7 @@
 package dev.graffiti.ui;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import dev.graffiti.camera.CameraFreezeController;
 import dev.graffiti.camera.FrozenCameraSnapshot;
 import dev.graffiti.canvas.BrushTool;
 import dev.graffiti.canvas.CanvasDraft;
@@ -16,6 +17,8 @@ import dev.graffiti.raycast.ModelRaycaster;
 import dev.graffiti.render.GraffitiWorldStore;
 import dev.graffiti.selection.ScreenSelection;
 import dev.graffiti.selection.SelectionController;
+import dev.graffiti.template.GraffitiTemplate;
+import dev.graffiti.template.TemplateStore;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
@@ -44,26 +47,15 @@ public final class GraffitiDrawingScreen extends Screen {
         CANVAS_STROKE,
         CANVAS_LINE,
         SLIDER_SIZE,
-        PANEL_MOVE
+        PANEL_MOVE,
+        VIEW_PAN,
+        PLACEMENT
     }
 
     private enum PanelTab {
         BRUSHES,
-        LAYERS
-    }
-
-    private record Rect(int x, int y, int w, int h) {
-        boolean contains(double px, double py) {
-            return px >= x && px < x + w && py >= y && py < y + h;
-        }
-
-        int right() {
-            return x + w;
-        }
-
-        int bottom() {
-            return y + h;
-        }
+        LAYERS,
+        TEMPLATES
     }
 
     private static final int SIDE_PANEL_W = 132;
@@ -71,7 +63,6 @@ public final class GraffitiDrawingScreen extends Screen {
     private static final int SWATCH_ROWS = 7;
     private static final int LAYER_ROW_H = 17;
     private static final int VISIBLE_LAYER_ROWS = 6;
-    private static final MapArtPalette.Tone[] TONES = MapArtPalette.Tone.values();
 
     private final GraffitiConfig config;
     private final SelectionController controller;
@@ -81,8 +72,6 @@ public final class GraffitiDrawingScreen extends Screen {
 
     private BrushTool activeTool = BrushTool.ROUND_BRUSH;
     private GraffitiCanvas.BrushShape activeShape = GraffitiCanvas.BrushShape.ROUND;
-    private MapArtPalette.Entry activeEntry = MapArtPalette.getEntryByMapId(1);
-    private MapArtPalette.Tone activeTone = MapArtPalette.Tone.NORMAL;
     private float brushRadiusGuiPx = 7.0f;
     private boolean panelsVisible = true;
     private PanelTab activeTab = PanelTab.BRUSHES;
@@ -123,6 +112,13 @@ public final class GraffitiDrawingScreen extends Screen {
     private long lastDragHandleClickMs = 0L;
     private boolean submittedOrSaved = false;
 
+    /** Максимальное приближение относительно исходного вида рамки. */
+    private static final double MAX_VIEW_ZOOM = 24.0;
+    private static final double VIEW_ZOOM_STEP = 1.25;
+
+    // Пользовательский зум/панорама: окно исходного экрана, развёрнутое на весь экран.
+    private FrozenCameraSnapshot.NormalizedWindow viewWindow;
+
     private int zoomX1;
     private int zoomY1;
     private int zoomX2;
@@ -132,6 +128,31 @@ public final class GraffitiDrawingScreen extends Screen {
     private Rect dragHandleRect = new Rect(0, 0, 0, 0);
     private Rect tabBrushesRect = new Rect(0, 0, 0, 0);
     private Rect tabLayersRect = new Rect(0, 0, 0, 0);
+    private Rect tabTemplatesRect = Rect.EMPTY;
+
+    // Вкладка «Шаблоны» и режим вставки шаблона с 4 углами.
+    private static final int TEMPLATE_ROW_H = 13;
+    private static final int VISIBLE_TEMPLATE_ROWS = 9;
+    private static final double CORNER_GRAB_PX = 7.0;
+    private final TemplateStore templateStore = TemplateStore.createDefault();
+    private List<String> templateNames = List.of();
+    private int templateScroll = 0;
+    private String selectedTemplateName;
+    private GraffitiTemplate placingTemplate;
+    /** Углы вставки (0,0), (1,0), (1,1), (0,1) шаблона в координатах исходного кадра — привязка к стене. */
+    private final double[] quadX = new double[4];
+    private final double[] quadY = new double[4];
+    private boolean placementDirty = false;
+    /** 0..3 — тянем угол, 4 — двигаем весь шаблон. */
+    private int placementHandle = -1;
+    private double placementLastX;
+    private double placementLastY;
+    private Rect templateListRect = Rect.EMPTY;
+    private Rect templatePlaceBtn = Rect.EMPTY;
+    private Rect templateDeleteBtn = Rect.EMPTY;
+    private Rect templateApplyBtn = Rect.EMPTY;
+    private Rect templateCancelBtn = Rect.EMPTY;
+    private int templateHintY;
 
     private final Rect[] toolRects = new Rect[BrushTool.values().length];
     private Rect sizeSliderRect = new Rect(0, 0, 0, 0);
@@ -139,20 +160,20 @@ public final class GraffitiDrawingScreen extends Screen {
     private Rect redoBtnRect = new Rect(0, 0, 0, 0);
     private Rect clearBtnRect = new Rect(0, 0, 0, 0);
 
-    private int activePreviewX;
-    private int activePreviewY;
     private int dividerY;
-    private final Rect[] toneRects = new Rect[TONES.length];
-    private final Rect[] swatchRects = new Rect[MapArtPalette.baseColorCount()];
-    private int swatchGridX;
-    private int swatchGridY;
-    private int swatchGridW;
-    private int swatchGridH;
+    private final PaletteWidget palette;
+    /** Открытое модальное подтверждение (выход и т.п.) или null. */
+    private ConfirmDialog dialog;
 
     private Rect newLayerBtnRect = new Rect(0, 0, 0, 0);
     private Rect layerListRect = new Rect(0, 0, 0, 0);
     private Rect layerInfoRect = new Rect(0, 0, 0, 0);
     private Rect deleteLayerBtnRect = new Rect(0, 0, 0, 0);
+    private Rect editLayerBtnRect = Rect.EMPTY;
+
+    // Редактирование своего существующего рисунка (вместо нового слоя).
+    private GraffitiWorldStore.PreviewTarget editingTarget;
+    private long editingSeq;
     private int layerHeaderY;
 
     private Rect confirmBtnRect = new Rect(0, 0, 0, 0);
@@ -174,6 +195,8 @@ public final class GraffitiDrawingScreen extends Screen {
         this.surfaceCanvas = new SurfaceProjectionCanvas(
                 config.getTexelResolution(),
                 config.getMaxRaycastDistance());
+        this.viewWindow = selection.window();
+        this.palette = new PaletteWidget(config);
     }
 
     @Override
@@ -185,10 +208,14 @@ public final class GraffitiDrawingScreen extends Screen {
             customPanelYRatio = config.getPanelPosY();
         }
         updateSystemCursorVisibility(false);
+        CameraFreezeController.setZoomWindow(viewWindow);
         worldStore.setActiveLiveCanvas(surfaceCanvas);
         worldStore.setPreviewTarget(selectedPreviewTarget);
         refreshZoneState();
         recomputeLayout();
+        if (bannerText == null) {
+            setBanner(GraffitiText.tr("graffiti.drawing.banner.view_hint"), 4000L);
+        }
     }
 
     @Override
@@ -205,12 +232,18 @@ public final class GraffitiDrawingScreen extends Screen {
     public void extractRenderState(GuiGraphicsExtractor gui, int mouseX, int mouseY, float partialTick) {
         refreshZoneState();
         recomputeLayout();
-        boolean movingPanel = dragTarget == UiDragTarget.PANEL_MOVE;
+        boolean movingPanel = dragTarget == UiDragTarget.PANEL_MOVE || dragTarget == UiDragTarget.VIEW_PAN;
         boolean overPanel = panelsVisible && (sidePanelRect.contains(mouseX, mouseY) || panelsToggleRect.contains(mouseX, mouseY));
         boolean drawingActive = dragTarget == UiDragTarget.CANVAS_STROKE || dragTarget == UiDragTarget.CANVAS_LINE;
-        updateSystemCursorVisibility(!movingPanel && (drawingActive || (isInsideZoom(mouseX, mouseY) && !overPanel)));
+        updateSystemCursorVisibility(dialog == null && placingTemplate == null && !movingPanel
+                && (drawingActive || (isInsideZoom(mouseX, mouseY) && !overPanel)));
 
+        if (placingTemplate != null && placementDirty) {
+            placementDirty = false;
+            refreshPlacementPreview();
+        }
         renderZoomMatte(gui);
+        renderPlacementOverlay(gui, mouseX, mouseY);
         if (panelsVisible) {
             renderUnifiedSidePanel(gui, mouseX, mouseY);
         }
@@ -219,6 +252,10 @@ public final class GraffitiDrawingScreen extends Screen {
         renderBrushCursor(gui, mouseX, mouseY);
 
         super.extractRenderState(gui, mouseX, mouseY, partialTick);
+        palette.renderDragOverlay(gui, mouseX, mouseY);
+        if (dialog != null) {
+            dialog.render(gui, font, width, height, mouseX, mouseY);
+        }
     }
 
     public List<GraffitiLayerData> consumeUnsavedLayersForDisconnect() {
@@ -226,7 +263,8 @@ public final class GraffitiDrawingScreen extends Screen {
             return List.of();
         }
         submittedOrSaved = true;
-        return surfaceCanvas.exportPaintedLayers();
+        // При правке сохраняем полную копию (с нетронутыми слоями вне холста), чтобы работа не пропала.
+        return editingTarget != null ? surfaceCanvas.exportForEdit() : surfaceCanvas.exportPaintedLayers();
     }
 
     @Override
@@ -236,7 +274,19 @@ public final class GraffitiDrawingScreen extends Screen {
         double mx = event.x();
         double my = event.y();
 
+        if (dialog != null) {
+            if (event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
+                dialog.mouseClicked(mx, my);
+                closeDialogIfDone();
+            }
+            return true;
+        }
+
         if (event.button() == InputConstants.MOUSE_BUTTON_RIGHT) {
+            if (panelsVisible && activeTab == PanelTab.BRUSHES
+                    && palette.mouseClicked(mx, my, 1, false) != PaletteWidget.ClickResult.NONE) {
+                return true;
+            }
             if (dragTarget == UiDragTarget.CANVAS_STROKE || dragTarget == UiDragTarget.CANVAS_LINE) {
                 surfaceCanvas.cancelActiveStroke();
                 dragTarget = UiDragTarget.NONE;
@@ -249,6 +299,15 @@ public final class GraffitiDrawingScreen extends Screen {
             return false;
         }
 
+        if (event.button() == InputConstants.MOUSE_BUTTON_MIDDLE) {
+            if (dragTarget == UiDragTarget.NONE && !isOverPanel(mx, my)) {
+                dragTarget = UiDragTarget.VIEW_PAN;
+                lastMouseX = mx;
+                lastMouseY = my;
+            }
+            return true;
+        }
+
         if (event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
             return false;
         }
@@ -259,6 +318,11 @@ public final class GraffitiDrawingScreen extends Screen {
         }
 
         if (panelsVisible && handlePanelMouseClick(mx, my)) {
+            return true;
+        }
+
+        if (placingTemplate != null) {
+            beginPlacementDrag(mx, my, event.hasShiftDown());
             return true;
         }
 
@@ -276,6 +340,11 @@ public final class GraffitiDrawingScreen extends Screen {
             return true;
         }
 
+        if (activeTool == BrushTool.FILL) {
+            applyFill(mx, my);
+            return true;
+        }
+
         boolean eraser = activeTool == BrushTool.ERASER;
         surfaceCanvas.beginStroke(eraser);
         dragTarget = event.hasShiftDown() ? UiDragTarget.CANVAS_LINE : UiDragTarget.CANVAS_STROKE;
@@ -289,6 +358,7 @@ public final class GraffitiDrawingScreen extends Screen {
                     minecraft,
                     minecraft.level,
                     selection.cameraSnapshot(),
+                    view(),
                     selection.window(),
                     mx, my, mx, my,
                     width, height,
@@ -301,11 +371,30 @@ public final class GraffitiDrawingScreen extends Screen {
 
     @Override
     public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
+        if (dialog != null) {
+            return true;
+        }
+        if (event.button() == InputConstants.MOUSE_BUTTON_MIDDLE && dragTarget == UiDragTarget.VIEW_PAN) {
+            if (width > 0 && height > 0) {
+                setView(FrozenCameraSnapshot.panView(viewWindow,
+                        (event.x() - lastMouseX) / width, (event.y() - lastMouseY) / height, selection.window()));
+            }
+            lastMouseX = event.x();
+            lastMouseY = event.y();
+            return true;
+        }
         if (event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
             return super.mouseDragged(event, dx, dy);
         }
         double mx = event.x();
         double my = event.y();
+        if (palette.mouseDragged(mx, my)) {
+            return true;
+        }
+        if (dragTarget == UiDragTarget.PLACEMENT) {
+            dragPlacement(mx, my, hasShiftDownPublic());
+            return true;
+        }
 
         if (dragTarget == UiDragTarget.PANEL_MOVE) {
             hasCustomPanelPos = true;
@@ -331,6 +420,7 @@ public final class GraffitiDrawingScreen extends Screen {
                             minecraft,
                             minecraft.level,
                             selection.cameraSnapshot(),
+                            view(),
                             selection.window(),
                             lineOriginX, lineOriginY, cx, cy,
                             width, height,
@@ -351,6 +441,7 @@ public final class GraffitiDrawingScreen extends Screen {
                         minecraft,
                         minecraft.level,
                         selection.cameraSnapshot(),
+                        view(),
                         selection.window(),
                         lastMouseX, lastMouseY, cx, cy,
                         width, height,
@@ -367,6 +458,18 @@ public final class GraffitiDrawingScreen extends Screen {
 
     @Override
     public boolean mouseReleased(MouseButtonEvent event) {
+        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT && palette.mouseReleased(event.x(), event.y())) {
+            return true;
+        }
+        if (event.button() == InputConstants.MOUSE_BUTTON_MIDDLE && dragTarget == UiDragTarget.VIEW_PAN) {
+            dragTarget = UiDragTarget.NONE;
+            return true;
+        }
+        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT && dragTarget == UiDragTarget.PLACEMENT) {
+            dragTarget = UiDragTarget.NONE;
+            placementHandle = -1;
+            return true;
+        }
         if (event.button() == InputConstants.MOUSE_BUTTON_LEFT && dragTarget != UiDragTarget.NONE) {
             if (dragTarget == UiDragTarget.PANEL_MOVE) {
                 hasCustomPanelPos = true;
@@ -387,6 +490,7 @@ public final class GraffitiDrawingScreen extends Screen {
                                 minecraft,
                                 minecraft.level,
                                 selection.cameraSnapshot(),
+                                view(),
                                 selection.window(),
                                 lineOriginX, lineOriginY, cx, cy,
                                 width, height,
@@ -396,6 +500,23 @@ public final class GraffitiDrawingScreen extends Screen {
                     }
                     surfaceCanvas.endStroke();
                 } else if (dragTarget == UiDragTarget.CANVAS_STROKE) {
+                    // Последнее событие перетаскивания могло не дойти до точки отпускания — дорисовываем хвост.
+                    double cx = clampToZoomX(event.x());
+                    double cy = clampToZoomY(event.y());
+                    if (minecraft != null && minecraft.level != null
+                            && (Math.abs(cx - lastMouseX) >= 0.25 || Math.abs(cy - lastMouseY) >= 0.25)) {
+                        surfaceCanvas.applyScreenBrushStroke(
+                                minecraft,
+                                minecraft.level,
+                                selection.cameraSnapshot(),
+                                view(),
+                                selection.window(),
+                                lastMouseX, lastMouseY, cx, cy,
+                                width, height,
+                                brushRadiusGuiPx,
+                                activeShape,
+                                currentActiveArgb());
+                    }
                     surfaceCanvas.endStroke();
                 }
             }
@@ -407,8 +528,16 @@ public final class GraffitiDrawingScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
+        if (dialog != null) {
+            return true;
+        }
         if (scrollY == 0.0) {
             return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
+        }
+        if (panelsVisible && activeTab == PanelTab.TEMPLATES && templateListRect.contains(mouseX, mouseY)) {
+            int maxOffset = Math.max(0, templateNames.size() - VISIBLE_TEMPLATE_ROWS);
+            templateScroll = Math.max(0, Math.min(maxOffset, templateScroll + (scrollY > 0 ? -1 : 1)));
+            return true;
         }
         if (panelsVisible
                 && activeTab == PanelTab.LAYERS
@@ -419,8 +548,28 @@ public final class GraffitiDrawingScreen extends Screen {
             layerScrollOffset = Math.max(0, Math.min(maxOffset, layerScrollOffset + delta));
             return true;
         }
+        // Зум не меняется посреди мазка: экранные координаты штриха привязаны к текущему виду.
+        if (minecraft != null && minecraft.hasControlDown() && !isOverPanel(mouseX, mouseY) && width > 0 && height > 0) {
+            if (dragTarget != UiDragTarget.NONE) {
+                return true;
+            }
+            double base = selection.window().zoomNormScale();
+            setView(FrozenCameraSnapshot.zoomView(viewWindow,
+                    scrollY > 0 ? 1.0 / VIEW_ZOOM_STEP : VIEW_ZOOM_STEP,
+                    mouseX / width, mouseY / height,
+                    base / MAX_VIEW_ZOOM, base, selection.window()));
+            return true;
+        }
+        if (placingTemplate != null && !isOverPanel(mouseX, mouseY)) {
+            scalePlacement(scrollY > 0 ? 1.08 : 1.0 / 1.08);
+            return true;
+        }
         if (hasShiftDownPublic()) {
-            activeTone = scrollY > 0 ? activeTone.lighter() : activeTone.darker();
+            if (scrollY > 0) {
+                palette.lighter();
+            } else {
+                palette.darker();
+            }
             return true;
         }
         float step = scrollY > 0 ? (brushRadiusGuiPx < 6.0f ? 1.0f : 2.0f) : (brushRadiusGuiPx <= 6.0f ? -1.0f : -2.0f);
@@ -430,8 +579,17 @@ public final class GraffitiDrawingScreen extends Screen {
 
     @Override
     public boolean keyPressed(KeyEvent event) {
-        if (controller.getSelectKeyMapping().matches(event) || event.isEscape()) {
-            controller.closeAndUnfreeze(minecraft);
+        if (dialog != null) {
+            if (event.isEscape()) {
+                dialog.cancel();
+            } else if (event.isConfirmation() || event.key() == InputConstants.KEY_RETURN) {
+                dialog.confirm();
+            }
+            closeDialogIfDone();
+            return true;
+        }
+        if (event.isEscape() || controller.getSelectKeyMapping().matches(event)) {
+            handleEscape();
             return true;
         }
 
@@ -466,7 +624,11 @@ public final class GraffitiDrawingScreen extends Screen {
         }
 
         if (event.isConfirmation() || event.key() == InputConstants.KEY_RETURN) {
-            handleConfirmAction();
+            if (placingTemplate != null) {
+                applyPlacement();
+            } else {
+                handleConfirmAction();
+            }
             return true;
         }
 
@@ -479,11 +641,11 @@ public final class GraffitiDrawingScreen extends Screen {
             return true;
         }
         if (event.isUp()) {
-            activeTone = activeTone.lighter();
+            palette.lighter();
             return true;
         }
         if (event.isDown()) {
-            activeTone = activeTone.darker();
+            palette.darker();
             return true;
         }
 
@@ -492,6 +654,8 @@ public final class GraffitiDrawingScreen extends Screen {
             case InputConstants.KEY_2 -> selectTool(BrushTool.SQUARE_BRUSH);
             case InputConstants.KEY_3 -> selectTool(BrushTool.ERASER);
             case InputConstants.KEY_4, InputConstants.KEY_I -> selectTool(BrushTool.EYEDROPPER);
+            case InputConstants.KEY_5, InputConstants.KEY_B -> selectTool(BrushTool.FILL);
+            case InputConstants.KEY_0 -> setView(selection.window());
             default -> {
                 return super.keyPressed(event);
             }
@@ -508,6 +672,10 @@ public final class GraffitiDrawingScreen extends Screen {
 
     @Override
     public void removed() {
+        if (editingTarget != null && !submittedOrSaved) {
+            // Вышли без сохранения правки — прежняя версия рисунка снова видна.
+            worldStore.setHiddenTarget(null);
+        }
         updateSystemCursorVisibility(false);
         worldStore.setPreviewTarget(null);
         worldStore.clearActiveLiveCanvasIfSame(surfaceCanvas);
@@ -672,6 +840,80 @@ public final class GraffitiDrawingScreen extends Screen {
         }
     }
 
+    private boolean isOwnDrawing(ZoneDrawingMatcher.ZoneDrawingInfo info) {
+        // Админ тоже правит только свои рисунки: чужие ему доступны лишь для удаления.
+        return worldStore.isDrawingOwnedBy(info.previewTarget(),
+                controller.getAuthenticatedPlayerUuid(), controller.getAuthenticatedPlayerName());
+    }
+
+    private void startEditing(ZoneDrawingMatcher.ZoneDrawingInfo info) {
+        if (!isOwnDrawing(info)) {
+            setBanner(GraffitiText.tr("graffiti.drawing.layers.edit_own_only"), 2400L);
+            return;
+        }
+        if (surfaceCanvas.hasPaintedPixels()) {
+            setBanner(GraffitiText.tr("graffiti.drawing.banner.edit_draft_exists"), 2600L);
+            return;
+        }
+        List<GraffitiLayerData> layers = worldStore.getDrawingLayers(info.previewTarget());
+        if (layers.isEmpty() || minecraft == null || minecraft.level == null) {
+            return;
+        }
+        if (placingTemplate != null) {
+            cancelPlacement();
+        }
+        selectedPreviewTarget = null;
+        pendingDeleteTarget = null;
+        worldStore.setPreviewTarget(null);
+        surfaceCanvas.loadForEditing(minecraft, minecraft.level, layers);
+        worldStore.setHiddenTarget(info.previewTarget());
+        editingTarget = info.previewTarget();
+        editingSeq = info.seq();
+        activeTab = PanelTab.BRUSHES;
+        setBanner(GraffitiText.tr("graffiti.drawing.banner.edit_started"), 2600L);
+    }
+
+    private void requestCancelEditing() {
+        dialog = new ConfirmDialog(
+                GraffitiText.tr("graffiti.dialog.cancel_edit.title"),
+                GraffitiText.tr("graffiti.dialog.cancel_edit.message"),
+                GraffitiText.tr("graffiti.dialog.cancel_edit.confirm"),
+                this::stopEditing);
+    }
+
+    private void stopEditing() {
+        surfaceCanvas.resetAll();
+        worldStore.setHiddenTarget(null);
+        editingTarget = null;
+    }
+
+    private void submitEditing() {
+        GraffitiWorldStore.PreviewTarget target = editingTarget;
+        List<GraffitiLayerData> layers = surfaceCanvas.exportForEdit();
+        if (layers.isEmpty()) {
+            // Стёрто целиком — пустой рисунок не сохраняем, а предлагаем удалить.
+            dialog = new ConfirmDialog(
+                    GraffitiText.tr("graffiti.dialog.erased.title"),
+                    GraffitiText.tr("graffiti.dialog.erased.message"),
+                    GraffitiText.tr("graffiti.drawing.btn.delete"),
+                    () -> {
+                        submittedOrSaved = true;
+                        if (!controller.deleteDrawing(target.local(), target.drawingId())) {
+                            worldStore.setHiddenTarget(null);
+                        }
+                        controller.closeAndUnfreeze(minecraft);
+                    });
+            return;
+        }
+        submittedOrSaved = true;
+        if (!controller.submitEdit(minecraft, target, layers)) {
+            submittedOrSaved = false;
+            setBanner(GraffitiText.tr("graffiti.drawing.banner.edit_send_failed"), 2600L);
+            return;
+        }
+        controller.closeAndUnfreeze(minecraft);
+    }
+
     private void selectTool(BrushTool tool) {
         this.activeTool = tool;
         if (tool == BrushTool.ROUND_BRUSH) {
@@ -687,17 +929,19 @@ public final class GraffitiDrawingScreen extends Screen {
         }
         double normX = Math.max(0.0, Math.min(1.0, mx / width));
         double normY = Math.max(0.0, Math.min(1.0, my / height));
-        Vec3 dir = selection.cameraSnapshot().screenRay(normX, normY, selection.window());
+        Vec3 dir = selection.cameraSnapshot().screenRay(normX, normY, view());
 
-        Integer painted = isReadOnlyPreview() ? null : surfaceCanvas.samplePaintedColorAlongRay(
-                minecraft, minecraft.level, selection.cameraSnapshot().position(), dir);
-        if (painted != null) {
-            MapArtPalette.ColorSelection match = MapArtPalette.nearest(painted);
-            activeEntry = match.entry();
-            activeTone = match.tone();
-            setBanner(GraffitiText.tr("graffiti.drawing.banner.eyedropper",
-                    activeTone.label(), ColorUtils.toHexRgb(currentActiveArgb())), 1600L);
-            return;
+        // Сначала граффити (сохранённые, серверные и живой черновик — что сейчас видно), затем текстура блока.
+        // Оба источника без мирового освещения: цвет слоя из палитры, текстура — из спрайта.
+        ModelRaycaster.TexelHit hit = ModelRaycaster.raycastVisibleTexel(
+                minecraft, minecraft.level, selection.cameraSnapshot().position(), dir, config.getMaxRaycastDistance());
+        if (hit != null) {
+            long blockHash = SurfaceProjectionCanvas.computeBlockStateHash(minecraft.level.getBlockState(hit.pos()));
+            Integer painted = worldStore.sampleTopVisibleColor(hit.pos(), hit.surfaceId(), hit.quadU(), hit.quadV(), blockHash);
+            if (painted != null) {
+                applyPickedColor(painted);
+                return;
+            }
         }
 
         Integer worldRgb = ModelRaycaster.sampleVisibleTexelArgb(
@@ -707,19 +951,314 @@ public final class GraffitiDrawingScreen extends Screen {
                 dir,
                 config.getMaxRaycastDistance());
         if (worldRgb != null) {
-            MapArtPalette.ColorSelection match = MapArtPalette.nearest(worldRgb);
-            activeEntry = match.entry();
-            activeTone = match.tone();
-            setBanner(GraffitiText.tr("graffiti.drawing.banner.eyedropper",
-                    activeTone.label(), ColorUtils.toHexRgb(currentActiveArgb())), 1600L);
+            applyPickedColor(worldRgb);
             return;
         }
         setBanner(GraffitiText.tr("graffiti.drawing.banner.eyedropper_miss"), 1600L);
     }
 
-    private void handleConfirmAction() {
+    // ---------------------------------------------------------------- шаблоны
+
+    private void refreshTemplateList() {
+        templateNames = templateStore.list();
+        if (selectedTemplateName != null && !templateNames.contains(selectedTemplateName)) {
+            selectedTemplateName = null;
+        }
+        templateScroll = Math.max(0, Math.min(Math.max(0, templateNames.size() - VISIBLE_TEMPLATE_ROWS), templateScroll));
+    }
+
+    private void renderTemplatesTab(GuiGraphicsExtractor gui, int mx, int my) {
+        Rect list = templateListRect;
+        gui.fill(list.x(), list.y(), list.right(), list.bottom(), 0xFF0D0E11);
+        if (templateNames.isEmpty()) {
+            gui.centeredText(font, GraffitiText.tr("graffiti.drawing.templates.empty_top"), list.x() + list.w() / 2, list.y() + list.h() / 2 - 9, 0xFF6B7280);
+            gui.centeredText(font, GraffitiText.tr("graffiti.drawing.templates.empty_bottom"), list.x() + list.w() / 2, list.y() + list.h() / 2 + 2, 0xFF6B7280);
+        } else {
+            for (int v = 0; v < VISIBLE_TEMPLATE_ROWS; v++) {
+                int idx = templateScroll + v;
+                if (idx >= templateNames.size()) {
+                    break;
+                }
+                String name = templateNames.get(idx);
+                Rect row = new Rect(list.x(), list.y() + v * TEMPLATE_ROW_H, list.w(), TEMPLATE_ROW_H);
+                boolean selected = name.equals(selectedTemplateName);
+                boolean hovered = row.contains(mx, my);
+                gui.fill(row.x() + 1, row.y() + 1, row.right() - 1, row.bottom(),
+                        selected ? 0xFF2E323B : (hovered ? 0xFF1F2229 : ((v & 1) == 0 ? 0xFF131519 : 0xFF101215)));
+                gui.text(font, ellipsize(name, row.w() - 8), row.x() + 4, row.y() + 3, selected ? 0xFFFFFFFF : 0xFFD1D5DB, false);
+            }
+        }
+        UiDraw.border(gui, list.x(), list.y(), list.right(), list.bottom(), 0xFF282B31);
+
+        if (placingTemplate != null) {
+            renderActionButton(gui, templateApplyBtn, GraffitiText.tr("graffiti.drawing.templates.apply"), mx, my, true, 0xFF15803D, 0xFF22C55E);
+            renderActionButton(gui, templateCancelBtn, GraffitiText.tr("graffiti.drawing.templates.cancel"), mx, my, true, 0xFF38191D, 0xFF991B1B);
+            gui.text(font, GraffitiText.tr("graffiti.drawing.templates.hint1"), templateListRect.x(), templateHintY, 0xFF9CA3AF, false);
+            gui.text(font, GraffitiText.tr("graffiti.drawing.templates.hint2"), templateListRect.x(), templateHintY + 10, 0xFF9CA3AF, false);
+        } else {
+            boolean hasSel = selectedTemplateName != null;
+            renderActionButton(gui, templatePlaceBtn, GraffitiText.tr("graffiti.drawing.templates.place"), mx, my, hasSel && !isReadOnlyPreview(), 0xFF1E2025, 0xFF22C55E);
+            renderActionButton(gui, templateDeleteBtn, GraffitiText.tr("graffiti.drawing.btn.delete"), mx, my, hasSel, 0xFF2B1518, 0xFFB91C1C);
+            gui.text(font, GraffitiText.tr("graffiti.drawing.templates.hint_editor"), templateListRect.x(), templateHintY, 0xFF6B7280, false);
+        }
+    }
+
+    private boolean handleTemplatesTabClick(double mx, double my) {
+        if (templateListRect.contains(mx, my)) {
+            int idx = templateScroll + (int) ((my - templateListRect.y()) / TEMPLATE_ROW_H);
+            if (idx >= 0 && idx < templateNames.size()) {
+                String name = templateNames.get(idx);
+                boolean secondClick = name.equals(selectedTemplateName);
+                selectedTemplateName = name;
+                if (secondClick && placingTemplate == null) {
+                    startPlacement(name);
+                }
+            }
+            return true;
+        }
+        if (placingTemplate != null) {
+            if (templateApplyBtn.contains(mx, my)) {
+                applyPlacement();
+                return true;
+            }
+            if (templateCancelBtn.contains(mx, my)) {
+                cancelPlacement();
+                return true;
+            }
+            return false;
+        }
+        if (templatePlaceBtn.contains(mx, my) && selectedTemplateName != null) {
+            startPlacement(selectedTemplateName);
+            return true;
+        }
+        if (templateDeleteBtn.contains(mx, my) && selectedTemplateName != null) {
+            String name = selectedTemplateName;
+            dialog = new ConfirmDialog(
+                    GraffitiText.tr("graffiti.drawing.templates.delete_title"),
+                    GraffitiText.tr("graffiti.drawing.templates.delete_message", name),
+                    GraffitiText.tr("graffiti.drawing.btn.delete"),
+                    () -> {
+                        templateStore.delete(name);
+                        refreshTemplateList();
+                    });
+            return true;
+        }
+        return false;
+    }
+
+    private void startPlacement(String name) {
         if (isReadOnlyPreview()) {
             setBanner(GraffitiText.tr("graffiti.drawing.banner.select_new_before_save"), 2200L);
+            return;
+        }
+        GraffitiTemplate template;
+        try {
+            template = templateStore.load(name);
+        } catch (Exception e) {
+            setBanner(GraffitiText.tr("graffiti.drawing.banner.template_load_failed", name), 2600L);
+            return;
+        }
+        // Видимая часть рабочей рамки в координатах исходного кадра.
+        FrozenCameraSnapshot.NormalizedWindow sel = selection.window();
+        double s = viewWindow.zoomNormScale();
+        double vx1 = Math.max(sel.left(), viewWindow.centerX() - s / 2);
+        double vx2 = Math.min(sel.right(), viewWindow.centerX() + s / 2);
+        double vy1 = Math.max(sel.top(), viewWindow.centerY() - s / 2);
+        double vy2 = Math.min(sel.bottom(), viewWindow.centerY() + s / 2);
+        double aspectFix = height > 0 ? (double) width / height : 1.0;
+        // Квадратные пиксели шаблона на экране: высота в долях высоты экрана с учётом его пропорций.
+        double w = 0.6 * (vx2 - vx1);
+        double h = w * template.height() / (double) template.width() * aspectFix;
+        if (h > 0.6 * (vy2 - vy1)) {
+            double k = 0.6 * (vy2 - vy1) / h;
+            w *= k;
+            h *= k;
+        }
+        double cx = (vx1 + vx2) / 2;
+        double cy = (vy1 + vy2) / 2;
+        quadX[0] = cx - w / 2; quadY[0] = cy - h / 2;
+        quadX[1] = cx + w / 2; quadY[1] = cy - h / 2;
+        quadX[2] = cx + w / 2; quadY[2] = cy + h / 2;
+        quadX[3] = cx - w / 2; quadY[3] = cy + h / 2;
+        placingTemplate = template;
+        placementDirty = true;
+        setBanner(GraffitiText.tr("graffiti.drawing.banner.template_placing", name), 3000L);
+    }
+
+    private void refreshPlacementPreview() {
+        if (minecraft == null || minecraft.level == null || placingTemplate == null) {
+            return;
+        }
+        surfaceCanvas.projectTemplate(minecraft, minecraft.level, selection.cameraSnapshot(), viewWindow,
+                selection.window(), width, placingTemplate, quadX, quadY, true);
+    }
+
+    private void applyPlacement() {
+        if (placingTemplate == null || minecraft == null || minecraft.level == null) {
+            return;
+        }
+        int written = surfaceCanvas.projectTemplate(minecraft, minecraft.level, selection.cameraSnapshot(), viewWindow,
+                selection.window(), width, placingTemplate, quadX, quadY, false);
+        cancelPlacement();
+        setBanner(GraffitiText.tr(written > 0
+                ? "graffiti.drawing.banner.template_applied"
+                : "graffiti.drawing.banner.template_nothing"), 2400L);
+    }
+
+    private void cancelPlacement() {
+        placingTemplate = null;
+        placementHandle = -1;
+        placementDirty = false;
+        if (dragTarget == UiDragTarget.PLACEMENT) {
+            dragTarget = UiDragTarget.NONE;
+        }
+        surfaceCanvas.clearTemplatePreview();
+    }
+
+    private double toOriginalX(double mx) {
+        return viewWindow.centerX() + (mx / Math.max(1, width) - 0.5) * viewWindow.zoomNormScale();
+    }
+
+    private double toOriginalY(double my) {
+        return viewWindow.centerY() + (my / Math.max(1, height) - 0.5) * viewWindow.zoomNormScale();
+    }
+
+    private double toScreenX(double ox) {
+        return (0.5 + (ox - viewWindow.centerX()) / viewWindow.zoomNormScale()) * width;
+    }
+
+    private double toScreenY(double oy) {
+        return (0.5 + (oy - viewWindow.centerY()) / viewWindow.zoomNormScale()) * height;
+    }
+
+    private void beginPlacementDrag(double mx, double my, boolean shift) {
+        placementHandle = -1;
+        double best = CORNER_GRAB_PX;
+        for (int i = 0; i < 4; i++) {
+            double d = Math.hypot(toScreenX(quadX[i]) - mx, toScreenY(quadY[i]) - my);
+            if (d <= best) {
+                best = d;
+                placementHandle = i;
+            }
+        }
+        if (placementHandle < 0 && placementContains(mx, my)) {
+            placementHandle = 4;
+        }
+        if (placementHandle < 0) {
+            setBanner(GraffitiText.tr("graffiti.drawing.banner.template_hint"), 2600L);
+            return;
+        }
+        dragTarget = UiDragTarget.PLACEMENT;
+        placementLastX = toOriginalX(mx);
+        placementLastY = toOriginalY(my);
+    }
+
+    private void dragPlacement(double mx, double my, boolean shift) {
+        double ox = toOriginalX(mx);
+        double oy = toOriginalY(my);
+        if (placementHandle == 4) {
+            for (int i = 0; i < 4; i++) {
+                quadX[i] += ox - placementLastX;
+                quadY[i] += oy - placementLastY;
+            }
+        } else if (placementHandle >= 0) {
+            if (shift) {
+                // Shift — пропорциональный размер относительно центра, перспектива сохраняется.
+                double cx = (quadX[0] + quadX[1] + quadX[2] + quadX[3]) / 4;
+                double cy = (quadY[0] + quadY[1] + quadY[2] + quadY[3]) / 4;
+                double before = Math.hypot(placementLastX - cx, placementLastY - cy);
+                double after = Math.hypot(ox - cx, oy - cy);
+                if (before > 1e-9) {
+                    scalePlacementAround(after / before, cx, cy);
+                }
+            } else {
+                quadX[placementHandle] = ox;
+                quadY[placementHandle] = oy;
+            }
+        }
+        placementLastX = ox;
+        placementLastY = oy;
+        placementDirty = true;
+    }
+
+    private void scalePlacement(double factor) {
+        double cx = (quadX[0] + quadX[1] + quadX[2] + quadX[3]) / 4;
+        double cy = (quadY[0] + quadY[1] + quadY[2] + quadY[3]) / 4;
+        scalePlacementAround(factor, cx, cy);
+        placementDirty = true;
+    }
+
+    private void scalePlacementAround(double factor, double cx, double cy) {
+        for (int i = 0; i < 4; i++) {
+            quadX[i] = cx + (quadX[i] - cx) * factor;
+            quadY[i] = cy + (quadY[i] - cy) * factor;
+        }
+    }
+
+    private boolean placementContains(double mx, double my) {
+        boolean pos = false;
+        boolean neg = false;
+        for (int i = 0; i < 4; i++) {
+            int j = (i + 1) & 3;
+            double ax = toScreenX(quadX[i]);
+            double ay = toScreenY(quadY[i]);
+            double cross = (toScreenX(quadX[j]) - ax) * (my - ay) - (toScreenY(quadY[j]) - ay) * (mx - ax);
+            pos |= cross > 0;
+            neg |= cross < 0;
+        }
+        return !(pos && neg);
+    }
+
+    private void renderPlacementOverlay(GuiGraphicsExtractor gui, int mx, int my) {
+        if (placingTemplate == null) {
+            return;
+        }
+        for (int i = 0; i < 4; i++) {
+            int j = (i + 1) & 3;
+            drawScreenGuideLine(gui, toScreenX(quadX[i]), toScreenY(quadY[i]), toScreenX(quadX[j]), toScreenY(quadY[j]));
+        }
+        for (int i = 0; i < 4; i++) {
+            int hx = (int) Math.round(toScreenX(quadX[i]));
+            int hy = (int) Math.round(toScreenY(quadY[i]));
+            boolean active = placementHandle == i || Math.hypot(hx - mx, hy - my) <= CORNER_GRAB_PX;
+            gui.fill(hx - 4, hy - 4, hx + 5, hy + 5, 0xFF000000);
+            gui.fill(hx - 3, hy - 3, hx + 4, hy + 4, active ? 0xFFFDE68A : 0xFFF3F4F6);
+        }
+    }
+
+    private void applyFill(double mx, double my) {
+        if (minecraft == null || minecraft.level == null) {
+            return;
+        }
+        SurfaceProjectionCanvas.FillResult result = surfaceCanvas.floodFill(
+                minecraft, minecraft.level, selection.cameraSnapshot(), view(), selection.window(),
+                width, height, mx, my, currentActiveArgb());
+        switch (result) {
+            case NO_SURFACE -> setBanner(GraffitiText.tr("graffiti.drawing.banner.fill_no_surface"), 1800L);
+            case NOTHING_TO_FILL -> setBanner(GraffitiText.tr("graffiti.drawing.banner.fill_nothing"), 1800L);
+            case TOO_LARGE -> setBanner(GraffitiText.tr("graffiti.drawing.banner.fill_too_large"), 2600L);
+            case FILLED -> {
+            }
+        }
+    }
+
+    private void applyPickedColor(int argb) {
+        palette.pick(argb);
+        setBanner(GraffitiText.tr("graffiti.drawing.banner.eyedropper",
+                palette.tone().label(), ColorUtils.toHexRgb(currentActiveArgb())), 1600L);
+    }
+
+    private void handleConfirmAction() {
+        if (placingTemplate != null) {
+            setBanner(GraffitiText.tr("graffiti.drawing.banner.template_pending"), 2400L);
+            return;
+        }
+        if (isReadOnlyPreview()) {
+            setBanner(GraffitiText.tr("graffiti.drawing.banner.select_new_before_save"), 2200L);
+            return;
+        }
+        if (editingTarget != null) {
+            submitEditing();
             return;
         }
         List<GraffitiLayerData> layers = surfaceCanvas.exportPaintedLayers();
@@ -795,22 +1334,26 @@ public final class GraffitiDrawingScreen extends Screen {
                     Optional.empty(), mx, my);
         }
 
+        renderTabButton(gui, tabBrushesRect, GraffitiText.tr("graffiti.drawing.tab.brushes"),
+                activeTab == PanelTab.BRUSHES, mx, my);
         if (controller.canManageLayers()) {
-            renderTabButton(gui, tabBrushesRect, GraffitiText.tr("graffiti.drawing.tab.brushes"),
-                    activeTab == PanelTab.BRUSHES, mx, my);
             renderTabButton(gui, tabLayersRect, GraffitiText.tr("graffiti.drawing.tab.layers", zoneDrawingsDesc.size()),
                     activeTab == PanelTab.LAYERS, mx, my);
-            gui.fill(sidePanelRect.x() + 7, tabBrushesRect.bottom() + 2, sidePanelRect.right() - 7, tabBrushesRect.bottom() + 3, 0xFF282B31);
         }
+        renderTabButton(gui, tabTemplatesRect, GraffitiText.tr("graffiti.drawing.tab.templates"),
+                activeTab == PanelTab.TEMPLATES, mx, my);
+        gui.fill(sidePanelRect.x() + 7, tabBrushesRect.bottom() + 2, sidePanelRect.right() - 7, tabBrushesRect.bottom() + 3, 0xFF282B31);
 
         if (activeTab == PanelTab.LAYERS && controller.canManageLayers()) {
             renderLayersTab(gui, mx, my);
+        } else if (activeTab == PanelTab.TEMPLATES) {
+            renderTemplatesTab(gui, mx, my);
         } else {
             renderBrushesTab(gui, mx, my);
         }
 
         // Общие действия внизу панели.
-        boolean canConfirm = !isReadOnlyPreview() && surfaceCanvas.hasPaintedPixels();
+        boolean canConfirm = !isReadOnlyPreview() && (surfaceCanvas.hasPaintedPixels() || editingTarget != null);
         renderActionButton(gui, confirmBtnRect, GraffitiText.tr("graffiti.drawing.btn.confirm"), mx, my, canConfirm, 0xFF15803D, 0xFF22C55E);
         renderActionButton(gui, reframeBtnRect, GraffitiText.tr("graffiti.drawing.btn.reframe"), mx, my, true, 0xFF1E2025, 0xFF454952);
         renderActionButton(gui, cancelBtnRect, GraffitiText.tr("graffiti.drawing.btn.cancel"), mx, my, true, 0xFF38191D, 0xFF991B1B);
@@ -864,54 +1407,8 @@ public final class GraffitiDrawingScreen extends Screen {
 
         gui.fill(sidePanelRect.x() + 7, dividerY, sidePanelRect.right() - 7, dividerY + 1, 0xFF282B31);
 
-        // 4. Активный цвет (превью и HEX) + 3 тона выживания.
-        int currentArgb = currentActiveArgb();
-        gui.fill(activePreviewX, activePreviewY, activePreviewX + 18, activePreviewY + 14, currentArgb);
-        drawBorder(gui, activePreviewX, activePreviewY, activePreviewX + 18, activePreviewY + 14, 1, 0xFFE5E7EB);
-        gui.text(font, ColorUtils.toHexRgb(currentArgb), activePreviewX + 23, activePreviewY + 3, 0xFFD1D5DB, false);
-
-        for (int i = 0; i < TONES.length; i++) {
-            MapArtPalette.Tone t = TONES[i];
-            Rect r = toneRects[i];
-            int toneColor = activeEntry.argb(t);
-            boolean selected = activeTone == t;
-            boolean hovered = r.contains(mx, my);
-
-            gui.fill(r.x(), r.y(), r.right(), r.y() + 5, toneColor);
-            gui.fill(r.x(), r.y() + 5, r.right(), r.bottom(), selected ? 0xFF2B2E36 : 0xFF17191D);
-            int border = selected ? 0xFFF3F4F6 : (hovered ? 0xFF7B808C : 0xFF32353D);
-            drawBorder(gui, r.x(), r.y(), r.right(), r.bottom(), 1, border);
-
-            gui.centeredText(font, t.shortLabel(), r.x() + r.w() / 2, r.y() + 6, selected ? 0xFFF9FAFB : 0xFFB8BDC7);
-        }
-
-        // 5. Сплошная компактная сетка палитры 9×7 без отступов между цветами.
-        gui.fill(swatchGridX, swatchGridY, swatchGridX + swatchGridW, swatchGridY + swatchGridH, 0xFF0E0F12);
-        List<MapArtPalette.Entry> entries = MapArtPalette.entries();
-        int selectedIdx = -1;
-        int hoveredIdx = -1;
-        for (int i = 0; i < entries.size(); i++) {
-            MapArtPalette.Entry e = entries.get(i);
-            Rect r = swatchRects[i];
-            int color = e.argb(activeTone);
-            gui.fill(r.x(), r.y(), r.right(), r.bottom(), color);
-            if (e.mapColorId() == activeEntry.mapColorId()) {
-                selectedIdx = i;
-            }
-            if (r.contains(mx, my)) {
-                hoveredIdx = i;
-            }
-        }
-        drawBorder(gui, swatchGridX - 1, swatchGridY - 1, swatchGridX + swatchGridW + 1, swatchGridY + swatchGridH + 1, 1, 0xFF282B31);
-        if (hoveredIdx >= 0 && hoveredIdx != selectedIdx) {
-            Rect hr = swatchRects[hoveredIdx];
-            drawBorder(gui, hr.x(), hr.y(), hr.right(), hr.bottom(), 1, 0xFFE5E7EB);
-        }
-        if (selectedIdx >= 0) {
-            Rect sr = swatchRects[selectedIdx];
-            drawBorder(gui, sr.x() - 1, sr.y() - 1, sr.right() + 1, sr.bottom() + 1, 1, 0xFF000000);
-            drawBorder(gui, sr.x(), sr.y(), sr.right(), sr.bottom(), 1, 0xFFFFFFFF);
-        }
+        // 4. Активный цвет, тона, палитра и избранные слоты.
+        palette.render(gui, font, mx, my);
     }
 
     private void renderLayersTab(GuiGraphicsExtractor gui, int mx, int my) {
@@ -922,9 +1419,11 @@ public final class GraffitiDrawingScreen extends Screen {
         int newBorder = newSelected ? 0xFFF3F4F6 : (newHover ? 0xFF6B707C : 0xFF32353D);
         gui.fill(newLayerBtnRect.x(), newLayerBtnRect.y(), newLayerBtnRect.right(), newLayerBtnRect.bottom(), newBg);
         drawBorder(gui, newLayerBtnRect.x(), newLayerBtnRect.y(), newLayerBtnRect.right(), newLayerBtnRect.bottom(), 1, newBorder);
-        String newLabel = GraffitiText.tr(surfaceCanvas.hasPaintedPixels()
-                ? "graffiti.drawing.btn.new_layer_dirty"
-                : "graffiti.drawing.btn.new_layer");
+        String newLabel = GraffitiText.tr(editingTarget != null
+                ? "graffiti.drawing.btn.cancel_edit"
+                : (surfaceCanvas.hasPaintedPixels()
+                        ? "graffiti.drawing.btn.new_layer_dirty"
+                        : "graffiti.drawing.btn.new_layer"));
         gui.centeredText(font, newLabel, newLayerBtnRect.x() + newLayerBtnRect.w() / 2, newLayerBtnRect.y() + 5,
                 newSelected ? 0xFFF9FAFB : 0xFFD1D5DB);
 
@@ -1013,6 +1512,8 @@ public final class GraffitiDrawingScreen extends Screen {
                     layerInfoRect.x() + layerInfoRect.w() / 2, layerInfoRect.y() + 4, 0xFF6B7280);
             gui.centeredText(font, GraffitiText.tr("graffiti.drawing.layers.select_hint_bottom"),
                     layerInfoRect.x() + layerInfoRect.w() / 2, layerInfoRect.y() + 13, 0xFF6B7280);
+            renderActionButton(gui, editLayerBtnRect, GraffitiText.tr("graffiti.drawing.btn.edit"),
+                    mx, my, false, 0xFF1E2025, 0xFF454952);
             renderActionButton(gui, deleteLayerBtnRect, GraffitiText.tr("graffiti.drawing.btn.delete"),
                     mx, my, false, 0xFF2B1518, 0xFF4B252A);
         } else {
@@ -1027,6 +1528,13 @@ public final class GraffitiDrawingScreen extends Screen {
             gui.text(font, metaLine, layerInfoRect.x() + 4, layerInfoRect.y() + 14, 0xFF9CA3AF, false);
 
             boolean deleting = Objects.equals(pendingDeleteTarget, selected.previewTarget());
+            boolean ownDrawing = isOwnDrawing(selected);
+            renderActionButton(gui, editLayerBtnRect, GraffitiText.tr("graffiti.drawing.btn.edit"),
+                    mx, my, ownDrawing && !deleting, 0xFF1E2025, 0xFF60A5FA);
+            if (!ownDrawing && editLayerBtnRect.contains(mx, my)) {
+                gui.setTooltipForNextFrame(font, List.of(Component.translatable("graffiti.drawing.layers.edit_own_only")),
+                        Optional.empty(), mx, my);
+            }
             renderActionButton(
                     gui,
                     deleteLayerBtnRect,
@@ -1046,6 +1554,16 @@ public final class GraffitiDrawingScreen extends Screen {
             gui.fill(bx - 7, by, bx + bw + 7, by + 14, 0xDC121316);
             drawBorder(gui, bx - 7, by, bx + bw + 7, by + 14, 1, 0xFFF59E0B);
             gui.text(font, bannerText, bx, by + 3, 0xFFFDE68A, true);
+            return;
+        }
+        if (editingTarget != null) {
+            String note = GraffitiText.tr("graffiti.drawing.banner.editing", editingSeq);
+            int nw = font.width(note);
+            int nx = Math.max(8, (width - nw) / 2);
+            int ny = avoidToggleOverlapY(nx - 6, nx + nw + 6, 6);
+            gui.fill(nx - 6, ny, nx + nw + 6, ny + 13, 0xCC0B1A2E);
+            UiDraw.border(gui, nx - 6, ny, nx + nw + 6, ny + 13, 0xFF60A5FA);
+            gui.text(font, note, nx, ny + 3, 0xFFE5E7EB, false);
             return;
         }
         ZoneDrawingMatcher.ZoneDrawingInfo selected = findSelectedDrawing();
@@ -1088,6 +1606,9 @@ public final class GraffitiDrawingScreen extends Screen {
     }
 
     private void renderBrushCursor(GuiGraphicsExtractor gui, int mx, int my) {
+        if (dialog != null || placingTemplate != null) {
+            return;
+        }
         if (dragTarget == UiDragTarget.PANEL_MOVE || dragTarget == UiDragTarget.SLIDER_SIZE) {
             return;
         }
@@ -1167,7 +1688,7 @@ public final class GraffitiDrawingScreen extends Screen {
         if (minecraft == null || minecraft.level == null || width <= 0 || height <= 0) {
             return false;
         }
-        Vec3 dir = selection.cameraSnapshot().screenRay(mx / (double) width, my / (double) height, selection.window());
+        Vec3 dir = selection.cameraSnapshot().screenRay(mx / (double) width, my / (double) height, view());
         return ModelRaycaster.raycastVisibleTexel(
                 minecraft, minecraft.level, selection.cameraSnapshot().position(), dir, config.getMaxRaycastDistance()) != null;
     }
@@ -1193,15 +1714,18 @@ public final class GraffitiDrawingScreen extends Screen {
             return true;
         }
 
-        if (controller.canManageLayers()) {
-            if (tabBrushesRect.contains(mx, my)) {
-                activeTab = PanelTab.BRUSHES;
-                return true;
-            }
-            if (tabLayersRect.contains(mx, my)) {
-                activeTab = PanelTab.LAYERS;
-                return true;
-            }
+        if (tabBrushesRect.contains(mx, my)) {
+            activeTab = PanelTab.BRUSHES;
+            return true;
+        }
+        if (controller.canManageLayers() && tabLayersRect.contains(mx, my)) {
+            activeTab = PanelTab.LAYERS;
+            return true;
+        }
+        if (tabTemplatesRect.contains(mx, my)) {
+            activeTab = PanelTab.TEMPLATES;
+            refreshTemplateList();
+            return true;
         }
 
         if (confirmBtnRect.contains(mx, my)) {
@@ -1213,12 +1737,19 @@ public final class GraffitiDrawingScreen extends Screen {
             return true;
         }
         if (cancelBtnRect.contains(mx, my)) {
-            controller.closeAndUnfreeze(minecraft);
+            requestExit();
             return true;
         }
 
         if (activeTab == PanelTab.LAYERS && controller.canManageLayers()) {
             if (handleLayersTabClick(mx, my)) {
+                return true;
+            }
+            startPanelDrag(mx, my);
+            return true;
+        }
+        if (activeTab == PanelTab.TEMPLATES) {
+            if (handleTemplatesTabClick(mx, my)) {
                 return true;
             }
             startPanelDrag(mx, my);
@@ -1251,23 +1782,13 @@ public final class GraffitiDrawingScreen extends Screen {
                 return true;
             }
         }
-        for (int i = 0; i < TONES.length; i++) {
-            if (toneRects[i].contains(mx, my)) {
-                activeTone = TONES[i];
-                return true;
-            }
+        PaletteWidget.ClickResult paletteClick = palette.mouseClicked(mx, my, 0, hasShiftDownPublic());
+        if (paletteClick == PaletteWidget.ClickResult.COLOR_CHOSEN
+                && (activeTool == BrushTool.ERASER || activeTool == BrushTool.EYEDROPPER)) {
+            selectTool(activeShape == GraffitiCanvas.BrushShape.SQUARE ? BrushTool.SQUARE_BRUSH : BrushTool.ROUND_BRUSH);
         }
-        List<MapArtPalette.Entry> entries = MapArtPalette.entries();
-        for (int i = 0; i < entries.size(); i++) {
-            if (swatchRects[i].contains(mx, my)) {
-                activeEntry = entries.get(i);
-                if (activeTool == BrushTool.ERASER || activeTool == BrushTool.EYEDROPPER) {
-                    selectTool(activeShape == GraffitiCanvas.BrushShape.SQUARE
-                            ? BrushTool.SQUARE_BRUSH
-                            : BrushTool.ROUND_BRUSH);
-                }
-                return true;
-            }
+        if (paletteClick != PaletteWidget.ClickResult.NONE) {
+            return true;
         }
         startPanelDrag(mx, my);
         return true;
@@ -1281,7 +1802,18 @@ public final class GraffitiDrawingScreen extends Screen {
 
     private boolean handleLayersTabClick(double mx, double my) {
         if (newLayerBtnRect.contains(mx, my)) {
-            selectNewLayer();
+            if (editingTarget != null) {
+                requestCancelEditing();
+            } else {
+                selectNewLayer();
+            }
+            return true;
+        }
+        if (editLayerBtnRect.contains(mx, my)) {
+            ZoneDrawingMatcher.ZoneDrawingInfo selected = findSelectedDrawing();
+            if (selected != null) {
+                startEditing(selected);
+            }
             return true;
         }
         if (layerListRect.contains(mx, my) && !zoneDrawingsDesc.isEmpty()) {
@@ -1291,6 +1823,10 @@ public final class GraffitiDrawingScreen extends Screen {
                 int relIdx = (int) ((my - layerListRect.y()) / LAYER_ROW_H);
                 int listIdx = layerScrollOffset + relIdx;
                 if (relIdx >= 0 && relIdx < VISIBLE_LAYER_ROWS && listIdx >= 0 && listIdx < zoneDrawingsDesc.size()) {
+                    if (editingTarget != null) {
+                        setBanner(GraffitiText.tr("graffiti.drawing.banner.finish_edit_first"), 2400L);
+                        return true;
+                    }
                     selectExistingLayer(zoneDrawingsDesc.get(listIdx));
                     return true;
                 }
@@ -1320,23 +1856,28 @@ public final class GraffitiDrawingScreen extends Screen {
     }
 
     private void recomputeLayout() {
-        FrozenCameraSnapshot.NormalizedWindow zb = selection.window().boundsOnZoomedScreen();
+        // Рабочая рамка на экране с учётом зума/панорамы (может выходить за край экрана).
+        FrozenCameraSnapshot.NormalizedWindow zb = selection.window().boundsOnScreen(viewWindow);
         zoomX1 = (int) Math.round(zb.left() * width);
         zoomY1 = (int) Math.round(zb.top() * height);
         zoomX2 = (int) Math.round(zb.right() * width);
         zoomY2 = (int) Math.round(zb.bottom() * height);
 
+        // Панель по умолчанию ставится по исходному виду, чтобы не прыгать при зуме.
+        FrozenCameraSnapshot.NormalizedWindow base = selection.window().boundsOnZoomedScreen();
+        int baseX1 = (int) Math.round(base.left() * width);
+        int baseX2 = (int) Math.round(base.right() * width);
         int defaultPx;
-        if (zoomX1 >= SIDE_PANEL_W + 14) {
-            defaultPx = zoomX1 - SIDE_PANEL_W - 8;
-        } else if (width - zoomX2 >= SIDE_PANEL_W + 14 && (width - zoomX2) > zoomX1) {
-            defaultPx = zoomX2 + 8;
+        if (baseX1 >= SIDE_PANEL_W + 14) {
+            defaultPx = baseX1 - SIDE_PANEL_W - 8;
+        } else if (width - baseX2 >= SIDE_PANEL_W + 14 && (width - baseX2) > baseX1) {
+            defaultPx = baseX2 + 8;
         } else {
             defaultPx = 6;
         }
 
-        boolean showTabs = controller.canManageLayers();
-        int panelH = showTabs ? 255 : 247;
+        boolean showTabs = true;
+        int panelH = showTabs ? 270 : 262;
         int defaultPanelTop = height >= panelH + 28 ? Math.max(24, (height - panelH) / 2) : Math.max(2, (height - panelH) / 2);
 
         int maxPanelX = Math.max(2, width - SIDE_PANEL_W - 2);
@@ -1385,9 +1926,19 @@ public final class GraffitiDrawingScreen extends Screen {
 
         int contentTopY;
         if (showTabs) {
-            int tabW = 54;
-            tabBrushesRect = new Rect(innerX, panelTop + 13, tabW, 15);
-            tabLayersRect = new Rect(innerX + tabW + 3, panelTop + 13, innerW - tabW - 3, 15);
+            String brushesLabel = GraffitiText.tr("graffiti.drawing.tab.brushes");
+            String templatesLabel = GraffitiText.tr("graffiti.drawing.tab.templates");
+            int bw = font.width(brushesLabel) + 8;
+            int tw = font.width(templatesLabel) + 8;
+            tabBrushesRect = new Rect(innerX, panelTop + 13, bw, 15);
+            if (controller.canManageLayers()) {
+                int lw = Math.max(20, innerW - bw - tw - 6);
+                tabLayersRect = new Rect(innerX + bw + 3, panelTop + 13, lw, 15);
+                tabTemplatesRect = new Rect(tabLayersRect.right() + 3, panelTop + 13, innerX + innerW - tabLayersRect.right() - 3, 15);
+            } else {
+                tabLayersRect = Rect.EMPTY;
+                tabTemplatesRect = new Rect(innerX + bw + 3, panelTop + 13, innerW - bw - 3, 15);
+            }
             contentTopY = panelTop + 32;
         } else {
             tabBrushesRect = new Rect(0, 0, 0, 0);
@@ -1395,10 +1946,10 @@ public final class GraffitiDrawingScreen extends Screen {
             contentTopY = panelTop + 15;
         }
 
-        // Инструменты: 4 иконки в ряд.
-        int toolSize = 26;
+        // Инструменты: иконки в ряд по ширине палитры.
+        int toolSize = 21;
         int toolH = showTabs ? 21 : 22;
-        int toolGap = 4;
+        int toolGap = 3;
         int toolsTotalW = toolRects.length * toolSize + (toolRects.length - 1) * toolGap;
         int toolsStartX = px + (SIDE_PANEL_W - toolsTotalW) / 2;
         int curY = contentTopY;
@@ -1421,32 +1972,7 @@ public final class GraffitiDrawingScreen extends Screen {
         dividerY = curY;
         curY += showTabs ? 4 : 5;
 
-        // Превью активного цвета и HEX.
-        activePreviewX = innerX;
-        activePreviewY = curY;
-        curY += 17;
-
-        // 3 кнопки тонов.
-        int toneGap = 3;
-        int toneW = (innerW - toneGap * 2) / 3;
-        int toneH = showTabs ? 16 : 17;
-        for (int i = 0; i < TONES.length; i++) {
-            toneRects[i] = new Rect(innerX + i * (toneW + toneGap), curY, toneW, toneH);
-        }
-        curY += toneH + (showTabs ? 3 : 4);
-
-        // Сплошная сетка палитры 9×7.
-        int cellW = 13;
-        int cellH = 11;
-        swatchGridW = SWATCH_COLS * cellW;
-        swatchGridH = SWATCH_ROWS * cellH;
-        swatchGridX = px + (SIDE_PANEL_W - swatchGridW) / 2;
-        swatchGridY = curY;
-        for (int i = 0; i < swatchRects.length; i++) {
-            int col = i % SWATCH_COLS;
-            int row = i / SWATCH_COLS;
-            swatchRects[i] = new Rect(swatchGridX + col * cellW, swatchGridY + row * cellH, cellW, cellH);
-        }
+        palette.layout(innerX, innerW, px + SIDE_PANEL_W / 2, curY);
 
         // Компоновка вкладки «Слои».
         int layerY = contentTopY;
@@ -1457,7 +1983,20 @@ public final class GraffitiDrawingScreen extends Screen {
         layerListRect = new Rect(innerX, layerY, innerW, LAYER_ROW_H * VISIBLE_LAYER_ROWS);
         layerY += layerListRect.h() + 3;
         layerInfoRect = new Rect(innerX, layerY, innerW, 24);
-        deleteLayerBtnRect = new Rect(innerX, layerY + 26, innerW, 17);
+        int layerBtnW = (innerW - 3) / 2;
+        editLayerBtnRect = new Rect(innerX, layerY + 26, layerBtnW, 17);
+        deleteLayerBtnRect = new Rect(innerX + layerBtnW + 3, layerY + 26, innerW - layerBtnW - 3, 17);
+
+        // Компоновка вкладки «Шаблоны».
+        int tplY = contentTopY;
+        templateListRect = new Rect(innerX, tplY, innerW, TEMPLATE_ROW_H * VISIBLE_TEMPLATE_ROWS);
+        tplY += templateListRect.h() + 4;
+        int halfW = (innerW - 3) / 2;
+        templatePlaceBtn = new Rect(innerX, tplY, halfW, 15);
+        templateDeleteBtn = new Rect(innerX + halfW + 3, tplY, innerW - halfW - 3, 15);
+        templateApplyBtn = new Rect(innerX, tplY, halfW, 15);
+        templateCancelBtn = new Rect(innerX + halfW + 3, tplY, innerW - halfW - 3, 15);
+        templateHintY = tplY + 19;
 
         // Общие кнопки внизу панели.
         int bottomAreaTop = panelTop + panelH - 38;
@@ -1507,7 +2046,69 @@ public final class GraffitiDrawingScreen extends Screen {
     }
 
     private int currentActiveArgb() {
-        return activeEntry.argb(activeTone);
+        return palette.activeArgb();
+    }
+
+    /**
+     * Esc снимает сначала самое «временное» состояние (активный штрих, перенос цвета/панели/вида)
+     * и только потом спрашивает подтверждение выхода.
+     */
+    private void handleEscape() {
+        if (placingTemplate != null) {
+            cancelPlacement();
+            return;
+        }
+        if (dragTarget == UiDragTarget.CANVAS_STROKE || dragTarget == UiDragTarget.CANVAS_LINE) {
+            surfaceCanvas.cancelActiveStroke();
+            dragTarget = UiDragTarget.NONE;
+            return;
+        }
+        if (palette.isTracking()) {
+            palette.cancelDrag();
+            return;
+        }
+        if (dragTarget != UiDragTarget.NONE) {
+            dragTarget = UiDragTarget.NONE;
+            return;
+        }
+        requestExit();
+    }
+
+    private void requestExit() {
+        String message = GraffitiText.tr(editingTarget != null
+                ? "graffiti.dialog.exit.message_edit"
+                : (surfaceCanvas.hasPaintedPixels()
+                        ? "graffiti.dialog.exit.message_unsaved"
+                        : "graffiti.dialog.exit.message"));
+        dialog = new ConfirmDialog(
+                GraffitiText.tr("graffiti.dialog.exit.title"),
+                message,
+                GraffitiText.tr("graffiti.dialog.exit.confirm"),
+                () -> controller.closeAndUnfreeze(minecraft));
+    }
+
+    private void closeDialogIfDone() {
+        if (dialog != null && dialog.isDone()) {
+            dialog = null;
+        }
+    }
+
+    private FrozenCameraSnapshot.NormalizedWindow view() {
+        return viewWindow;
+    }
+
+    private void setView(FrozenCameraSnapshot.NormalizedWindow next) {
+        if (next.equals(viewWindow)) {
+            return;
+        }
+        viewWindow = next;
+        CameraFreezeController.setZoomWindow(next);
+        cachedHoverMouseX = -1;
+        recomputeLayout();
+    }
+
+    private boolean isOverPanel(double mx, double my) {
+        return panelsVisible && (sidePanelRect.contains(mx, my) || panelsToggleRect.contains(mx, my));
     }
 
     private boolean isInsideZoom(double mx, double my) {

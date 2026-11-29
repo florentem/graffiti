@@ -258,4 +258,74 @@ class GraffitiWorldStoreTest {
         store.addLocalStandaloneDrawing(List.of(localLayer), "Alex");
         assertTrue(store.hasLocalDrawings());
     }
+
+    @Test
+    void eyedropperSamplesTopVisibleOpaqueLayerRespectingPreviewAndBlockHash() {
+        GraffitiWorldStore store = new GraffitiWorldStore();
+        byte[] qv = RayTriangleMath.packQuadVerts(
+                new Vector3f(1, 1, 0), new Vector3f(1, 0, 0), new Vector3f(0, 0, 0), new Vector3f(0, 1, 0));
+        int red = MapArtPalette.argb(4, MapArtPalette.Tone.HIGH);
+        int blue = MapArtPalette.argb(12, MapArtPalette.Tone.LOW);
+        int[] bottom = new int[4];
+        java.util.Arrays.fill(bottom, red);
+        int[] top = new int[4];
+        top[1] = blue; // верхний слой закрашен только в правом верхнем текселе
+        store.applyUpdatePush(List.of(
+                new GraffitiProtocol.WireLayer(1L, 1L, UUID.randomUUID(), "A", 1L, 5, 64, 5, 2, 2, qv, 1, 2, 2, 123L, bottom),
+                new GraffitiProtocol.WireLayer(2L, 2L, UUID.randomUUID(), "B", 2L, 5, 64, 5, 2, 2, qv, 1, 2, 2, 123L, top)));
+        BlockPos pos = new BlockPos(5, 64, 5);
+
+        assertEquals(blue, store.sampleTopVisibleColor(pos, 2, 0.75, 0.25, 123L));
+        assertEquals(red, store.sampleTopVisibleColor(pos, 2, 0.25, 0.25, 123L), "сквозь прозрачный верх виден нижний");
+        assertNull(store.sampleTopVisibleColor(pos, 2, 0.75, 0.25, 999L), "слои от другого состояния блока не видны");
+        assertNull(store.sampleTopVisibleColor(pos, 3, 0.75, 0.25, 123L));
+
+        store.setPreviewTarget(new GraffitiWorldStore.PreviewTarget(false, 1L));
+        assertEquals(red, store.sampleTopVisibleColor(pos, 2, 0.75, 0.25, 123L), "в просмотре виден только выбранный слой");
+    }
+
+    @Test
+    void editHidesOldVersionAndSwapsWithoutGapOrStaleSnapshotPixels() {
+        GraffitiWorldStore store = new GraffitiWorldStore();
+        byte[] qv = RayTriangleMath.packQuadVerts(
+                new Vector3f(1, 1, 0), new Vector3f(1, 0, 0), new Vector3f(0, 0, 0), new Vector3f(0, 1, 0));
+        int red = MapArtPalette.argb(4, MapArtPalette.Tone.HIGH);
+        int blue = MapArtPalette.argb(12, MapArtPalette.Tone.LOW);
+        int[] oldPx = new int[4];
+        java.util.Arrays.fill(oldPx, red);
+        int[] newPx = new int[4];
+        java.util.Arrays.fill(newPx, blue);
+        UUID author = UUID.randomUUID();
+        GraffitiProtocol.WireLayer oldLayer =
+                new GraffitiProtocol.WireLayer(5L, 3L, author, "A", 1L, 5, 64, 5, 2, 2, qv, 1, 2, 2, 123L, oldPx);
+        store.applySnapshotBatch(new GraffitiProtocol.SnapshotBatch(0, 1, List.of(oldLayer)));
+        GraffitiWorldStore.PreviewTarget target = new GraffitiWorldStore.PreviewTarget(false, 5L);
+        assertTrue(store.isDrawingOwnedBy(target, author, "A"));
+        assertFalse(store.isDrawingOwnedBy(target, UUID.randomUUID(), "Admin"));
+
+        // Правка: старая версия скрыта, новая показана как ожидающая.
+        store.setHiddenTarget(target);
+        assertTrue(store.collectRenderableLayers().isEmpty());
+        GraffitiLayerData edited = GraffitiLayerData.fromQuadVerts48(
+                "live", 0L, 0L, "", new BlockPos(5, 64, 5), 2, 2, qv, 2, 2, 123L, newPx, 1L);
+        store.addPendingUpload(77, List.of(edited));
+        store.markUploadAcked(77, -1L, 3L);
+
+        // DeletePush старой версии не снимает ожидающую новую и снимает скрытие.
+        store.removeServerDrawing(5L);
+        assertNull(store.getHiddenTarget());
+        assertEquals(1, store.collectRenderableLayers().size());
+
+        GraffitiProtocol.WireLayer newLayer =
+                new GraffitiProtocol.WireLayer(5L, 3L, author, "A", 1L, 5, 64, 5, 2, 2, qv, 1, 2, 2, 123L, newPx);
+        store.applyUpdatePush(List.of(newLayer));
+        List<GraffitiWorldStore.RenderableLayer> after = store.collectRenderableLayers();
+        assertEquals(1, after.size());
+        assertEquals(5L, after.get(0).data().drawingId());
+        assertEquals(blue, after.get(0).data().pixelsArgb()[0]);
+
+        // Снимок с тем же ключом, но другими пикселями не переиспользует известный объект.
+        store.applySnapshotBatch(new GraffitiProtocol.SnapshotBatch(0, 1, List.of(oldLayer)));
+        assertEquals(red, store.collectRenderableLayers().get(0).data().pixelsArgb()[0]);
+    }
 }

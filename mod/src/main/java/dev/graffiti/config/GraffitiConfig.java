@@ -2,6 +2,7 @@ package dev.graffiti.config;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import dev.graffiti.canvas.MapArtPalette;
 import dev.graffiti.i18n.GraffitiText;
 import net.fabricmc.loader.api.FabricLoader;
 import org.slf4j.Logger;
@@ -24,6 +25,8 @@ public final class GraffitiConfig {
     private static final Logger LOGGER = LoggerFactory.getLogger("GraffitiConfig");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final String CONFIG_FILE_NAME = "graffiti-client.json";
+    public static final int SAVED_COLOR_SLOTS = 9;
+
     public static final String DEFAULT_SERVER_URL = "wss://grfft.mooo.com:8443/ws";
 
     /** WebSocket-URL Go-сервера Graffiti. */
@@ -79,6 +82,9 @@ public final class GraffitiConfig {
 
     /** Нормализованная позиция панели инструментов по Y ([0..1], -1 = авто). */
     private double panelPosY = -1.0;
+
+    /** Избранные цвета под палитрой: ARGB из мапарт-палитры (вместе с тоном), 0 — пустой слот. */
+    private int[] savedColors = new int[SAVED_COLOR_SLOTS];
 
     private transient Path sourcePath;
 
@@ -144,6 +150,7 @@ public final class GraffitiConfig {
         this.pingIntervalMs = loaded.pingIntervalMs;
         this.panelPosX = loaded.panelPosX;
         this.panelPosY = loaded.panelPosY;
+        this.savedColors = loaded.savedColors;
         this.sourcePath = path;
     }
 
@@ -176,6 +183,14 @@ public final class GraffitiConfig {
             panelPosX = -1.0;
             panelPosY = -1.0;
         }
+        int[] slots = new int[SAVED_COLOR_SLOTS];
+        if (savedColors != null) {
+            for (int i = 0; i < Math.min(slots.length, savedColors.length); i++) {
+                // Руками отредактированный конфиг не должен протащить цвет вне палитры выживания.
+                slots[i] = MapArtPalette.isAllowedArgb(savedColors[i]) ? savedColors[i] : 0;
+            }
+        }
+        savedColors = slots;
     }
 
     /**
@@ -259,6 +274,24 @@ public final class GraffitiConfig {
         }
         this.panelPosX = -1.0;
         this.panelPosY = -1.0;
+        saveToSource();
+    }
+
+    /** Цвет слота избранного (ARGB) или 0, если слот пуст. */
+    public synchronized int getSavedColor(int slot) {
+        return slot >= 0 && slot < savedColors.length ? savedColors[slot] : 0;
+    }
+
+    /** Записывает (или очищает при argb = 0) слот избранного и сохраняет конфиг. */
+    public synchronized void setSavedColor(int slot, int argb) {
+        if (slot < 0 || slot >= savedColors.length) {
+            return;
+        }
+        int value = MapArtPalette.isAllowedArgb(argb) ? argb : 0;
+        if (savedColors[slot] == value) {
+            return;
+        }
+        savedColors[slot] = value;
         saveToSource();
     }
 

@@ -8,6 +8,7 @@ import dev.graffiti.config.GraffitiConfig;
 import dev.graffiti.projection.GraffitiLayerData;
 import dev.graffiti.render.GraffitiWorldStore;
 import dev.graffiti.ui.GraffitiDrawingScreen;
+import dev.graffiti.ui.TemplateEditorScreen;
 import dev.graffiti.world.WorldContextManager;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
@@ -121,6 +122,26 @@ public final class SelectionController {
         return worldContextManager.deleteDrawing(local, drawingId);
     }
 
+    /**
+     * Сохраняет правку своего рисунка: локальный меняется на месте, серверный уходит MsgEdit.
+     * true — правка отправлена/применена.
+     */
+    public boolean submitEdit(Minecraft client, GraffitiWorldStore.PreviewTarget target, List<GraffitiLayerData> layers) {
+        if (target == null || layers == null || layers.isEmpty()) {
+            return false;
+        }
+        if (target.local()) {
+            return worldStore.replaceLocalStandaloneDrawing(target.drawingId(), layers);
+        }
+        int reqId = worldContextManager.submitEditReturningRequestId(target.drawingId(), layers);
+        if (reqId == -1) {
+            sendChat(client, Component.translatable("graffiti.chat.error.drawing_too_large_local"), ChatFormatting.RED);
+        } else if (reqId == 0) {
+            sendChat(client, Component.translatable("graffiti.chat.edit.unavailable"), ChatFormatting.RED);
+        }
+        return reqId > 0;
+    }
+
     public List<GraffitiLayerData> consumeUnsavedDrawingOnUnexpectedExit() {
         GraffitiDrawingScreen screen = activeDrawingScreen;
         if (screen == null) {
@@ -165,6 +186,21 @@ public final class SelectionController {
             GraffitiDrawingScreen drawingScreen = new GraffitiDrawingScreen(config, this, worldStore, selection);
             this.activeDrawingScreen = drawingScreen;
             client.gui.setScreen(drawingScreen);
+        } finally {
+            transitioningFrozenScreens = false;
+        }
+    }
+
+    /** Открывает 2D-редактор шаблонов из режима выделения (камера остаётся замороженной). */
+    public void openTemplateEditor(Minecraft client) {
+        if (client == null || !CameraFreezeController.isFrozen()) {
+            return;
+        }
+        transitioningFrozenScreens = true;
+        try {
+            this.activeDrawingScreen = null;
+            CameraFreezeController.clearZoom();
+            client.gui.setScreen(new TemplateEditorScreen(config, this));
         } finally {
             transitioningFrozenScreens = false;
         }
@@ -285,7 +321,9 @@ public final class SelectionController {
     }
 
     private static boolean isGraffitiScreen(Screen screen) {
-        return screen instanceof SelectionScreen || screen instanceof GraffitiDrawingScreen;
+        return screen instanceof SelectionScreen
+                || screen instanceof GraffitiDrawingScreen
+                || screen instanceof TemplateEditorScreen;
     }
 
     private static InputConstants.Type resolveConfiguredKeyType(String keyName) {

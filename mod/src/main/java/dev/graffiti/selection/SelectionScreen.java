@@ -69,6 +69,7 @@ public final class SelectionScreen extends Screen {
 
     private Button drawButton;
     private Button cancelButton;
+    private Button templateButton;
 
     public SelectionScreen(
             GraffitiConfig config,
@@ -104,6 +105,12 @@ public final class SelectionScreen extends Screen {
                         Component.translatable("graffiti.selection.btn.draw"),
                         btn -> enterDrawingStudio())
                 .bounds(0, barY, 126, 20)
+                .build());
+
+        templateButton = addRenderableWidget(Button.builder(
+                        Component.translatable("graffiti.selection.btn.templates"),
+                        btn -> controller.openTemplateEditor(minecraft))
+                .bounds(0, barY, 110, 20)
                 .build());
 
         cancelButton = addRenderableWidget(Button.builder(
@@ -217,8 +224,19 @@ public final class SelectionScreen extends Screen {
             return true;
         }
 
-        if ((event.isConfirmation() || event.key() == InputConstants.KEY_RETURN) && isValidWindow()) {
-            enterDrawingStudio();
+        if (event.isConfirmation() || event.key() == InputConstants.KEY_RETURN) {
+            // Без рамки Enter ведёт в редактор шаблонов; с рамкой — рисовать на стене.
+            if (isValidWindow()) {
+                enterDrawingStudio();
+            } else if (!hasWindow) {
+                controller.openTemplateEditor(minecraft);
+            }
+            return true;
+        }
+
+        // T открывает редактор всегда — даже если прошлая рамка восстановилась автоматически.
+        if (event.key() == InputConstants.KEY_T) {
+            controller.openTemplateEditor(minecraft);
             return true;
         }
 
@@ -301,6 +319,13 @@ public final class SelectionScreen extends Screen {
             subLine = GraffitiText.tr("graffiti.selection.hint.ready");
         }
 
+        // На узком экране длинная подсказка обрезается, а не уезжает за край.
+        if (font.width(subLine) > width - 16) {
+            while (subLine.length() > 1 && font.width(subLine + "…") > width - 16) {
+                subLine = subLine.substring(0, subLine.length() - 1);
+            }
+            subLine = subLine + "…";
+        }
         int sw = font.width(subLine);
         int sx = Math.max(8, (width - sw) / 2);
         gui.fill(sx - 6, 21, sx + sw + 6, 33, 0xB8111214);
@@ -385,10 +410,11 @@ public final class SelectionScreen extends Screen {
 
         int barY = Math.max(8, height - 28);
         int gap = 8;
-        int totalW = 126 + 96 + gap;
+        int totalW = 126 + 110 + 96 + gap * 2;
         int x = Math.max(6, (width - totalW) / 2);
         drawButton.setPosition(x, barY);
-        cancelButton.setPosition(x + 126 + gap, barY);
+        templateButton.setPosition(x + 126 + gap, barY);
+        cancelButton.setPosition(x + 126 + 110 + gap * 2, barY);
     }
 
     private boolean isSquareEffective(boolean shiftHeld) {

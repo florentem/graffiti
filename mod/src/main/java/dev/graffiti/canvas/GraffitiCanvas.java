@@ -194,6 +194,63 @@ public final class GraffitiCanvas {
         }
     }
 
+    /** Откатывает текущий незавершённый мазок к началу, оставляя его активным (превью Shift-линии). */
+    public void resetActiveStrokePreview() {
+        if (activeStrokeBase != null) {
+            System.arraycopy(activeStrokeBase, 0, pixels, 0, pixels.length);
+            dirtyForTexture = true;
+        }
+    }
+
+    /**
+     * Заливка связной (по 4 соседям) области того же значения, что в (x, y), цветом mapArtArgb.
+     * Один шаг Undo; возвращает число закрашенных пикселей (0 — нечего заливать).
+     */
+    public int floodFill(int x, int y, int mapArtArgb) {
+        if (!MapArtPalette.isAllowedArgb(mapArtArgb)) {
+            throw new IllegalArgumentException(
+                    "Color is outside the allowed survival map-art palette: " + ColorUtils.toHexRgb(mapArtArgb));
+        }
+        if (x < 0 || x >= width || y < 0 || y >= height) {
+            return 0;
+        }
+        int target = pixels[y * width + x];
+        if (target == mapArtArgb) {
+            return 0;
+        }
+        int[] before = pixels.clone();
+        int filled = 0;
+        int[] stack = new int[width * height];
+        int top = 0;
+        stack[top++] = y * width + x;
+        pixels[y * width + x] = mapArtArgb;
+        while (top > 0) {
+            int idx = stack[--top];
+            filled++;
+            int px = idx % width;
+            int py = idx / width;
+            if (px > 0 && pixels[idx - 1] == target && isPaintable(px - 1, py)) {
+                pixels[idx - 1] = mapArtArgb;
+                stack[top++] = idx - 1;
+            }
+            if (px < width - 1 && pixels[idx + 1] == target && isPaintable(px + 1, py)) {
+                pixels[idx + 1] = mapArtArgb;
+                stack[top++] = idx + 1;
+            }
+            if (py > 0 && pixels[idx - width] == target && isPaintable(px, py - 1)) {
+                pixels[idx - width] = mapArtArgb;
+                stack[top++] = idx - width;
+            }
+            if (py < height - 1 && pixels[idx + width] == target && isPaintable(px, py + 1)) {
+                pixels[idx + width] = mapArtArgb;
+                stack[top++] = idx + width;
+            }
+        }
+        pushUndoSnapshot(before);
+        dirtyForTexture = true;
+        return filled;
+    }
+
     public void clear() {
         if (!hasPaintedPixels()) {
             return;

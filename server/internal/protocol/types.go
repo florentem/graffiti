@@ -34,7 +34,14 @@ const (
 	MsgWhitelistAck      uint8 = 20
 	MsgMirror            uint8 = 21
 	MsgMirrorAck         uint8 = 22
-	MsgError             uint8 = 255
+	// MsgEdit/MsgEditAck добавлены без смены версии заголовка: старые клиенты их не шлют, а правку
+	// у всех видят как уже знакомые DeletePush + UpdatePush.
+	MsgEdit    uint8 = 23
+	MsgEditAck uint8 = 24
+	// MsgRestore/MsgRestoreAck: журнал удалений и восстановление (тоже без смены версии заголовка).
+	MsgRestore    uint8 = 25
+	MsgRestoreAck uint8 = 26
+	MsgError      uint8 = 255
 )
 
 // Режимы аутентификации в MsgAuth.
@@ -178,6 +185,56 @@ type CreateAckMsg struct {
 // UpdatePushMsg рассылает новый рисунок подписанным клиентам.
 type UpdatePushMsg struct {
 	Layers []WireLayer
+}
+
+// EditMsg заменяет все слои своего рисунка (id и место в стеке сохраняются).
+type EditMsg struct {
+	DrawingID int64
+	Layers    []storage.LayerInput
+}
+
+// EditAckMsg подтверждает правку рисунка автору.
+type EditAckMsg struct {
+	DrawingID int64
+	Seq       int64
+}
+
+// Действия MsgRestore.
+const (
+	RestoreActionList uint8 = 0
+	RestoreActionByID uint8 = 1
+	RestoreActionLast uint8 = 2
+)
+
+// RestoreMsg — запрос журнала удалений или восстановления рисунка.
+type RestoreMsg struct {
+	Action    uint8
+	DrawingID int64
+}
+
+// DeletedEntry — строка журнала удалений для чата: центр и размер в блоках по слоям рисунка.
+type DeletedEntry struct {
+	DrawingID     int64
+	Seq           int64
+	AuthorName    string
+	DeletedByName string
+	DeletedAt     int64
+	Layers        uint16
+	CenterX       int32
+	CenterY       int32
+	CenterZ       int32
+	SizeX         int32
+	SizeY         int32
+	SizeZ         int32
+}
+
+// RestoreAckMsg — ответ: список (Action=List) или восстановленный рисунок.
+type RestoreAckMsg struct {
+	Action    uint8
+	Entries   []DeletedEntry
+	DrawingID int64
+	Seq       int64
+	Layers    uint16
 }
 
 // DeleteMsg requests soft-deletion of a drawing by drawingId (allowed for admins or the drawing author).

@@ -219,6 +219,87 @@ func (h *Hub) BroadcastDelete(serverID, backendID int64, dimensionID string, dra
 	}
 }
 
+// BroadcastEdit рассылает новую версию рисунка как удаление старой + новые слои (тот же drawing_id и seq).
+// Это понимают и клиенты без поддержки MsgEdit; DeletePush уходит всем в мире, чтобы снять старые слои
+// даже там, где новых слоёв в подписке нет.
+func (h *Hub) BroadcastEdit(serverID, backendID int64, dimensionID string, drawingID int64, stored []storage.StoredLayer) {
+	deleteFrame := protocol.EncodeDeletePush(protocol.DeletePushMsg{DrawingID: drawingID})
+	wireLayers := make([]protocol.WireLayer, 0, len(stored))
+	for _, sl := range stored {
+		if wl, err := toWireLayer(sl); err == nil {
+			wireLayers = append(wireLayers, wl)
+		}
+	}
+	for _, c := range h.snapshotClients() {
+		if !c.matchesWorld(serverID, backendID, dimensionID) {
+			continue
+		}
+		c.enqueue(deleteFrame)
+		if filtered := c.filterSubscribedLayers(serverID, backendID, dimensionID, stored, wireLayers); len(filtered) > 0 {
+			c.enqueue(protocol.EncodeUpdatePush(protocol.UpdatePushMsg{Layers: filtered}))
+		}
+	}
+}
+
+// RestoreLogLimit — сколько последних удалений показывать в журнале.
+const RestoreLogLimit = 10
+
+// ListDeleted возвращает журнал удалений с готовыми для чата именами удаливших.
+func (h *Hub) ListDeleted(ctx context.Context, f storage.DeletedFilter) ([]storage.DeletedDrawing, []string, error) {
+	list, err := h.store.ListDeletedDrawings(ctx, f, RestoreLogLimit)
+	if err != nil {
+		return nil, nil, err
+	}
+	names := make([]string, len(list))
+	for i, d := range list {
+		names[i] = h.displayName(d.DeletedBy, d.AuthorUUID, d.AuthorName)
+	}
+	return list, names, nil
+}
+
+// RestoreDrawing восстанавливает рисунок с лимитами из конфига и сразу рассылает его слои
+// всем подписанным игрокам того мира, где он был.
+func (h *Hub) RestoreDrawing(ctx context.Context, p storage.RestoreDrawingParams) (storage.RestoreDrawingResult, error) {
+	p.MaxDrawingsPerPlayer = h.cfg.MaxDrawingsPerPlayer
+	p.MaxTexelsPerPlayer = h.cfg.MaxTexelsPerPlayer
+	p.MaxLayersPerFace = h.cfg.MaxLayersPerFace
+	res, err := h.store.RestoreDrawing(ctx, p)
+	if err != nil {
+		return res, err
+	}
+	h.log.Info("graffiti restored",
+		"drawing_id", res.DrawingID, "seq", res.Seq, "author", res.AuthorName,
+		"by", p.RequesterUUID, "layers", len(res.StoredLayers))
+	h.BroadcastDrawing(res.ServerID, res.BackendID, res.DimensionID, res.StoredLayers)
+	return res, nil
+}
+
+// displayName — ник по UUID из whitelist/админов; для самоудаления — ник автора.
+func (h *Hub) displayName(uuid, authorUUID, authorName string) string {
+	if uuid == "" {
+		return "?"
+	}
+	if uuid == authorUUID {
+		return authorName
+	}
+	if h.whitelist != nil {
+		if e, ok := h.whitelist.IsAllowed(uuid); ok && e.Name != "" {
+			return e.Name
+		}
+	}
+	if h.admins != nil {
+		for _, a := range h.admins.List() {
+			if a.UUID == uuid && a.Name != "" {
+				return a.Name
+			}
+		}
+	}
+	if len(uuid) > 8 {
+		return uuid[:8]
+	}
+	return uuid
+}
+
 func (h *Hub) snapshotClients() []*Client {
 	h.mu.RLock()
 	active := make([]*Client, 0, len(h.clients))

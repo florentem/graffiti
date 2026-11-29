@@ -137,6 +137,11 @@ public final class SurfaceProjectionCanvas {
         return cacheKey != null && cacheKey.startsWith(LIVE_KEY_PREFIX);
     }
 
+    /** Шаг плотного прохода по центральной линии мазка, GUI-пиксели. */
+    private static final double CENTERLINE_STEP_PX = 0.5;
+    /** Радиус кисти, ниже которого тексель проверяется целиком, а не только по центру. */
+    private static final float THIN_BRUSH_RADIUS_PX = 3.0f;
+
     private static final AtomicLong REVISION_SEQ = new AtomicLong(1L);
     private static final int BLOCK_HASH_CACHE_MAX = 4096;
     private static final Map<BlockState, Long> BLOCK_HASH_CACHE = new ConcurrentHashMap<>();
@@ -245,13 +250,14 @@ public final class SurfaceProjectionCanvas {
 
     /**
      * Проецирует мазок кисти (или ластика) из экранных координат GUI в реальном времени
-     * непосредственно на видимые 3D-квады моделей блоков.
+     * непосредственно на видимые 3D-квады моделей блоков. Тексели вне рамки clip не закрашиваются.
      */
     public synchronized void applyScreenBrushStroke(
             Minecraft client,
             ClientLevel level,
             FrozenCameraSnapshot snapshot,
             FrozenCameraSnapshot.NormalizedWindow zoom,
+            FrozenCameraSnapshot.NormalizedWindow clip,
             double mx0,
             double my0,
             double mx1,
@@ -261,7 +267,8 @@ public final class SurfaceProjectionCanvas {
             float radiusGuiPx,
             GraffitiCanvas.BrushShape shape,
             int mapArtArgb) {
-        if (client == null || level == null || snapshot == null || zoom == null || guiWidth <= 0 || guiHeight <= 0) {
+        if (client == null || level == null || snapshot == null || zoom == null || clip == null
+                || guiWidth <= 0 || guiHeight <= 0) {
             return;
         }
         if (!strokeInProgress) {
@@ -272,7 +279,8 @@ public final class SurfaceProjectionCanvas {
                     "Color is outside the survival map-art palette: " + ColorUtils.toHexRgb(mapArtArgb));
         }
 
-        FrozenCameraSnapshot.NormalizedWindow zb = zoom.boundsOnZoomedScreen();
+        // zoom — что сейчас развёрнуто на экран (с учётом пользовательского зума), clip — выделенная рабочая рамка.
+        FrozenCameraSnapshot.NormalizedWindow zb = clip.boundsOnScreen(zoom);
         double zx1 = zb.left() * guiWidth;
         double zy1 = zb.top() * guiHeight;
         double zx2 = zb.right() * guiWidth;
@@ -287,48 +295,51 @@ public final class SurfaceProjectionCanvas {
             return;
         }
 
-        // 1. Находим задетые поверхности моделей. Для длинных отрезков (Shift-линия) идём вдоль полосы отрезка вместо всего AABB.
+        // 1. Находим задетые поверхности моделей.
         Map<SurfaceKey, HitSurfaceCandidate> candidates = new LinkedHashMap<>();
         double step = Math.max(0.9, Math.min(2.0, effRadius * 0.28));
         double segDx = mx1 - mx0;
         double segDy = my1 - my0;
         double segLen = Math.hypot(segDx, segDy);
 
-        if (segLen <= 16.0) {
-            for (double sy = minScreenY; sy <= maxScreenY; sy += step) {
-                for (double sx = minScreenX; sx <= maxScreenX; sx += step) {
+        // Плотный проход по центральной линии: тонкая кисть не теряет тексели между узлами сетки.
+        int centerSteps = Math.max(1, (int) Math.ceil(segLen / CENTERLINE_STEP_PX));
+        for (int i = 0; i <= centerSteps; i++) {
+            double t = i / (double) centerSteps;
+            double cx = mx0 + segDx * t;
+            double cy = my0 + segDy * t;
+            if (cx >= zx1 && cx < zx2 && cy >= zy1 && cy < zy2) {
+                collectRayHit(client, level, snapshot, zoom, cx, cy, guiWidth, guiHeight, candidates);
+            }
+        }
+
+        // Полоса кисти: сетка выровнена по кратным step (а не по краю окна), поэтому одна ячейка —
+        // всегда одна и та же точка, и посещённой она становится только после попадания в форму кисти.
+        double ux = segLen > 1e-9 ? segDx / segLen : 0.0;
+        double uy = segLen > 1e-9 ? segDy / segLen : 0.0;
+        double pad = effRadius + 1.0;
+        Set<Long> sampledCells = new HashSet<>();
+        for (double dAlong = 0.0; dAlong <= segLen + step * 0.5; dAlong += step) {
+            double tAlong = Math.min(segLen, dAlong);
+            double cx = mx0 + ux * tAlong;
+            double cy = my0 + uy * tAlong;
+            long iyMin = (long) Math.ceil(Math.max(minScreenY, cy - pad) / step);
+            long iyMax = (long) Math.floor(Math.min(maxScreenY, cy + pad) / step);
+            long ixMin = (long) Math.ceil(Math.max(minScreenX, cx - pad) / step);
+            long ixMax = (long) Math.floor(Math.min(maxScreenX, cx + pad) / step);
+            for (long iy = iyMin; iy <= iyMax; iy++) {
+                double sy = iy * step;
+                for (long ix = ixMin; ix <= ixMax; ix++) {
+                    long cell = (ix << 32) | (iy & 0xFFFFFFFFL);
+                    if (sampledCells.contains(cell)) {
+                        continue;
+                    }
+                    double sx = ix * step;
                     if (!hitsScreenBrushSegment(sx, sy, mx0, my0, mx1, my1, effRadius, shape)) {
                         continue;
                     }
+                    sampledCells.add(cell);
                     collectRayHit(client, level, snapshot, zoom, sx, sy, guiWidth, guiHeight, candidates);
-                }
-            }
-        } else {
-            double ux = segDx / segLen;
-            double uy = segDy / segLen;
-            double pad = effRadius + 1.0;
-            Set<Long> sampledCells = new HashSet<>();
-            for (double dAlong = 0.0; dAlong <= segLen + step * 0.5; dAlong += step) {
-                double tAlong = Math.min(segLen, dAlong);
-                double cx = mx0 + ux * tAlong;
-                double cy = my0 + uy * tAlong;
-                double bMinX = Math.max(zx1, cx - pad);
-                double bMaxX = Math.min(zx2 - 0.01, cx + pad);
-                double bMinY = Math.max(zy1, cy - pad);
-                double bMaxY = Math.min(zy2 - 0.01, cy + pad);
-                for (double sy = bMinY; sy <= bMaxY; sy += step) {
-                    int iy = (int) Math.floor(sy / step);
-                    for (double sx = bMinX; sx <= bMaxX; sx += step) {
-                        int ix = (int) Math.floor(sx / step);
-                        long cell = (((long) ix) << 32) | (iy & 0xFFFFFFFFL);
-                        if (!sampledCells.add(cell)) {
-                            continue;
-                        }
-                        if (!hitsScreenBrushSegment(sx, sy, mx0, my0, mx1, my1, effRadius, shape)) {
-                            continue;
-                        }
-                        collectRayHit(client, level, snapshot, zoom, sx, sy, guiWidth, guiHeight, candidates);
-                    }
                 }
             }
         }
@@ -383,6 +394,12 @@ public final class SurfaceProjectionCanvas {
             Vector3fc p2 = ms.modelSurface.p2();
             Vector3fc p3 = ms.modelSurface.p3();
 
+            // Для тонкой кисти тексель может быть крупнее неё: тогда проверяем пересечение мазка с экранным
+            // четырёхугольником текселя, а не только попадание его центра.
+            double[][] cornerScreen = effRadius < THIN_BRUSH_RADIUS_PX
+                    ? projectTexelCorners(ms, snapshot, zoom, guiWidth, guiHeight)
+                    : null;
+
             for (int ty = 0; ty < ms.height; ty++) {
                 double qV = (ty + 0.5) / ms.height;
                 for (int tx = 0; tx < ms.width; tx++) {
@@ -403,9 +420,10 @@ public final class SurfaceProjectionCanvas {
                         if (sp != null) {
                             double sxGui = sp.normX() * guiWidth;
                             double syGui = sp.normY() * guiHeight;
-                            if (sxGui >= zx1 && sxGui < zx2 && syGui >= zy1 && syGui < zy2
-                                    && hitsScreenBrushSegment(sxGui, syGui, mx0, my0, mx1, my1, effRadius, shape)) {
-                                screenHit = true;
+                            if (sxGui >= zx1 && sxGui < zx2 && syGui >= zy1 && syGui < zy2) {
+                                screenHit = hitsScreenBrushSegment(sxGui, syGui, mx0, my0, mx1, my1, effRadius, shape)
+                                        || (cornerScreen != null && texelQuadTouchesSegment(
+                                                cornerScreen, ms.width, tx, ty, mx0, my0, mx1, my1, effRadius));
                             }
                         }
                     }
@@ -435,28 +453,503 @@ public final class SurfaceProjectionCanvas {
         }
     }
 
+    // Слои редактируемого рисунка, которые не удалось развернуть в холст (поверхность сейчас не видна,
+    // блок другой и т.п.): при сохранении правки они уходят без изменений, а не теряются.
+    private List<GraffitiLayerData> preservedEditLayers = List.of();
+
     /**
-     * Проверяет попадание луча в уже нарисованное 3D-граффити на поверхности (для Пипетки).
-     * Возвращает null, если по лучу ещё ничего не нарисовано на холсте.
+     * Загружает слои существующего рисунка в холст для редактирования (без шага Undo — это исходное состояние).
+     * Возвращает число загруженных поверхностей.
      */
-    public synchronized Integer samplePaintedColorAlongRay(
+    public synchronized int loadForEditing(Minecraft client, ClientLevel level, List<GraffitiLayerData> layers) {
+        surfaces.clear();
+        undoStack.clear();
+        redoStack.clear();
+        strokeBeforeSnapshots.clear();
+        strokeInProgress = false;
+        List<GraffitiLayerData> preserved = new ArrayList<>();
+        int loaded = 0;
+        for (GraffitiLayerData d : layers) {
+            BakedModelCache.ModelSurface model = null;
+            if (client != null && level != null) {
+                BlockState state = level.getBlockState(d.blockPos());
+                if (d.blockHash() == 0L || computeBlockStateHash(state) == d.blockHash()) {
+                    for (BakedModelCache.ModelSurface m : BakedModelCache.getVisibleModelSurfaces(client, level, d.blockPos(), state)) {
+                        if (m.surfaceId() == d.surfaceId()) {
+                            model = m;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (model == null) {
+                preserved.add(d);
+                continue;
+            }
+            SurfaceKey key = SurfaceKey.of(d.blockPos(), d.surfaceId());
+            MutableSurface ms = new MutableSurface(key, d.blockPos(), model, d.width(), d.height(), d.blockHash(),
+                    REVISION_SEQ.incrementAndGet());
+            System.arraycopy(d.pixelsArgb(), 0, ms.pixels, 0, Math.min(ms.pixels.length, d.pixelsArgb().length));
+            surfaces.put(key, ms);
+            loaded++;
+        }
+        preservedEditLayers = List.copyOf(preserved);
+        canvasVersion++;
+        return loaded;
+    }
+
+    /** Полный набор слоёв правки: всё, что на холсте, плюс нетронутые слои, которые не попали в холст. */
+    public synchronized List<GraffitiLayerData> exportForEdit() {
+        List<GraffitiLayerData> out = new ArrayList<>(exportPaintedLayers());
+        out.addAll(preservedEditLayers);
+        return out;
+    }
+
+    /** Сбрасывает холст без шага Undo (выход из режима правки). */
+    public synchronized void resetAll() {
+        surfaces.clear();
+        undoStack.clear();
+        redoStack.clear();
+        strokeBeforeSnapshots.clear();
+        strokeInProgress = false;
+        preservedEditLayers = List.of();
+        canvasVersion++;
+    }
+
+    /** Префикс ключей превью вставки шаблона (тоже «живые», рисуются поверх). */
+    private static final String PREVIEW_KEY_PREFIX = LIVE_KEY_PREFIX + "preview:";
+    /** Сколько лучей максимум на поиск поверхностей под шаблоном за один пересчёт. */
+    private static final int MAX_TEMPLATE_DISCOVERY_RAYS = 6000;
+
+    // Поверхности только для проверок видимости (без пикселей холста): их кэш видимости живёт, пока камера заморожена.
+    private final Map<SurfaceKey, MutableSurface> visibilityProbes = new HashMap<>();
+    private List<GraffitiLayerData> previewLayers = List.of();
+
+    /** Слои полупрозрачного превью вставки шаблона (не входят в рисунок и не отправляются). */
+    public synchronized List<GraffitiLayerData> exportPreviewLayers() {
+        return previewLayers;
+    }
+
+    public synchronized void clearTemplatePreview() {
+        if (!previewLayers.isEmpty()) {
+            previewLayers = List.of();
+            canvasVersion++;
+        }
+    }
+
+    /**
+     * Накладывает шаблон на видимые поверхности блоков обратной гомографией: каждый целевой тексель внутри
+     * рамки clip берёт пиксель шаблона под своим центром, поэтому дыр нет при любом растяжении и перспективе.
+     * quadX/quadY — углы шаблона (0,0), (1,0), (1,1), (0,1) в нормализованных координатах исходного кадра
+     * (без зума), так что привязка к стене не зависит от зума и панорамы.
+     *
+     * preview = true строит полупрозрачное (шахматное) превью отдельным слоем; false — записывает непрозрачные
+     * пиксели шаблона в холст одним шагом Undo. Прозрачные пиксели шаблона холст не трогают.
+     * Возвращает число затронутых текселей.
+     */
+    public synchronized int projectTemplate(
             Minecraft client,
             ClientLevel level,
-            Vec3 origin,
-            Vec3 dir) {
-        ModelRaycaster.TexelHit hit = ModelRaycaster.raycastVisibleTexel(client, level, origin, dir, maxRaycastDistance);
-        if (hit == null) {
-            return null;
+            FrozenCameraSnapshot snapshot,
+            FrozenCameraSnapshot.NormalizedWindow view,
+            FrozenCameraSnapshot.NormalizedWindow clip,
+            int guiWidth,
+            dev.graffiti.template.GraffitiTemplate template,
+            double[] quadX,
+            double[] quadY,
+            boolean preview) {
+        if (client == null || level == null || snapshot == null || template == null || view == null || clip == null) {
+            return 0;
+        }
+        Homography h = Homography.fromUnitSquare(quadX, quadY);
+        if (h == null) {
+            if (preview) {
+                clearTemplatePreview();
+            }
+            return 0;
+        }
+
+        // 1. Поверхности под шаблоном: лучи по сетке его экранного бокса (в пределах рамки).
+        double bx1 = Math.max(clip.left(), min4(quadX));
+        double bx2 = Math.min(clip.right(), max4(quadX));
+        double by1 = Math.max(clip.top(), min4(quadY));
+        double by2 = Math.min(clip.bottom(), max4(quadY));
+        Map<SurfaceKey, HitSurfaceCandidate> candidates = new LinkedHashMap<>();
+        if (bx2 > bx1 && by2 > by1) {
+            // Шаг ~3 GUI-пикселя текущего вида, но не больше лимита лучей.
+            double guiStep = 3.0 * view.zoomNormScale() / Math.max(1, guiWidth);
+            double area = (bx2 - bx1) * (by2 - by1);
+            double step = Math.max(guiStep, Math.sqrt(area / MAX_TEMPLATE_DISCOVERY_RAYS));
+            for (double y = by1 + step * 0.5; y < by2; y += step) {
+                for (double x = bx1 + step * 0.5; x < bx2; x += step) {
+                    collectOriginalRayHit(client, level, snapshot, x, y, candidates);
+                }
+            }
+            for (int i = 0; i < 4; i++) {
+                collectOriginalRayHit(client, level, snapshot,
+                        Math.max(bx1, Math.min(bx2, quadX[i])), Math.max(by1, Math.min(by2, quadY[i])), candidates);
+            }
+        }
+
+        // 2. Обратное отображение каждого текселя кандидатов.
+        int touched = 0;
+        List<GraffitiLayerData> nextPreview = new ArrayList<>();
+        boolean wasInStroke = strokeInProgress;
+        if (!preview && !wasInStroke) {
+            beginStroke(false);
+        }
+        for (HitSurfaceCandidate cand : candidates.values()) {
+            MutableSurface probe = probeForTemplate(cand);
+            int[] previewPixels = preview ? new int[probe.width * probe.height] : null;
+            boolean any = false;
+            for (int ty = 0; ty < probe.height; ty++) {
+                for (int tx = 0; tx < probe.width; tx++) {
+                    if (preview && ((tx + ty) & 1) != 0) {
+                        continue;
+                    }
+                    Vec3 center = texelWorldPoint(probe, (tx + 0.5) / probe.width, (ty + 0.5) / probe.height);
+                    FrozenCameraSnapshot.ScreenPoint sp = snapshot.worldToScreen(center, null);
+                    if (sp == null || sp.normX() < clip.left() || sp.normX() >= clip.right()
+                            || sp.normY() < clip.top() || sp.normY() >= clip.bottom()) {
+                        continue;
+                    }
+                    double[] uv = h.inverse(sp.normX(), sp.normY());
+                    if (!(uv[0] >= 0.0 && uv[0] < 1.0 && uv[1] >= 0.0 && uv[1] < 1.0)) {
+                        continue;
+                    }
+                    int argb = template.pixel(
+                            Math.min(template.width() - 1, (int) (uv[0] * template.width())),
+                            Math.min(template.height() - 1, (int) (uv[1] * template.height())));
+                    if ((argb >>> 24) != 255 || !MapArtPalette.isAllowedArgb(argb)) {
+                        continue;
+                    }
+                    if (!isTexelVisibleAndOpaque(client, level, snapshot, probe, tx, ty, center)) {
+                        continue;
+                    }
+                    int idx = ty * probe.width + tx;
+                    if (preview) {
+                        previewPixels[idx] = argb;
+                    } else {
+                        MutableSurface ms = surfaces.computeIfAbsent(probe.key, k -> probe);
+                        strokeBeforeSnapshots.computeIfAbsent(ms.key, k -> ms.pixels.clone());
+                        ms.pixels[idx] = argb;
+                        ms.revision = REVISION_SEQ.incrementAndGet();
+                    }
+                    any = true;
+                    touched++;
+                }
+            }
+            if (preview && any) {
+                nextPreview.add(new GraffitiLayerData(
+                        PREVIEW_KEY_PREFIX + probe.key.packedPos() + ":" + probe.surfaceId,
+                        0L, 0L, "", probe.pos, probe.surfaceId, probe.face,
+                        probe.modelSurface.p0(), probe.modelSurface.p1(), probe.modelSurface.p2(), probe.modelSurface.p3(),
+                        probe.normal, probe.width, probe.height, probe.blockHash, previewPixels,
+                        REVISION_SEQ.incrementAndGet()));
+            }
+        }
+        if (preview) {
+            previewLayers = List.copyOf(nextPreview);
+        } else if (!wasInStroke) {
+            endStroke();
+        }
+        canvasVersion++;
+        return touched;
+    }
+
+    private MutableSurface probeForTemplate(HitSurfaceCandidate cand) {
+        MutableSurface registered = surfaces.get(cand.key());
+        if (registered != null) {
+            return registered;
+        }
+        return visibilityProbes.computeIfAbsent(cand.key(), k -> {
+            RayTriangleMath.SurfaceDims dims = RayTriangleMath.computeSurfaceResolution(
+                    cand.modelSurface().p0(), cand.modelSurface().p1(), cand.modelSurface().p2(), cand.modelSurface().p3(),
+                    texelsPerBlock, 1, 64);
+            return new MutableSurface(k, cand.pos(), cand.modelSurface(), dims.width(), dims.height(),
+                    cand.blockHash(), REVISION_SEQ.incrementAndGet());
+        });
+    }
+
+    /** Луч через точку исходного (незазумленного) кадра. */
+    private void collectOriginalRayHit(
+            Minecraft client, ClientLevel level, FrozenCameraSnapshot snapshot,
+            double normX, double normY, Map<SurfaceKey, HitSurfaceCandidate> out) {
+        Vec3 dir = snapshot.screenRay(normX, normY, null);
+        ModelRaycaster.TexelHit hit = ModelRaycaster.raycastVisibleTexel(client, level, snapshot.position(), dir, maxRaycastDistance);
+        if (hit == null || hit.modelSurface() == null) {
+            return;
         }
         SurfaceKey key = SurfaceKey.of(hit.pos(), hit.surfaceId());
+        if (!out.containsKey(key)) {
+            out.put(key, new HitSurfaceCandidate(key, hit.pos(), hit.modelSurface(),
+                    computeBlockStateHash(level.getBlockState(hit.pos())), Set.of()));
+        }
+    }
+
+    private static double min4(double[] a) {
+        return Math.min(Math.min(a[0], a[1]), Math.min(a[2], a[3]));
+    }
+
+    private static double max4(double[] a) {
+        return Math.max(Math.max(a[0], a[1]), Math.max(a[2], a[3]));
+    }
+
+    /** Итог заливки: что произошло, чтобы экран мог объяснить игроку. */
+    public enum FillResult {
+        FILLED,
+        /** Под курсором нет поверхности блока. */
+        NO_SURFACE,
+        /** Область уже этого цвета. */
+        NOTHING_TO_FILL,
+        /** Область больше лимита текселей одного рисунка. */
+        TOO_LARGE
+    }
+
+    /** Лимит одной заливки — как лимит текселей рисунка на сервере по умолчанию. */
+    static final int MAX_FILL_TEXELS = 65536;
+
+    private record FillNode(SurfaceKey key, int tx, int ty) {
+    }
+
+    /** Ребро текселя в мировых координатах (концы квантованы и упорядочены) — общий ключ для соседних граней. */
+    record EdgeKey(long a, long b) {
+    }
+
+    /**
+     * Заливка замкнутого контура текущего слоя (живого холста), начиная с текселя под точкой экрана.
+     *
+     * Область — связные тексели того же значения в текущем слое (пустые или того же цвета); чужие и
+     * сохранённые граффити не считаются границей. Соседи — 4 соседа внутри грани и тексели других граней
+     * с общим ребром в мире: так заливка перетекает на соседние блоки и через углы, но не уходит в воздух.
+     * Принимаются только тексели, видимые из камеры, непрозрачные в текстуре блока и с центром внутри
+     * рабочей рамки clip. Вся заливка — один шаг Undo.
+     */
+    public synchronized FillResult floodFill(
+            Minecraft client,
+            ClientLevel level,
+            FrozenCameraSnapshot snapshot,
+            FrozenCameraSnapshot.NormalizedWindow zoom,
+            FrozenCameraSnapshot.NormalizedWindow clip,
+            int guiWidth,
+            int guiHeight,
+            double screenX,
+            double screenY,
+            int mapArtArgb) {
+        if (client == null || level == null || snapshot == null || zoom == null || clip == null
+                || guiWidth <= 0 || guiHeight <= 0) {
+            return FillResult.NO_SURFACE;
+        }
+        if (!MapArtPalette.isAllowedArgb(mapArtArgb)) {
+            throw new IllegalArgumentException("Color is outside the survival map-art palette: " + ColorUtils.toHexRgb(mapArtArgb));
+        }
+        Vec3 dir = snapshot.screenRay(screenX / guiWidth, screenY / guiHeight, zoom);
+        ModelRaycaster.TexelHit hit = ModelRaycaster.raycastVisibleTexel(client, level, snapshot.position(), dir, maxRaycastDistance);
+        if (hit == null || hit.modelSurface() == null) {
+            return FillResult.NO_SURFACE;
+        }
+
+        BlockPos origin = hit.pos();
+        Map<SurfaceKey, MutableSurface> probes = new HashMap<>();
+        MutableSurface startSurface = probeSurface(probes, level, hit.pos(), hit.modelSurface());
+        int startTx = Math.max(0, Math.min(startSurface.width - 1, (int) Math.floor(hit.quadU() * startSurface.width)));
+        int startTy = Math.max(0, Math.min(startSurface.height - 1, (int) Math.floor(hit.quadV() * startSurface.height)));
+        int target = startSurface.pixels[startTy * startSurface.width + startTx];
+        if (target == mapArtArgb) {
+            return FillResult.NOTHING_TO_FILL;
+        }
+
+        FrozenCameraSnapshot.NormalizedWindow zb = clip.boundsOnScreen(zoom);
+        double cx1 = zb.left() * guiWidth;
+        double cy1 = zb.top() * guiHeight;
+        double cx2 = zb.right() * guiWidth;
+        double cy2 = zb.bottom() * guiHeight;
+
+        Map<EdgeKey, List<FillNode>> edgeIndex = new HashMap<>();
+        Set<Long> indexedBlocks = new HashSet<>();
+        Map<SurfaceKey, java.util.BitSet> visited = new HashMap<>();
+        List<FillNode> accepted = new ArrayList<>();
+        ArrayDeque<FillNode> queue = new ArrayDeque<>();
+        FillNode startNode = new FillNode(startSurface.key, startTx, startTy);
+        markVisited(visited, startNode, startSurface.width);
+        queue.add(startNode);
+
+        while (!queue.isEmpty()) {
+            FillNode n = queue.poll();
+            MutableSurface ms = probes.get(n.key());
+            if (ms.pixels[n.ty() * ms.width + n.tx()] != target) {
+                continue;
+            }
+            Vec3 center = texelWorldPoint(ms, (n.tx() + 0.5) / ms.width, (n.ty() + 0.5) / ms.height);
+            FrozenCameraSnapshot.ScreenPoint sp = snapshot.worldToScreen(center, zoom);
+            if (sp == null) {
+                continue;
+            }
+            double sx = sp.normX() * guiWidth;
+            double sy = sp.normY() * guiHeight;
+            if (sx < cx1 || sx >= cx2 || sy < cy1 || sy >= cy2) {
+                continue;
+            }
+            if (!isTexelVisibleAndOpaque(client, level, snapshot, ms, n.tx(), n.ty(), center)) {
+                continue;
+            }
+            accepted.add(n);
+            if (accepted.size() > MAX_FILL_TEXELS) {
+                return FillResult.TOO_LARGE;
+            }
+
+            int[][] inner = {{n.tx() - 1, n.ty()}, {n.tx() + 1, n.ty()}, {n.tx(), n.ty() - 1}, {n.tx(), n.ty() + 1}};
+            for (int[] c : inner) {
+                if (c[0] >= 0 && c[0] < ms.width && c[1] >= 0 && c[1] < ms.height) {
+                    FillNode next = new FillNode(n.key(), c[0], c[1]);
+                    if (markVisited(visited, next, ms.width)) {
+                        queue.add(next);
+                    }
+                }
+            }
+            for (int[] e : boundaryEdges(ms, n.tx(), n.ty())) {
+                Vec3 a = texelWorldPoint(ms, e[0] / (double) ms.width, e[1] / (double) ms.height);
+                Vec3 b = texelWorldPoint(ms, e[2] / (double) ms.width, e[3] / (double) ms.height);
+                indexBlocksAround(client, level, a.add(b).scale(0.5), origin, probes, edgeIndex, indexedBlocks);
+                List<FillNode> owners = edgeIndex.get(edgeKey(a, b, origin));
+                if (owners == null) {
+                    continue;
+                }
+                for (FillNode other : owners) {
+                    if (other.key().equals(n.key())) {
+                        continue;
+                    }
+                    if (markVisited(visited, other, probes.get(other.key()).width)) {
+                        queue.add(other);
+                    }
+                }
+            }
+        }
+
+        if (accepted.isEmpty()) {
+            return FillResult.NOTHING_TO_FILL;
+        }
+        boolean wasInStroke = strokeInProgress;
+        if (!wasInStroke) {
+            beginStroke(false);
+        }
+        for (FillNode n : accepted) {
+            MutableSurface ms = surfaces.computeIfAbsent(n.key(), k -> probes.get(k));
+            strokeBeforeSnapshots.computeIfAbsent(ms.key, k -> ms.pixels.clone());
+            ms.pixels[n.ty() * ms.width + n.tx()] = mapArtArgb;
+            ms.revision = REVISION_SEQ.incrementAndGet();
+        }
+        canvasVersion++;
+        if (!wasInStroke) {
+            endStroke();
+        }
+        return FillResult.FILLED;
+    }
+
+    /** Поверхность для заливки: уже начатая на холсте или временная (регистрируется, только если закрашена). */
+    private MutableSurface probeSurface(
+            Map<SurfaceKey, MutableSurface> probes, ClientLevel level, BlockPos pos, BakedModelCache.ModelSurface model) {
+        SurfaceKey key = SurfaceKey.of(pos, model.surfaceId());
+        MutableSurface existing = probes.get(key);
+        if (existing != null) {
+            return existing;
+        }
         MutableSurface ms = surfaces.get(key);
         if (ms == null) {
-            return null;
+            RayTriangleMath.SurfaceDims dims = RayTriangleMath.computeSurfaceResolution(
+                    model.p0(), model.p1(), model.p2(), model.p3(), texelsPerBlock, 1, 64);
+            ms = new MutableSurface(key, pos, model, dims.width(), dims.height(),
+                    computeBlockStateHash(level.getBlockState(pos)), REVISION_SEQ.incrementAndGet());
         }
-        int tx = Math.max(0, Math.min(ms.width - 1, (int) Math.floor(hit.quadU() * ms.width)));
-        int ty = Math.max(0, Math.min(ms.height - 1, (int) Math.floor(hit.quadV() * ms.height)));
-        int argb = ms.pixels[ty * ms.width + tx];
-        return (argb >>> 24) == 255 ? argb : null;
+        probes.put(key, ms);
+        return ms;
+    }
+
+    /** Индексирует граничные рёбра видимых поверхностей блоков, касающихся точки (до 8 блоков на углу). */
+    private void indexBlocksAround(
+            Minecraft client,
+            ClientLevel level,
+            Vec3 point,
+            BlockPos origin,
+            Map<SurfaceKey, MutableSurface> probes,
+            Map<EdgeKey, List<FillNode>> edgeIndex,
+            Set<Long> indexedBlocks) {
+        double eps = 1e-3;
+        for (int dx = -1; dx <= 1; dx += 2) {
+            for (int dy = -1; dy <= 1; dy += 2) {
+                for (int dz = -1; dz <= 1; dz += 2) {
+                    BlockPos bp = BlockPos.containing(point.x + dx * eps, point.y + dy * eps, point.z + dz * eps);
+                    if (!indexedBlocks.add(bp.asLong())) {
+                        continue;
+                    }
+                    BlockState state = level.getBlockState(bp);
+                    if (state.isAir()) {
+                        continue;
+                    }
+                    for (BakedModelCache.ModelSurface model : BakedModelCache.getVisibleModelSurfaces(client, level, bp, state)) {
+                        MutableSurface ms = probeSurface(probes, level, bp, model);
+                        for (int ty = 0; ty < ms.height; ty++) {
+                            for (int tx = 0; tx < ms.width; tx++) {
+                                for (int[] e : boundaryEdges(ms, tx, ty)) {
+                                    Vec3 a = texelWorldPoint(ms, e[0] / (double) ms.width, e[1] / (double) ms.height);
+                                    Vec3 b = texelWorldPoint(ms, e[2] / (double) ms.width, e[3] / (double) ms.height);
+                                    edgeIndex.computeIfAbsent(edgeKey(a, b, origin), k -> new ArrayList<>(2))
+                                            .add(new FillNode(ms.key, tx, ty));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Рёбра текселя на краю грани в узлах сетки (cx0, cy0, cx1, cy1); внутренние тексели рёбер не дают. */
+    private static List<int[]> boundaryEdges(MutableSurface ms, int tx, int ty) {
+        List<int[]> out = new ArrayList<>(2);
+        if (ty == 0) {
+            out.add(new int[]{tx, 0, tx + 1, 0});
+        }
+        if (ty == ms.height - 1) {
+            out.add(new int[]{tx, ms.height, tx + 1, ms.height});
+        }
+        if (tx == 0) {
+            out.add(new int[]{0, ty, 0, ty + 1});
+        }
+        if (tx == ms.width - 1) {
+            out.add(new int[]{ms.width, ty, ms.width, ty + 1});
+        }
+        return out;
+    }
+
+    private static Vec3 texelWorldPoint(MutableSurface ms, double u, double v) {
+        Vec3 local = RayTriangleMath.bilinearQuadPoint(
+                ms.modelSurface.p0(), ms.modelSurface.p1(), ms.modelSurface.p2(), ms.modelSurface.p3(), u, v);
+        return new Vec3(ms.pos.getX() + local.x, ms.pos.getY() + local.y, ms.pos.getZ() + local.z);
+    }
+
+    /** Ключ ребра: концы квантуются к 1/4096 блока относительно origin и упорядочиваются (направление неважно). */
+    static EdgeKey edgeKey(Vec3 a, Vec3 b, BlockPos origin) {
+        long pa = packQuantized(a, origin);
+        long pb = packQuantized(b, origin);
+        return pa <= pb ? new EdgeKey(pa, pb) : new EdgeKey(pb, pa);
+    }
+
+    private static long packQuantized(Vec3 p, BlockPos origin) {
+        long qx = Math.round((p.x - origin.getX()) * 4096.0) & 0x1FFFFFL;
+        long qy = Math.round((p.y - origin.getY()) * 4096.0) & 0x1FFFFFL;
+        long qz = Math.round((p.z - origin.getZ()) * 4096.0) & 0x1FFFFFL;
+        return (qx << 42) | (qy << 21) | qz;
+    }
+
+    private static boolean markVisited(Map<SurfaceKey, java.util.BitSet> visited, FillNode n, int width) {
+        java.util.BitSet bits = visited.computeIfAbsent(n.key(), k -> new java.util.BitSet());
+        int idx = n.ty() * width + n.tx();
+        if (bits.get(idx)) {
+            return false;
+        }
+        bits.set(idx);
+        return true;
     }
 
     public synchronized boolean canUndo() {
@@ -662,6 +1155,114 @@ public final class SurfaceProjectionCanvas {
         int tx = Math.max(0, Math.min(dims.width() - 1, (int) Math.floor(hit.quadU() * dims.width())));
         int ty = Math.max(0, Math.min(dims.height() - 1, (int) Math.floor(hit.quadV() * dims.height())));
         cand.directTexels().add((ty << 16) | (tx & 0xFFFF));
+    }
+
+    /**
+     * Экранные координаты узлов сетки текселей поверхности: [0] — x, [1] — y, индекс (ty * (w + 1) + tx).
+     * NaN — узел позади камеры.
+     */
+    private static double[][] projectTexelCorners(
+            MutableSurface ms,
+            FrozenCameraSnapshot snapshot,
+            FrozenCameraSnapshot.NormalizedWindow zoom,
+            int guiWidth,
+            int guiHeight) {
+        int cols = ms.width + 1;
+        int rows = ms.height + 1;
+        double[] xs = new double[cols * rows];
+        double[] ys = new double[cols * rows];
+        Vector3fc p0 = ms.modelSurface.p0();
+        Vector3fc p1 = ms.modelSurface.p1();
+        Vector3fc p2 = ms.modelSurface.p2();
+        Vector3fc p3 = ms.modelSurface.p3();
+        for (int cy = 0; cy < rows; cy++) {
+            for (int cx = 0; cx < cols; cx++) {
+                Vec3 local = RayTriangleMath.bilinearQuadPoint(p0, p1, p2, p3, cx / (double) ms.width, cy / (double) ms.height);
+                FrozenCameraSnapshot.ScreenPoint sp = snapshot.worldToScreen(new Vec3(
+                        ms.pos.getX() + local.x, ms.pos.getY() + local.y, ms.pos.getZ() + local.z), zoom);
+                int i = cy * cols + cx;
+                xs[i] = sp != null ? sp.normX() * guiWidth : Double.NaN;
+                ys[i] = sp != null ? sp.normY() * guiHeight : Double.NaN;
+            }
+        }
+        return new double[][]{xs, ys};
+    }
+
+    private static boolean texelQuadTouchesSegment(
+            double[][] corners, int surfaceWidth, int tx, int ty,
+            double x0, double y0, double x1, double y1, double radius) {
+        int cols = surfaceWidth + 1;
+        int[] idx = {ty * cols + tx, ty * cols + tx + 1, (ty + 1) * cols + tx + 1, (ty + 1) * cols + tx};
+        double[] qx = new double[4];
+        double[] qy = new double[4];
+        for (int i = 0; i < 4; i++) {
+            qx[i] = corners[0][idx[i]];
+            qy[i] = corners[1][idx[i]];
+            if (Double.isNaN(qx[i])) {
+                return false;
+            }
+        }
+        return segmentTouchesQuad(qx, qy, x0, y0, x1, y1, radius);
+    }
+
+    /** Касается ли мазок (отрезок с радиусом) выпуклого четырёхугольника на экране. */
+    static boolean segmentTouchesQuad(double[] qx, double[] qy, double x0, double y0, double x1, double y1, double radius) {
+        if (pointInConvexQuad(qx, qy, x0, y0) || pointInConvexQuad(qx, qy, x1, y1)) {
+            return true;
+        }
+        double r2 = radius * radius;
+        for (int i = 0; i < 4; i++) {
+            int j = (i + 1) & 3;
+            if (segmentSegmentDistSq(x0, y0, x1, y1, qx[i], qy[i], qx[j], qy[j]) <= r2) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean pointInConvexQuad(double[] qx, double[] qy, double px, double py) {
+        boolean pos = false;
+        boolean neg = false;
+        for (int i = 0; i < 4; i++) {
+            int j = (i + 1) & 3;
+            double cross = (qx[j] - qx[i]) * (py - qy[i]) - (qy[j] - qy[i]) * (px - qx[i]);
+            pos |= cross > 0;
+            neg |= cross < 0;
+        }
+        return !(pos && neg);
+    }
+
+    private static double segmentSegmentDistSq(
+            double ax, double ay, double bx, double by, double cx, double cy, double dx, double dy) {
+        if (segmentsIntersect(ax, ay, bx, by, cx, cy, dx, dy)) {
+            return 0.0;
+        }
+        return Math.min(
+                Math.min(pointSegmentDistSq(ax, ay, cx, cy, dx, dy), pointSegmentDistSq(bx, by, cx, cy, dx, dy)),
+                Math.min(pointSegmentDistSq(cx, cy, ax, ay, bx, by), pointSegmentDistSq(dx, dy, ax, ay, bx, by)));
+    }
+
+    private static boolean segmentsIntersect(
+            double ax, double ay, double bx, double by, double cx, double cy, double dx, double dy) {
+        double d1 = cross(cx, cy, dx, dy, ax, ay);
+        double d2 = cross(cx, cy, dx, dy, bx, by);
+        double d3 = cross(ax, ay, bx, by, cx, cy);
+        double d4 = cross(ax, ay, bx, by, dx, dy);
+        return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+    }
+
+    private static double cross(double ax, double ay, double bx, double by, double px, double py) {
+        return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    }
+
+    private static double pointSegmentDistSq(double px, double py, double ax, double ay, double bx, double by) {
+        double vx = bx - ax;
+        double vy = by - ay;
+        double len2 = vx * vx + vy * vy;
+        double t = len2 > 1e-12 ? Math.max(0.0, Math.min(1.0, ((px - ax) * vx + (py - ay) * vy) / len2)) : 0.0;
+        double ex = ax + vx * t - px;
+        double ey = ay + vy * t - py;
+        return ex * ex + ey * ey;
     }
 
     private boolean surfaceOverlapsScreenBox(

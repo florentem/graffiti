@@ -224,6 +224,10 @@ func (c *Client) handleFrame(ctx context.Context, frame protocol.Frame) {
 		c.handleCreate(ctx, frame)
 	case protocol.MsgDelete:
 		c.handleDelete(ctx, frame)
+	case protocol.MsgEdit:
+		c.handleEdit(ctx, frame)
+	case protocol.MsgRestore:
+		c.handleRestore(ctx, frame)
 	case protocol.MsgWhitelist:
 		c.handleWhitelist(ctx, frame)
 	case protocol.MsgMirror:
@@ -753,6 +757,162 @@ func (c *Client) handleCreate(ctx context.Context, frame protocol.Frame) {
 	)
 
 	c.hub.BroadcastDrawing(w.serverID, w.backendID, w.dimensionID, res.StoredLayers)
+}
+
+// handleEdit заменяет слои своего рисунка. Только автор: права администратора на чужие рисунки —
+// лишь удаление, не правка. Отказы — понятные коды ошибок, чтобы клиент мог предложить удаление и т.п.
+func (c *Client) handleEdit(ctx context.Context, frame protocol.Frame) {
+	if !c.createRL.Allow() {
+		c.sendError(frame.RequestID, protocol.ErrRateLimited, "too many drawing submissions (rate limit)")
+		return
+	}
+
+	msg, err := protocol.DecodeEdit(frame.Payload, c.hub.cfg.MaxLayersPerDrawing)
+	if err != nil {
+		c.sendError(frame.RequestID, protocol.ErrBadProtocol, err.Error())
+		return
+	}
+
+	c.mu.RLock()
+	w := c.world
+	uuidStr := c.uuidStr
+	username := c.username
+	c.mu.RUnlock()
+
+	if !w.active {
+		c.sendError(frame.RequestID, protocol.ErrNoWorldContext, "WorldContext is not set")
+		return
+	}
+	if _, _, stillValid := c.hub.mirrors.Resolve(w.normalizedAddr); !stillValid {
+		c.resetWorldContext(frame.RequestID, "server mirror is no longer registered")
+		return
+	}
+
+	res, err := c.hub.store.EditDrawing(ctx, storage.EditDrawingParams{
+		DrawingID:           msg.DrawingID,
+		EditorUUID:          uuidStr,
+		ServerID:            w.serverID,
+		BackendID:           w.backendID,
+		DimensionID:         w.dimensionID,
+		Layers:              msg.Layers,
+		MaxLayersPerDrawing: c.hub.cfg.MaxLayersPerDrawing,
+		MaxTexelsPerDrawing: c.hub.cfg.MaxTexelsPerDrawing,
+		MaxTexelsPerPlayer:  c.hub.cfg.MaxTexelsPerPlayer,
+		MaxLayersPerFace:    c.hub.cfg.MaxLayersPerFace,
+		MinResolution:       c.hub.cfg.MinTexelResolution,
+		MaxResolution:       c.hub.cfg.MaxTexelResolution,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, storage.ErrDrawingNotFound):
+			c.sendError(frame.RequestID, protocol.ErrNotFound, err.Error())
+		case errors.Is(err, storage.ErrNotDrawingAuthor):
+			c.sendError(frame.RequestID, protocol.ErrForbidden, err.Error())
+		case errors.Is(err, storage.ErrLimitTexels),
+			errors.Is(err, storage.ErrLimitLayersPerFace):
+			c.sendError(frame.RequestID, protocol.ErrLimitExceeded, err.Error())
+		case errors.Is(err, storage.ErrInvalidLayerData):
+			c.sendError(frame.RequestID, protocol.ErrInvalidPayload, err.Error())
+		default:
+			c.hub.log.Error("failed to edit drawing", "err", err)
+			c.sendError(frame.RequestID, protocol.ErrInternal, "failed to edit drawing")
+		}
+		return
+	}
+
+	c.enqueue(protocol.EncodeEditAck(frame.RequestID, protocol.EditAckMsg{DrawingID: msg.DrawingID, Seq: res.Seq}))
+
+	c.hub.log.Info("graffiti edited",
+		"drawing_id", msg.DrawingID,
+		"seq", res.Seq,
+		"author", username,
+		"server", w.serverName,
+		"backend_id", w.backendID,
+		"dimension", w.dimensionID,
+		"layers", len(res.StoredLayers),
+		"opaque_texels", res.OpaqueTexels,
+	)
+
+	c.hub.BroadcastEdit(w.serverID, w.backendID, w.dimensionID, msg.DrawingID, res.StoredLayers)
+}
+
+// handleRestore: журнал удалений текущего мира и восстановление. Админ видит и возвращает любые
+// рисунки этого мира; игрок — только свои, удалённые им самим.
+func (c *Client) handleRestore(ctx context.Context, frame protocol.Frame) {
+	if !c.deleteRL.Allow() {
+		c.sendError(frame.RequestID, protocol.ErrRateLimited, "too many restore requests (rate limit)")
+		return
+	}
+	msg, err := protocol.DecodeRestore(frame.Payload)
+	if err != nil {
+		c.sendError(frame.RequestID, protocol.ErrBadProtocol, err.Error())
+		return
+	}
+	c.mu.RLock()
+	w := c.world
+	uuidStr := c.uuidStr
+	c.mu.RUnlock()
+	if !w.active {
+		c.sendError(frame.RequestID, protocol.ErrNoWorldContext, "WorldContext is not set")
+		return
+	}
+	admin := c.hub.admins != nil && c.hub.admins.IsAdmin(uuidStr)
+	filter := storage.DeletedFilter{ServerID: w.serverID, BackendID: w.backendID, DimensionID: w.dimensionID}
+	if !admin {
+		filter.SelfDeletedBy = uuidStr
+	}
+
+	drawingID := msg.DrawingID
+	switch msg.Action {
+	case protocol.RestoreActionList:
+		list, names, err := c.hub.ListDeleted(ctx, filter)
+		if err != nil {
+			c.hub.log.Error("failed to list deleted drawings", "err", err)
+			c.sendError(frame.RequestID, protocol.ErrInternal, "failed to list deleted drawings")
+			return
+		}
+		entries := make([]protocol.DeletedEntry, len(list))
+		for i, d := range list {
+			entries[i] = protocol.DeletedEntry{
+				DrawingID: d.ID, Seq: d.Seq, AuthorName: d.AuthorName, DeletedByName: names[i], DeletedAt: d.DeletedAt,
+				Layers:  uint16(min(d.Layers, 65535)),
+				CenterX: (d.MinX + d.MaxX) / 2, CenterY: (d.MinY + d.MaxY) / 2, CenterZ: (d.MinZ + d.MaxZ) / 2,
+				SizeX: d.MaxX - d.MinX + 1, SizeY: d.MaxY - d.MinY + 1, SizeZ: d.MaxZ - d.MinZ + 1,
+			}
+		}
+		c.enqueue(protocol.EncodeRestoreAck(frame.RequestID, protocol.RestoreAckMsg{Action: msg.Action, Entries: entries}))
+		return
+	case protocol.RestoreActionLast:
+		list, _, err := c.hub.ListDeleted(ctx, filter)
+		if err != nil || len(list) == 0 {
+			c.sendError(frame.RequestID, protocol.ErrNotFound, "no deleted drawings to restore in this world")
+			return
+		}
+		drawingID = list[0].ID
+	}
+
+	res, err := c.hub.RestoreDrawing(ctx, storage.RestoreDrawingParams{
+		DrawingID: drawingID, RequesterUUID: uuidStr, Admin: admin,
+		ServerID: w.serverID, BackendID: w.backendID, DimensionID: w.dimensionID,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, storage.ErrDrawingNotFound), errors.Is(err, storage.ErrNotDeleted):
+			c.sendError(frame.RequestID, protocol.ErrNotFound, err.Error())
+		case errors.Is(err, storage.ErrRestoreForbidden):
+			c.sendError(frame.RequestID, protocol.ErrForbidden, err.Error())
+		case errors.Is(err, storage.ErrLimitDrawings), errors.Is(err, storage.ErrLimitTexels),
+			errors.Is(err, storage.ErrLimitLayersPerFace):
+			c.sendError(frame.RequestID, protocol.ErrLimitExceeded, err.Error())
+		default:
+			c.hub.log.Error("failed to restore drawing", "err", err)
+			c.sendError(frame.RequestID, protocol.ErrInternal, "failed to restore drawing")
+		}
+		return
+	}
+	c.enqueue(protocol.EncodeRestoreAck(frame.RequestID, protocol.RestoreAckMsg{
+		Action: msg.Action, DrawingID: res.DrawingID, Seq: res.Seq, Layers: uint16(min(len(res.StoredLayers), 65535)),
+	}))
 }
 
 func (c *Client) handleDelete(ctx context.Context, frame protocol.Frame) {

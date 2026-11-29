@@ -1,5 +1,6 @@
 package dev.graffiti.command;
 
+import com.mojang.brigadier.arguments.LongArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.suggestion.Suggestions;
 import com.mojang.brigadier.suggestion.SuggestionsBuilder;
@@ -90,6 +91,19 @@ public final class GraffitiCommands {
                                         }
                                         return 1;
                                     }))
+                            .then(ClientCommands.literal("restore")
+                                    .executes(ctx -> executeRestore(ctx.getSource(), worldContextManager,
+                                            GraffitiProtocol.RESTORE_ACTION_LIST, 0L))
+                                    .then(ClientCommands.literal("list")
+                                            .executes(ctx -> executeRestore(ctx.getSource(), worldContextManager,
+                                                    GraffitiProtocol.RESTORE_ACTION_LIST, 0L)))
+                                    .then(ClientCommands.literal("last")
+                                            .executes(ctx -> executeRestore(ctx.getSource(), worldContextManager,
+                                                    GraffitiProtocol.RESTORE_ACTION_LAST, 0L)))
+                                    .then(ClientCommands.argument("id", LongArgumentType.longArg(1L))
+                                            .executes(ctx -> executeRestore(ctx.getSource(), worldContextManager,
+                                                    GraffitiProtocol.RESTORE_ACTION_BY_ID,
+                                                    LongArgumentType.getLong(ctx, "id")))))
                             .then(ClientCommands.literal("whitelist")
                                     .then(ClientCommands.literal("add")
                                             .then(ClientCommands.argument("player", StringArgumentType.word())
@@ -340,6 +354,19 @@ public final class GraffitiCommands {
                     Component.translatable("graffiti.cmd.sel.last_drawing_value",
                             draft.layers().size(),
                             draft.totalPaintedTexels()).withStyle(ChatFormatting.AQUA)));
+        }
+        return 1;
+    }
+
+    private static int executeRestore(
+            FabricClientCommandSource source,
+            WorldContextManager manager,
+            int action,
+            long drawingId) {
+        if (!manager.requestRestore(action, drawingId)) {
+            source.sendFeedback(Component.translatable("graffiti.cmd.restore.unavailable")
+                    .withStyle(ChatFormatting.RED));
+            return 0;
         }
         return 1;
     }

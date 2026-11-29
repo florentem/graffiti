@@ -55,15 +55,55 @@ public record FrozenCameraSnapshot(
          * Координаты границ этого окошка на зазумленном экране ([0..1]).
          */
         public NormalizedWindow boundsOnZoomedScreen() {
-            double s = zoomNormScale();
-            double zw = width() / s;
-            double zh = height() / s;
-            return new NormalizedWindow(
-                    0.5 - 0.5 * zw,
-                    0.5 - 0.5 * zh,
-                    0.5 + 0.5 * zw,
-                    0.5 + 0.5 * zh);
+            return boundsOnScreen(this);
         }
+
+        /**
+         * Координаты границ этого окошка на экране ([0..1], могут выходить за край),
+         * когда на весь экран развёрнуто окно вида view (пользовательский зум/панорама).
+         */
+        public NormalizedWindow boundsOnScreen(NormalizedWindow view) {
+            double s = view.zoomNormScale();
+            return new NormalizedWindow(
+                    0.5 + (left - view.centerX()) / s,
+                    0.5 + (top - view.centerY()) / s,
+                    0.5 + (right - view.centerX()) / s,
+                    0.5 + (bottom - view.centerY()) / s);
+        }
+    }
+
+    /**
+     * Квадратное окно вида: экран показывает область scale×scale исходного экрана с центром (cx, cy).
+     * Эквивалентно любому окну с тем же центром и zoomNormScale.
+     */
+    public static NormalizedWindow viewWindow(double cx, double cy, double scale) {
+        return new NormalizedWindow(cx - scale * 0.5, cy - scale * 0.5, cx + scale * 0.5, cy + scale * 0.5);
+    }
+
+    /**
+     * Зум вида с сохранением точки под курсором (focusX, focusY ∈ [0..1] экрана):
+     * масштаб ограничен [minScale, maxScale], центр удерживается внутри рамки bounds.
+     */
+    public static NormalizedWindow zoomView(
+            NormalizedWindow view, double factor, double focusX, double focusY,
+            double minScale, double maxScale, NormalizedWindow bounds) {
+        double s = view.zoomNormScale();
+        double ns = Math.max(minScale, Math.min(maxScale, s * factor));
+        double ox = view.centerX() + (focusX - 0.5) * s;
+        double oy = view.centerY() + (focusY - 0.5) * s;
+        return clampViewCenter(ox - (focusX - 0.5) * ns, oy - (focusY - 0.5) * ns, ns, bounds);
+    }
+
+    /** Сдвиг вида на (dxNorm, dyNorm) долей экрана — «перетаскивание» картинки вслед за мышью. */
+    public static NormalizedWindow panView(NormalizedWindow view, double dxNorm, double dyNorm, NormalizedWindow bounds) {
+        double s = view.zoomNormScale();
+        return clampViewCenter(view.centerX() - dxNorm * s, view.centerY() - dyNorm * s, s, bounds);
+    }
+
+    private static NormalizedWindow clampViewCenter(double cx, double cy, double scale, NormalizedWindow bounds) {
+        double x = Math.max(bounds.left(), Math.min(bounds.right(), cx));
+        double y = Math.max(bounds.top(), Math.min(bounds.bottom(), cy));
+        return viewWindow(x, y, scale);
     }
 
     /**

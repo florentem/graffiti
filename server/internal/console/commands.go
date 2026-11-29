@@ -70,6 +70,8 @@ func (e *Executor) Execute(ctx context.Context, args []string) (string, error) {
 		return e.execMirror(args[1:])
 	case "backend":
 		return e.execBackend(ctx, args[1:])
+	case "restore":
+		return e.execRestore(ctx, args[1:])
 	default:
 		return "", fmt.Errorf("unknown command %q (type help)", args[0])
 	}
@@ -436,6 +438,62 @@ func helpText() string {
   backend list [--server <name>]
   backend rename <id> <name>
   backend merge <source_id> <target_id>
+  restore [list]     (last 10 deleted drawings, all worlds)
+  restore <id>|last
   help
   stop`)
+}
+
+// execRestore — журнал удалений по всем мирам и восстановление с правами администратора.
+func (e *Executor) execRestore(ctx context.Context, args []string) (string, error) {
+	if e.hub == nil {
+		return "", errors.New("restore requires a running server")
+	}
+	filter := storage.DeletedFilter{AnyWorld: true}
+	if len(args) == 0 || strings.EqualFold(args[0], "list") {
+		list, names, err := e.hub.ListDeleted(ctx, filter)
+		if err != nil {
+			return "", err
+		}
+		if len(list) == 0 {
+			return "No deleted drawings.", nil
+		}
+		var b strings.Builder
+		b.WriteString("Last deleted drawings (newest first):")
+		for i, d := range list {
+			fmt.Fprintf(&b, "\n  #%d seq=%d by %s, deleted by %s %s ago | backend %d %s | center (%d, %d, %d), %dx%dx%d blocks, %d layers",
+				d.ID, d.Seq, d.AuthorName, names[i], time.Since(time.UnixMilli(d.DeletedAt)).Round(time.Second),
+				d.BackendID, d.DimensionID,
+				(d.MinX+d.MaxX)/2, (d.MinY+d.MaxY)/2, (d.MinZ+d.MaxZ)/2,
+				d.MaxX-d.MinX+1, d.MaxY-d.MinY+1, d.MaxZ-d.MinZ+1, d.Layers)
+		}
+		b.WriteString("\nRestore with: restore <id>")
+		return b.String(), nil
+	}
+
+	var drawingID int64
+	if strings.EqualFold(args[0], "last") {
+		list, _, err := e.hub.ListDeleted(ctx, filter)
+		if err != nil {
+			return "", err
+		}
+		if len(list) == 0 {
+			return "", errors.New("no deleted drawings")
+		}
+		drawingID = list[0].ID
+	} else {
+		id, err := strconv.ParseInt(args[0], 10, 64)
+		if err != nil || id <= 0 {
+			return "", errors.New("usage: restore [list] | restore <id> | restore last")
+		}
+		drawingID = id
+	}
+	res, err := e.hub.RestoreDrawing(ctx, storage.RestoreDrawingParams{
+		DrawingID: drawingID, RequesterUUID: "console", Admin: true, AnyWorld: true,
+	})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Restored drawing #%d by %s (seq %d, %d layers) and pushed it to online players.",
+		res.DrawingID, res.AuthorName, res.Seq, len(res.StoredLayers)), nil
 }

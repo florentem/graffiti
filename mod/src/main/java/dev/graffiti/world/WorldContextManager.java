@@ -274,6 +274,22 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         return true;
     }
 
+    /**
+     * Журнал удалений / восстановление в текущем мире. Игрокам сервер покажет и вернёт только их же
+     * самоудалённые рисунки, админам — любые; ошибки придут в чат как у админ-команд.
+     */
+    public boolean requestRestore(int action, long drawingId) {
+        if (!wsClient.isAuthenticated() || latestContextAck == null) {
+            return false;
+        }
+        int reqId = wsClient.sendRestore(action, drawingId);
+        if (reqId <= 0) {
+            return false;
+        }
+        pendingAdminRequestIds.add(reqId);
+        return true;
+    }
+
     public boolean requestMirror(int action, boolean removeAll, String serverName, List<String> addresses) {
         if (!isAuthenticatedAdmin()) {
             return false;
@@ -398,6 +414,52 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         if (layers.size() > MAX_CREATE_LAYERS) {
             return -1;
         }
+        List<GraffitiProtocol.CreateLayer> wireLayers = toWireLayers(layers);
+        if (wireLayers == null) {
+            return -1;
+        }
+        int reqId = wsClient.allocateRequestId();
+        byte[] frame = GraffitiProtocol.encodeCreate(reqId, wireLayers);
+        if (frame.length > MAX_CREATE_FRAME_BYTES) {
+            return -1;
+        }
+        if (!wsClient.sendPreparedCreateFrame(frame)) {
+            return 0;
+        }
+        worldStore.addPendingUpload(reqId, layers);
+        return reqId;
+    }
+
+    /**
+     * Отправляет правку своего серверного рисунка: >0 — requestId, -1 — слишком большой, 0 — недоступно.
+     * До ответа прежняя версия скрыта, а новая показана как ожидающая; при ошибке прежняя возвращается.
+     */
+    public int submitEditReturningRequestId(long drawingId, List<GraffitiLayerData> layers) {
+        if (layers == null || layers.isEmpty() || drawingId <= 0L || !wsClient.isAuthenticated() || latestContextAck == null) {
+            return 0;
+        }
+        List<GraffitiProtocol.CreateLayer> wireLayers = toWireLayers(layers);
+        if (wireLayers == null) {
+            return -1;
+        }
+        int reqId = wsClient.allocateRequestId();
+        byte[] frame = GraffitiProtocol.encodeEdit(reqId, drawingId, wireLayers);
+        if (frame.length > MAX_CREATE_FRAME_BYTES) {
+            return -1;
+        }
+        if (!wsClient.sendPreparedCreateFrame(frame)) {
+            return 0;
+        }
+        pendingEditRequestIds.put(reqId, drawingId);
+        worldStore.addPendingUpload(reqId, layers);
+        return reqId;
+    }
+
+    /** Слои для Create/Edit; null — превышен лимит слоёв или текселей. */
+    private static List<GraffitiProtocol.CreateLayer> toWireLayers(List<GraffitiLayerData> layers) {
+        if (layers.size() > MAX_CREATE_LAYERS) {
+            return null;
+        }
         int totalOpaque = 0;
         List<GraffitiProtocol.CreateLayer> wireLayers = new ArrayList<>(layers.size());
         for (GraffitiLayerData d : layers) {
@@ -407,7 +469,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                 }
             }
             if (totalOpaque > MAX_CREATE_TEXELS) {
-                return -1;
+                return null;
             }
             byte[] compressed = GraffitiProtocol.compressArgbToZlibRgba8BinaryAlpha(
                     d.pixelsArgb(), d.width(), d.height());
@@ -423,17 +485,11 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                     d.blockHash(),
                     compressed));
         }
-        int reqId = wsClient.allocateRequestId();
-        byte[] frame = GraffitiProtocol.encodeCreate(reqId, wireLayers);
-        if (frame.length > MAX_CREATE_FRAME_BYTES) {
-            return -1;
-        }
-        if (!wsClient.sendPreparedCreateFrame(frame)) {
-            return 0;
-        }
-        worldStore.addPendingUpload(reqId, layers);
-        return reqId;
+        return wireLayers;
     }
+
+    /** requestId отправленных правок → id рисунка (чтобы при ошибке вернуть прежнюю версию). */
+    private final java.util.Map<Integer, Long> pendingEditRequestIds = new java.util.concurrent.ConcurrentHashMap<>();
 
     public static WorldContextManager getInstance() {
         return instance;
@@ -1177,6 +1233,21 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                 worldStore.removePendingUpload(requestId);
             }
             String safeMsg = message == null ? "" : message;
+            Long failedEdit = requestId > 0 ? pendingEditRequestIds.remove(requestId) : null;
+            if (failedEdit != null) {
+                // Правка не принята — возвращаем прежнюю версию рисунка на место.
+                worldStore.setHiddenTarget(null);
+                String key = switch (code) {
+                    case 1 -> "graffiti.chat.edit.unsupported";
+                    case 10 -> "graffiti.chat.edit.forbidden";
+                    case 11 -> "graffiti.chat.edit.not_found";
+                    default -> null;
+                };
+                if (key != null) {
+                    sendSystemChat(Component.translatable(key).withStyle(ChatFormatting.RED));
+                    return;
+                }
+            }
             boolean isAdminRequest = requestId > 0 && pendingAdminRequestIds.remove(requestId);
 
             if (code == 4 && latestContextAck != null) {
@@ -1298,6 +1369,63 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
     @Override
     public void onCreateAck(int requestId, GraffitiProtocol.CreateAck ack) {
         runOnClientThread(() -> worldStore.markUploadAcked(requestId, ack.drawingId(), ack.seq()));
+    }
+
+    @Override
+    public void onRestoreAck(int requestId, GraffitiProtocol.RestoreAck ack) {
+        runOnClientThread(() -> {
+            pendingAdminRequestIds.remove(requestId);
+            if (ack.action() != GraffitiProtocol.RESTORE_ACTION_LIST) {
+                sendSystemChat(Component.translatable("graffiti.chat.restore.done", ack.drawingId(), ack.layers())
+                        .withStyle(ChatFormatting.GREEN));
+                return;
+            }
+            if (ack.entries().isEmpty()) {
+                sendSystemChat(Component.translatable("graffiti.chat.restore.empty").withStyle(ChatFormatting.YELLOW));
+                return;
+            }
+            sendSystemChat(Component.translatable("graffiti.chat.restore.header", ack.entries().size())
+                    .withStyle(ChatFormatting.GOLD));
+            long now = System.currentTimeMillis();
+            for (GraffitiProtocol.DeletedEntry e : ack.entries()) {
+                String command = "/graffiti restore " + e.drawingId();
+                Component button = Component.translatable("graffiti.chat.restore.button")
+                        .withStyle(style -> style
+                                .withColor(ChatFormatting.GREEN)
+                                .withClickEvent(new net.minecraft.network.chat.ClickEvent.RunCommand(command))
+                                .withHoverEvent(new net.minecraft.network.chat.HoverEvent.ShowText(
+                                        Component.translatable("graffiti.chat.restore.button_hover", e.drawingId()))));
+                sendSystemChat(Component.translatable("graffiti.chat.restore.entry",
+                                e.drawingId(), e.authorName(), e.deletedByName(), formatAgo(now - e.deletedAtMs()),
+                                e.centerX(), e.centerY(), e.centerZ(), e.sizeX(), e.sizeY(), e.sizeZ())
+                        .withStyle(ChatFormatting.GRAY)
+                        .append(" ")
+                        .append(button));
+            }
+        });
+    }
+
+    /** «5 мин», «2 ч», «3 д» — сколько прошло с удаления. */
+    static Component formatAgo(long ms) {
+        long minutes = Math.max(0L, ms / 60000L);
+        if (minutes < 60) {
+            return Component.translatable("graffiti.chat.restore.ago_min", Math.max(1L, minutes));
+        }
+        long hours = minutes / 60;
+        if (hours < 48) {
+            return Component.translatable("graffiti.chat.restore.ago_hour", hours);
+        }
+        return Component.translatable("graffiti.chat.restore.ago_day", hours / 24);
+    }
+
+    @Override
+    public void onEditAck(int requestId, GraffitiProtocol.EditAck ack) {
+        // drawingId не привязываем: следом придёт DeletePush старой версии, и он не должен снять новую (pending).
+        // Pending снимется по seq, когда придёт UpdatePush с новыми слоями.
+        runOnClientThread(() -> {
+            pendingEditRequestIds.remove(requestId);
+            worldStore.markUploadAcked(requestId, -1L, ack.seq());
+        });
     }
 
     @Override
