@@ -207,10 +207,97 @@ class GraffitiProtocolTest {
     }
 
     @Test
+    void encodesWhitelistAndMirrorAndDecodesAcks() throws IOException {
+        byte[] wlReq = GraffitiProtocol.encodeWhitelist(31, GraffitiProtocol.ADMIN_ACTION_ADD, "Notch");
+        GraffitiProtocol.Frame wlFrame = GraffitiProtocol.decodeFrame(wlReq);
+        assertEquals(GraffitiProtocol.MSG_WHITELIST, wlFrame.type());
+        assertEquals(31, wlFrame.requestId());
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(wlFrame.payload()))) {
+            assertEquals(GraffitiProtocol.ADMIN_ACTION_ADD, in.readUnsignedByte());
+            int len = in.readUnsignedShort();
+            assertEquals("Notch", new String(in.readNBytes(len), StandardCharsets.UTF_8));
+            assertEquals(0, in.available());
+        }
+
+        UUID u1 = UUID.fromString("11111111-1111-1111-1111-111111111111");
+        UUID u2 = UUID.fromString("22222222-2222-2222-2222-222222222222");
+        ByteArrayOutputStream wlAckBytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(wlAckBytes)) {
+            out.writeByte(GraffitiProtocol.ADMIN_ACTION_LIST);
+            out.writeByte(1);
+            out.writeLong(u1.getMostSignificantBits());
+            out.writeLong(u1.getLeastSignificantBits());
+            writeUtf(out, "Alex");
+            out.writeInt(2);
+            out.writeShort(2);
+            out.writeLong(u1.getMostSignificantBits());
+            out.writeLong(u1.getLeastSignificantBits());
+            writeUtf(out, "Alex");
+            out.writeLong(u2.getMostSignificantBits());
+            out.writeLong(u2.getLeastSignificantBits());
+            writeUtf(out, "Steve");
+        }
+        GraffitiProtocol.WhitelistAck wlAck = GraffitiProtocol.decodeWhitelistAck(wlAckBytes.toByteArray());
+        assertEquals(GraffitiProtocol.ADMIN_ACTION_LIST, wlAck.action());
+        assertTrue(wlAck.changed());
+        assertEquals(u1, wlAck.targetUuid());
+        assertEquals("Alex", wlAck.targetName());
+        assertEquals(2L, wlAck.kickedClients());
+        assertEquals(2, wlAck.entries().size());
+        assertEquals("Steve", wlAck.entries().get(1).name());
+
+        byte[] mrReq = GraffitiProtocol.encodeMirror(
+                32,
+                GraffitiProtocol.ADMIN_ACTION_REMOVE,
+                false,
+                "pepeland",
+                List.of("play.pepeland.net", "mc.pepeland.net:25565"));
+        GraffitiProtocol.Frame mrFrame = GraffitiProtocol.decodeFrame(mrReq);
+        assertEquals(GraffitiProtocol.MSG_MIRROR, mrFrame.type());
+        assertEquals(32, mrFrame.requestId());
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(mrFrame.payload()))) {
+            assertEquals(GraffitiProtocol.ADMIN_ACTION_REMOVE, in.readUnsignedByte());
+            assertEquals(0, in.readUnsignedByte());
+            int srvLen = in.readUnsignedShort();
+            assertEquals("pepeland", new String(in.readNBytes(srvLen), StandardCharsets.UTF_8));
+            assertEquals(2, in.readUnsignedShort());
+            int a1Len = in.readUnsignedShort();
+            assertEquals("play.pepeland.net", new String(in.readNBytes(a1Len), StandardCharsets.UTF_8));
+            int a2Len = in.readUnsignedShort();
+            assertEquals("mc.pepeland.net:25565", new String(in.readNBytes(a2Len), StandardCharsets.UTF_8));
+            assertEquals(0, in.available());
+        }
+
+        ByteArrayOutputStream mrAckBytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(mrAckBytes)) {
+            out.writeByte(GraffitiProtocol.ADMIN_ACTION_REMOVE);
+            out.writeByte(1);
+            out.writeByte(0);
+            writeUtf(out, "pepeland");
+            out.writeShort(1);
+            writeUtf(out, "play.pepeland.net:25565");
+            out.writeInt(4);
+            out.writeShort(1);
+            writeUtf(out, "pepeland");
+            out.writeShort(1);
+            writeUtf(out, "mc.pepeland.net:25565");
+        }
+        GraffitiProtocol.MirrorAck mrAck = GraffitiProtocol.decodeMirrorAck(mrAckBytes.toByteArray());
+        assertEquals(GraffitiProtocol.ADMIN_ACTION_REMOVE, mrAck.action());
+        assertTrue(mrAck.changed());
+        assertFalse(mrAck.removeAll());
+        assertEquals("pepeland", mrAck.targetServer());
+        assertEquals(List.of("play.pepeland.net:25565"), mrAck.addresses());
+        assertEquals(4L, mrAck.affectedClients());
+        assertEquals(1, mrAck.servers().size());
+        assertEquals("mc.pepeland.net:25565", mrAck.servers().get(0).addresses().get(0));
+    }
+
+    @Test
     void rejectsTruncatedAndWrongVersionFrames() {
-        assertThrows(IOException.class, () -> GraffitiProtocol.decodeFrame(new byte[]{0, 2, 1}));
-        assertThrows(IOException.class, () -> GraffitiProtocol.decodeFrame(new byte[]{0, 1, 1, 0, 0, 0, 0, 1}));
-        assertThrows(IOException.class, () -> GraffitiProtocol.decodeFrame(new byte[]{0, 3, 1, 0, 0, 0, 0, 1}));
+        assertThrows(IOException.class, () -> GraffitiProtocol.decodeFrame(new byte[]{0, 3, 1}));
+        assertThrows(IOException.class, () -> GraffitiProtocol.decodeFrame(new byte[]{0, 2, 1, 0, 0, 0, 0, 1}));
+        assertThrows(IOException.class, () -> GraffitiProtocol.decodeFrame(new byte[]{0, 4, 1, 0, 0, 0, 0, 1}));
     }
 
     private static void writeUtf(DataOutputStream out, String s) throws IOException {

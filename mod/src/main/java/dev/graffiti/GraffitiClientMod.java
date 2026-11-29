@@ -29,7 +29,7 @@ public class GraffitiClientMod implements ClientModInitializer {
         String modVersion = FabricLoader.getInstance()
                 .getModContainer(MOD_ID)
                 .map(c -> c.getMetadata().getVersion().getFriendlyString())
-                .orElse("0.1.0");
+                .orElse("0.2.0");
 
         config = GraffitiConfig.loadOrCreate();
         worldStore = new GraffitiWorldStore();

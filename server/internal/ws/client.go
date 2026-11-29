@@ -63,6 +63,8 @@ type Client struct {
 	fingerprintRL *tokenBucket
 	subscribeRL   *tokenBucket
 	deleteRL      *tokenBucket
+	whitelistRL   *tokenBucket
+	mirrorRL      *tokenBucket
 
 	mu             sync.RWMutex
 	helloDone      bool
@@ -96,6 +98,8 @@ func newClient(hub *Hub, conn *websocket.Conn, remoteAddr string) *Client {
 		fingerprintRL: newTokenBucket(hub.cfg.FingerprintRatePerMin, hub.cfg.FingerprintBurst),
 		subscribeRL:   newTokenBucket(120, 20),
 		deleteRL:      newTokenBucket(60, 15),
+		whitelistRL:   newTokenBucket(30, 10),
+		mirrorRL:      newTokenBucket(60, 15),
 	}
 }
 
@@ -220,6 +224,10 @@ func (c *Client) handleFrame(ctx context.Context, frame protocol.Frame) {
 		c.handleCreate(ctx, frame)
 	case protocol.MsgDelete:
 		c.handleDelete(ctx, frame)
+	case protocol.MsgWhitelist:
+		c.handleWhitelist(ctx, frame)
+	case protocol.MsgMirror:
+		c.handleMirror(frame)
 	default:
 		c.sendError(frame.RequestID, protocol.ErrBadProtocol, fmt.Sprintf("unknown message type: %d", frame.Type))
 	}

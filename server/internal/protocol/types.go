@@ -4,7 +4,7 @@ import "graffiti-server/internal/storage"
 
 const (
 	// ProtocolVersion — текущая версия бинарного протокола клиент <-> сервер.
-	ProtocolVersion uint16 = 2
+	ProtocolVersion uint16 = 3
 
 	// HeaderSize — размер фиксированного заголовка фрейма (version u16 + type u8 + flags u8 + reqID u32).
 	HeaderSize = 8
@@ -30,6 +30,10 @@ const (
 	MsgDelete            uint8 = 16
 	MsgDeleteAck         uint8 = 17
 	MsgDeletePush        uint8 = 18
+	MsgWhitelist         uint8 = 19
+	MsgWhitelistAck      uint8 = 20
+	MsgMirror            uint8 = 21
+	MsgMirrorAck         uint8 = 22
 	MsgError             uint8 = 255
 )
 

@@ -76,6 +76,12 @@ public final class GraffitiWsClient {
 
         default void onDeletePush(long drawingId) {
         }
+
+        default void onWhitelistAck(int requestId, GraffitiProtocol.WhitelistAck ack) {
+        }
+
+        default void onMirrorAck(int requestId, GraffitiProtocol.MirrorAck ack) {
+        }
     }
 
     public enum ConnectionState {
@@ -372,6 +378,24 @@ public final class GraffitiWsClient {
         return sendBytesIfActive(frame) ? reqId : -1;
     }
 
+    public int sendWhitelist(int action, String targetName) {
+        if (!isAuthenticated()) {
+            return -1;
+        }
+        int reqId = nextReqId();
+        byte[] frame = GraffitiProtocol.encodeWhitelist(reqId, action, targetName);
+        return sendBytesIfActive(frame) ? reqId : -1;
+    }
+
+    public int sendMirror(int action, boolean removeAll, String serverName, List<String> addresses) {
+        if (!isAuthenticated()) {
+            return -1;
+        }
+        int reqId = nextReqId();
+        byte[] frame = GraffitiProtocol.encodeMirror(reqId, action, removeAll, serverName, addresses);
+        return sendBytesIfActive(frame) ? reqId : -1;
+    }
+
     private boolean sendBytesIfActive(byte[] data) {
         int gen;
         synchronized (lock) {
@@ -495,6 +519,14 @@ public final class GraffitiWsClient {
                 case GraffitiProtocol.MSG_DELETE_PUSH -> {
                     long drawingId = GraffitiProtocol.decodeDeletePush(frame.payload());
                     listener.onDeletePush(drawingId);
+                }
+                case GraffitiProtocol.MSG_WHITELIST_ACK -> {
+                    GraffitiProtocol.WhitelistAck ack = GraffitiProtocol.decodeWhitelistAck(frame.payload());
+                    listener.onWhitelistAck(frame.requestId(), ack);
+                }
+                case GraffitiProtocol.MSG_MIRROR_ACK -> {
+                    GraffitiProtocol.MirrorAck ack = GraffitiProtocol.decodeMirrorAck(frame.payload());
+                    listener.onMirrorAck(frame.requestId(), ack);
                 }
                 case GraffitiProtocol.MSG_PONG -> handlePong(gen, frame.payload());
                 case GraffitiProtocol.MSG_ERROR -> handleServerError(minecraft, gen, frame.requestId(), frame.payload());

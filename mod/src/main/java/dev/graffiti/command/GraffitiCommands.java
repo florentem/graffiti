@@ -1,5 +1,8 @@
 package dev.graffiti.command;
 
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.suggestion.Suggestions;
+import com.mojang.brigadier.suggestion.SuggestionsBuilder;
 import dev.graffiti.camera.FrozenCameraSnapshot;
 import dev.graffiti.canvas.CanvasDraft;
 import dev.graffiti.config.GraffitiConfig;
@@ -13,7 +16,15 @@ import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallba
 import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.minecraft.ChatFormatting;
+import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.network.chat.Component;
+
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Клиентские команды мода Graffiti (/graffiti status, context, select, selection, reconnect, reload).
@@ -69,6 +80,69 @@ public final class GraffitiCommands {
                                     }
                                     return 1;
                                 }))
+                        .then(ClientCommands.literal("whitelist")
+                                .then(ClientCommands.literal("add")
+                                        .then(ClientCommands.argument("player", StringArgumentType.word())
+                                                .suggests((ctx, builder) -> suggestWhitelistTargets(
+                                                        ctx.getSource(), worldContextManager, false, builder))
+                                                .executes(ctx -> executeWhitelist(
+                                                        ctx.getSource(),
+                                                        worldContextManager,
+                                                        GraffitiProtocol.ADMIN_ACTION_ADD,
+                                                        StringArgumentType.getString(ctx, "player")))))
+                                .then(ClientCommands.literal("remove")
+                                        .then(ClientCommands.argument("player", StringArgumentType.word())
+                                                .suggests((ctx, builder) -> suggestWhitelistTargets(
+                                                        ctx.getSource(), worldContextManager, true, builder))
+                                                .executes(ctx -> executeWhitelist(
+                                                        ctx.getSource(),
+                                                        worldContextManager,
+                                                        GraffitiProtocol.ADMIN_ACTION_REMOVE,
+                                                        StringArgumentType.getString(ctx, "player")))))
+                                .then(ClientCommands.literal("list")
+                                        .executes(ctx -> executeWhitelist(
+                                                ctx.getSource(),
+                                                worldContextManager,
+                                                GraffitiProtocol.ADMIN_ACTION_LIST,
+                                                ""))))
+                        .then(ClientCommands.literal("mirror")
+                                .then(ClientCommands.literal("add")
+                                        .then(ClientCommands.argument("server", StringArgumentType.word())
+                                                .suggests((ctx, builder) -> suggestMirrorServers(
+                                                        worldContextManager, builder))
+                                                .executes(ctx -> executeMirrorAdd(
+                                                        ctx.getSource(),
+                                                        worldContextManager,
+                                                        StringArgumentType.getString(ctx, "server"),
+                                                        ""))
+                                                .then(ClientCommands.argument("targets", StringArgumentType.greedyString())
+                                                        .suggests((ctx, builder) -> suggestMirrorTargets(
+                                                                worldContextManager,
+                                                                StringArgumentType.getString(ctx, "server"),
+                                                                false,
+                                                                builder))
+                                                        .executes(ctx -> executeMirrorAdd(
+                                                                ctx.getSource(),
+                                                                worldContextManager,
+                                                                StringArgumentType.getString(ctx, "server"),
+                                                                StringArgumentType.getString(ctx, "targets"))))))
+                                .then(ClientCommands.literal("remove")
+                                        .then(ClientCommands.argument("server", StringArgumentType.word())
+                                                .suggests((ctx, builder) -> suggestMirrorServers(
+                                                        worldContextManager, builder))
+                                                .then(ClientCommands.argument("targets", StringArgumentType.greedyString())
+                                                        .suggests((ctx, builder) -> suggestMirrorTargets(
+                                                                worldContextManager,
+                                                                StringArgumentType.getString(ctx, "server"),
+                                                                true,
+                                                                builder))
+                                                        .executes(ctx -> executeMirrorRemove(
+                                                                ctx.getSource(),
+                                                                worldContextManager,
+                                                                StringArgumentType.getString(ctx, "server"),
+                                                                StringArgumentType.getString(ctx, "targets"))))))
+                                .then(ClientCommands.literal("list")
+                                        .executes(ctx -> executeMirrorList(ctx.getSource(), worldContextManager))))
         ));
     }
 
@@ -254,6 +328,204 @@ public final class GraffitiCommands {
                             draft.totalPaintedTexels()).withStyle(ChatFormatting.AQUA)));
         }
         return 1;
+    }
+
+    private static int executeWhitelist(
+            FabricClientCommandSource source,
+            WorldContextManager manager,
+            int action,
+            String rawTarget) {
+        if (!checkAdminAccess(source, manager)) {
+            return 0;
+        }
+        String target = rawTarget == null ? "" : rawTarget.trim();
+        if (action != GraffitiProtocol.ADMIN_ACTION_LIST && target.isEmpty()) {
+            source.sendFeedback(Component.translatable("graffiti.cmd.whitelist.usage")
+                    .withStyle(ChatFormatting.RED));
+            return 0;
+        }
+        if (!manager.requestWhitelist(action, target)) {
+            source.sendFeedback(Component.translatable("graffiti.cmd.admin.send_failed")
+                    .withStyle(ChatFormatting.RED));
+            return 0;
+        }
+        return 1;
+    }
+
+    private static int executeMirrorAdd(
+            FabricClientCommandSource source,
+            WorldContextManager manager,
+            String rawServer,
+            String rawTargets) {
+        if (!checkAdminAccess(source, manager)) {
+            return 0;
+        }
+        List<String> addresses = splitWhitespaceTokens(rawTargets);
+        if (addresses.isEmpty()) {
+            String current = manager.getCurrentRawAddress();
+            if (current == null || current.isBlank()) {
+                source.sendFeedback(Component.translatable("graffiti.cmd.mirror.no_address_available")
+                        .withStyle(ChatFormatting.RED));
+                return 0;
+            }
+            addresses = List.of(current);
+        }
+        if (!manager.requestMirror(GraffitiProtocol.ADMIN_ACTION_ADD, false, rawServer.trim(), addresses)) {
+            source.sendFeedback(Component.translatable("graffiti.cmd.admin.send_failed")
+                    .withStyle(ChatFormatting.RED));
+            return 0;
+        }
+        return 1;
+    }
+
+    private static int executeMirrorRemove(
+            FabricClientCommandSource source,
+            WorldContextManager manager,
+            String rawServer,
+            String rawTargets) {
+        if (!checkAdminAccess(source, manager)) {
+            return 0;
+        }
+        List<String> tokens = splitWhitespaceTokens(rawTargets);
+        if (tokens.isEmpty()) {
+            source.sendFeedback(Component.translatable("graffiti.cmd.mirror.remove_usage")
+                    .withStyle(ChatFormatting.RED));
+            return 0;
+        }
+        boolean removeAll = tokens.size() == 1 && "all".equalsIgnoreCase(tokens.get(0));
+        if (!removeAll && tokens.stream().anyMatch(tok -> "all".equalsIgnoreCase(tok))) {
+            source.sendFeedback(Component.translatable("graffiti.cmd.mirror.all_must_be_alone")
+                    .withStyle(ChatFormatting.RED));
+            return 0;
+        }
+        List<String> addresses = removeAll ? List.of() : tokens;
+        if (!manager.requestMirror(GraffitiProtocol.ADMIN_ACTION_REMOVE, removeAll, rawServer.trim(), addresses)) {
+            source.sendFeedback(Component.translatable("graffiti.cmd.admin.send_failed")
+                    .withStyle(ChatFormatting.RED));
+            return 0;
+        }
+        return 1;
+    }
+
+    private static int executeMirrorList(
+            FabricClientCommandSource source,
+            WorldContextManager manager) {
+        if (!checkAdminAccess(source, manager)) {
+            return 0;
+        }
+        if (!manager.requestMirror(GraffitiProtocol.ADMIN_ACTION_LIST, false, "", List.of())) {
+            source.sendFeedback(Component.translatable("graffiti.cmd.admin.send_failed")
+                    .withStyle(ChatFormatting.RED));
+            return 0;
+        }
+        return 1;
+    }
+
+    private static boolean checkAdminAccess(FabricClientCommandSource source, WorldContextManager manager) {
+        Optional<Component> err = manager.checkAdminCommandAccess();
+        if (err.isPresent()) {
+            source.sendFeedback(err.get().copy().withStyle(ChatFormatting.RED));
+            return false;
+        }
+        return true;
+    }
+
+    private static CompletableFuture<Suggestions> suggestWhitelistTargets(
+            FabricClientCommandSource source,
+            WorldContextManager manager,
+            boolean includeKnownWhitelist,
+            SuggestionsBuilder builder) {
+        if (!manager.isAuthenticatedAdmin()) {
+            return Suggestions.empty();
+        }
+        Set<String> candidates = new LinkedHashSet<>();
+        for (String name : source.getOnlinePlayerNames()) {
+            if (name != null && !name.isBlank()) {
+                candidates.add(name);
+            }
+        }
+        if (includeKnownWhitelist) {
+            for (String name : manager.getKnownWhitelistNames()) {
+                addIfCaseInsensitiveAbsent(candidates, name);
+            }
+        }
+        return SharedSuggestionProvider.suggest(candidates, builder);
+    }
+
+    private static CompletableFuture<Suggestions> suggestMirrorServers(
+            WorldContextManager manager,
+            SuggestionsBuilder builder) {
+        if (!manager.isAuthenticatedAdmin()) {
+            return Suggestions.empty();
+        }
+        return SharedSuggestionProvider.suggest(manager.getKnownMirrorServerNames(), builder);
+    }
+
+    private static CompletableFuture<Suggestions> suggestMirrorTargets(
+            WorldContextManager manager,
+            String serverName,
+            boolean isRemove,
+            SuggestionsBuilder builder) {
+        if (!manager.isAuthenticatedAdmin()) {
+            return Suggestions.empty();
+        }
+        String remaining = builder.getRemaining();
+        int lastSpace = remaining.lastIndexOf(' ');
+        SuggestionsBuilder activeBuilder = lastSpace >= 0
+                ? builder.createOffset(builder.getStart() + lastSpace + 1)
+                : builder;
+
+        String prefix = lastSpace >= 0 ? remaining.substring(0, lastSpace) : "";
+        List<String> alreadyTyped = splitWhitespaceTokens(prefix);
+
+        Set<String> candidates = new LinkedHashSet<>();
+        if (isRemove && alreadyTyped.isEmpty()) {
+            candidates.add("all");
+        }
+        if (isRemove) {
+            for (String known : manager.getKnownMirrorAddresses(serverName)) {
+                addIfCaseInsensitiveAbsent(candidates, known);
+            }
+        }
+        String normAddr = manager.getCurrentNormalizedAddress();
+        if (normAddr != null && !normAddr.isBlank()) {
+            addIfCaseInsensitiveAbsent(candidates, normAddr);
+        }
+        String rawAddr = manager.getCurrentRawAddress();
+        if (rawAddr != null && !rawAddr.isBlank()) {
+            addIfCaseInsensitiveAbsent(candidates, rawAddr);
+        }
+
+        for (String typed : alreadyTyped) {
+            candidates.removeIf(c -> c.equalsIgnoreCase(typed));
+        }
+        return SharedSuggestionProvider.suggest(candidates, activeBuilder);
+    }
+
+    private static void addIfCaseInsensitiveAbsent(Set<String> target, String candidate) {
+        if (candidate == null || candidate.isBlank()) {
+            return;
+        }
+        for (String existing : target) {
+            if (existing.equalsIgnoreCase(candidate)) {
+                return;
+            }
+        }
+        target.add(candidate);
+    }
+
+    private static List<String> splitWhitespaceTokens(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return List.of();
+        }
+        String[] parts = raw.trim().split("\\s+");
+        List<String> out = new ArrayList<>(parts.length);
+        for (String part : parts) {
+            if (!part.isBlank()) {
+                out.add(part);
+            }
+        }
+        return out;
     }
 
     private static Component kv(String keyTranslationKey, String value, ChatFormatting valueColor) {

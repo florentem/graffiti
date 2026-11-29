@@ -49,9 +49,21 @@ class WorldContextManagerTest {
                 translationKey(WorldContextManager.formatPlayerError(7, "other limit")));
 
         assertEquals("graffiti.chat.error.invalid_payload", translationKey(WorldContextManager.formatPlayerError(8, "")));
+        assertEquals("graffiti.chat.error.invalid_username",
+                translationKey(WorldContextManager.formatPlayerError(8, "invalid Minecraft username")));
+        assertEquals("graffiti.chat.error.mirror_conflict",
+                translationKey(WorldContextManager.formatPlayerError(8, "address x is already bound to server \"y\"")));
+        assertEquals("graffiti.chat.error.invalid_mirror",
+                translationKey(WorldContextManager.formatPlayerError(8, "no mirror addresses specified")));
         assertEquals("graffiti.chat.error.internal", translationKey(WorldContextManager.formatPlayerError(9, "")));
         assertEquals("graffiti.chat.error.forbidden", translationKey(WorldContextManager.formatPlayerError(10, "")));
         assertEquals("graffiti.chat.error.not_found", translationKey(WorldContextManager.formatPlayerError(11, "")));
+        assertEquals("graffiti.chat.error.player_not_found_mojang",
+                translationKey(WorldContextManager.formatPlayerError(11, "player \"Notch\" not found in Mojang")));
+        assertEquals("graffiti.chat.error.player_not_in_whitelist",
+                translationKey(WorldContextManager.formatPlayerError(11, "player \"Steve\" not found in whitelist")));
+        assertEquals("graffiti.chat.error.mirror_server_not_found",
+                translationKey(WorldContextManager.formatPlayerError(11, "logical server \"pepeland\" not found")));
     }
 
     @Test
@@ -100,5 +112,23 @@ class WorldContextManagerTest {
         mgr.onServerError(104, 6, "too many subscribe requests (rate limit)");
         assertEquals(6, mgr.getLastServerErrorCode());
         assertTrue(mgr.snapshot().lastServerError().contains("[6]"));
+
+        // Admin ack callbacks update completion caches and clean up on disconnect.
+        java.util.UUID zero = new java.util.UUID(0L, 0L);
+        mgr.onWhitelistAck(201, new GraffitiProtocol.WhitelistAck(
+                GraffitiProtocol.ADMIN_ACTION_ADD, true, zero, "Steve", 0L, List.of()));
+        assertEquals(List.of("Steve"), mgr.getKnownWhitelistNames());
+        mgr.onWhitelistAck(202, new GraffitiProtocol.WhitelistAck(
+                GraffitiProtocol.ADMIN_ACTION_REMOVE, true, zero, "steve", 1L, List.of()));
+        assertEquals(List.of(), mgr.getKnownWhitelistNames());
+
+        mgr.onMirrorAck(203, new GraffitiProtocol.MirrorAck(
+                GraffitiProtocol.ADMIN_ACTION_LIST, false, false, "", List.of(), 0L,
+                List.of(new GraffitiProtocol.MirrorServer("main", List.of("play.example.com:25565")))));
+        assertEquals(List.of("main"), mgr.getKnownMirrorServerNames());
+        assertEquals(List.of("play.example.com:25565"), mgr.getKnownMirrorAddresses("MAIN"));
+
+        mgr.onDisconnected("closed");
+        assertEquals(List.of(), mgr.getKnownMirrorServerNames());
     }
 }

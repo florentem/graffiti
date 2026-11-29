@@ -22,7 +22,7 @@ import java.util.zip.Inflater;
  * Формат заголовка: version(u16=2) | msgType(u8) | flags(u8=0) | requestId(u32).
  */
 public final class GraffitiProtocol {
-    public static final int PROTOCOL_VERSION = 2;
+    public static final int PROTOCOL_VERSION = 3;
     public static final int HEADER_SIZE = 8;
 
     public static final int MSG_HELLO = 1;
@@ -43,7 +43,15 @@ public final class GraffitiProtocol {
     public static final int MSG_DELETE = 16;
     public static final int MSG_DELETE_ACK = 17;
     public static final int MSG_DELETE_PUSH = 18;
+    public static final int MSG_WHITELIST = 19;
+    public static final int MSG_WHITELIST_ACK = 20;
+    public static final int MSG_MIRROR = 21;
+    public static final int MSG_MIRROR_ACK = 22;
     public static final int MSG_ERROR = 255;
+
+    public static final int ADMIN_ACTION_ADD = 0;
+    public static final int ADMIN_ACTION_REMOVE = 1;
+    public static final int ADMIN_ACTION_LIST = 2;
 
     public static final int AUTH_MODE_MOJANG = 0;
     public static final int AUTH_MODE_TOKEN = 1;
@@ -124,6 +132,31 @@ public final class GraffitiProtocol {
     public record SnapshotBatch(int batchIndex, int batchTotal, List<WireLayer> layers) {
     }
 
+    public record WhitelistEntry(UUID uuid, String name) {
+    }
+
+    public record WhitelistAck(
+            int action,
+            boolean changed,
+            UUID targetUuid,
+            String targetName,
+            long kickedClients,
+            List<WhitelistEntry> entries) {
+    }
+
+    public record MirrorServer(String name, List<String> addresses) {
+    }
+
+    public record MirrorAck(
+            int action,
+            boolean changed,
+            boolean removeAll,
+            String targetServer,
+            List<String> addresses,
+            long affectedClients,
+            List<MirrorServer> servers) {
+    }
+
     public static byte[] encodeHello(int requestId, String clientModVersion) {
         return frame(MSG_HELLO, requestId, out -> writeString(out, clientModVersion));
     }
@@ -201,6 +234,30 @@ public final class GraffitiProtocol {
 
     public static byte[] encodeDelete(int requestId, long drawingId) {
         return frame(MSG_DELETE, requestId, out -> out.writeLong(drawingId));
+    }
+
+    public static byte[] encodeWhitelist(int requestId, int action, String targetName) {
+        validateAdminAction(action);
+        return frame(MSG_WHITELIST, requestId, out -> {
+            out.writeByte(action);
+            writeString(out, targetName == null ? "" : targetName);
+        });
+    }
+
+    public static byte[] encodeMirror(
+            int requestId,
+            int action,
+            boolean removeAll,
+            String serverName,
+            List<String> addresses) {
+        validateAdminAction(action);
+        List<String> safeAddrs = addresses == null ? List.of() : addresses;
+        return frame(MSG_MIRROR, requestId, out -> {
+            out.writeByte(action);
+            out.writeByte(removeAll ? 1 : 0);
+            writeString(out, serverName == null ? "" : serverName);
+            writeStringList(out, safeAddrs);
+        });
     }
 
     public static byte[] encodeCreate(int requestId, List<CreateLayer> layers) {
@@ -446,6 +503,58 @@ public final class GraffitiProtocol {
         return readSingleDrawingId(payload);
     }
 
+    public static WhitelistAck decodeWhitelistAck(byte[] payload) throws IOException {
+        DataInputStream in = stream(payload);
+        int action = in.readUnsignedByte();
+        validateAdminAction(action);
+        boolean changed = in.readUnsignedByte() != 0;
+        UUID targetUuid = readUuid(in);
+        String targetName = readString(in);
+        long kickedClients = Integer.toUnsignedLong(in.readInt());
+        int count = in.readUnsignedShort();
+        if (count > 10000) {
+            throw new IOException("Whitelist entry count exceeds limit: " + count);
+        }
+        List<WhitelistEntry> entries = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            UUID uuid = readUuid(in);
+            String name = readString(in);
+            entries.add(new WhitelistEntry(uuid, name));
+        }
+        ensureExhausted(in);
+        return new WhitelistAck(action, changed, targetUuid, targetName, kickedClients, List.copyOf(entries));
+    }
+
+    public static MirrorAck decodeMirrorAck(byte[] payload) throws IOException {
+        DataInputStream in = stream(payload);
+        int action = in.readUnsignedByte();
+        validateAdminAction(action);
+        boolean changed = in.readUnsignedByte() != 0;
+        boolean removeAll = in.readUnsignedByte() != 0;
+        String targetServer = readString(in);
+        List<String> addresses = readStringList(in, 64);
+        long affectedClients = Integer.toUnsignedLong(in.readInt());
+        int serverCount = in.readUnsignedShort();
+        if (serverCount > 1024) {
+            throw new IOException("Mirror server count exceeds limit: " + serverCount);
+        }
+        List<MirrorServer> servers = new ArrayList<>(serverCount);
+        for (int i = 0; i < serverCount; i++) {
+            String name = readString(in);
+            List<String> srvAddrs = readStringList(in, 64);
+            servers.add(new MirrorServer(name, List.copyOf(srvAddrs)));
+        }
+        ensureExhausted(in);
+        return new MirrorAck(
+                action,
+                changed,
+                removeAll,
+                targetServer,
+                List.copyOf(addresses),
+                affectedClients,
+                List.copyOf(servers));
+    }
+
     private static long readSingleDrawingId(byte[] payload) throws IOException {
         try (DataInputStream in = stream(payload)) {
             long drawingId = in.readLong();
@@ -580,5 +689,33 @@ public final class GraffitiProtocol {
         if (in.available() != 0) {
             throw new IOException("Trailing bytes at end of payload: " + in.available());
         }
+    }
+
+    private static void validateAdminAction(int action) {
+        if (action < ADMIN_ACTION_ADD || action > ADMIN_ACTION_LIST) {
+            throw new IllegalArgumentException("Unsupported admin action: " + action);
+        }
+    }
+
+    private static void writeStringList(DataOutputStream out, List<String> items) throws IOException {
+        if (items.size() > 65535) {
+            throw new IllegalArgumentException("String list exceeds 65535 elements");
+        }
+        out.writeShort(items.size());
+        for (String item : items) {
+            writeString(out, item);
+        }
+    }
+
+    private static List<String> readStringList(DataInputStream in, int maxCount) throws IOException {
+        int count = in.readUnsignedShort();
+        if (count > maxCount) {
+            throw new IOException("String list count exceeds limit: " + count);
+        }
+        List<String> out = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            out.add(readString(in));
+        }
+        return out;
     }
 }

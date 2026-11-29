@@ -32,9 +32,14 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -140,6 +145,9 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
     private volatile String lastServerErrorRawMessage = "";
     private volatile boolean adminRole = false;
     private ChunkPos lastSubscribedCenter;
+    private final Set<Integer> pendingAdminRequestIds = Collections.synchronizedSet(new HashSet<>());
+    private final Set<String> knownWhitelistNames = Collections.synchronizedSet(new LinkedHashSet<>());
+    private final Map<String, List<String>> knownMirrors = Collections.synchronizedMap(new LinkedHashMap<>());
 
     public WorldContextManager(GraffitiConfig config, String clientModVersion, GraffitiWorldStore worldStore) {
         this.config = Objects.requireNonNull(config, "config");
@@ -156,12 +164,101 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         return syncEnabled;
     }
 
+    public boolean isAuthenticatedAdmin() {
+        return syncEnabled && wsClient.isAuthenticated() && (adminRole || wsClient.isAdmin());
+    }
+
     public boolean isOnlineAdmin() {
-        return syncEnabled && wsClient.isAuthenticated() && (adminRole || wsClient.isAdmin()) && latestContextAck != null;
+        return isAuthenticatedAdmin() && latestContextAck != null;
     }
 
     public boolean canManageLayers() {
         return !syncEnabled || isOnlineAdmin();
+    }
+
+    public Optional<Component> checkAdminCommandAccess() {
+        if (!syncEnabled) {
+            return Optional.of(Component.translatable("graffiti.cmd.admin.sync_disabled", disabledReason));
+        }
+        if (!wsClient.isAuthenticated()) {
+            return Optional.of(Component.translatable("graffiti.cmd.admin.not_connected"));
+        }
+        if (!isAuthenticatedAdmin()) {
+            return Optional.of(Component.translatable("graffiti.chat.error.forbidden"));
+        }
+        return Optional.empty();
+    }
+
+    public boolean requestWhitelist(int action, String targetName) {
+        if (!isAuthenticatedAdmin()) {
+            return false;
+        }
+        int reqId = wsClient.sendWhitelist(action, targetName);
+        if (reqId <= 0) {
+            return false;
+        }
+        pendingAdminRequestIds.add(reqId);
+        return true;
+    }
+
+    public boolean requestMirror(int action, boolean removeAll, String serverName, List<String> addresses) {
+        if (!isAuthenticatedAdmin()) {
+            return false;
+        }
+        int reqId = wsClient.sendMirror(action, removeAll, serverName, addresses);
+        if (reqId <= 0) {
+            return false;
+        }
+        pendingAdminRequestIds.add(reqId);
+        return true;
+    }
+
+    public String getCurrentRawAddress() {
+        return rawAddress == null ? "" : rawAddress;
+    }
+
+    public String getCurrentNormalizedAddress() {
+        return ServerAddressUtil.normalizeForDisplay(rawAddress);
+    }
+
+    public List<String> getKnownWhitelistNames() {
+        synchronized (knownWhitelistNames) {
+            List<String> out = new ArrayList<>(knownWhitelistNames);
+            out.sort(String.CASE_INSENSITIVE_ORDER);
+            return out;
+        }
+    }
+
+    public List<String> getKnownMirrorServerNames() {
+        Set<String> names = new LinkedHashSet<>();
+        synchronized (knownMirrors) {
+            names.addAll(knownMirrors.keySet());
+        }
+        GraffitiProtocol.ContextAck ack = latestContextAck;
+        if (ack != null && ack.serverName() != null && !ack.serverName().isBlank()) {
+            names.add(ack.serverName());
+        }
+        List<String> out = new ArrayList<>(names);
+        out.sort(String.CASE_INSENSITIVE_ORDER);
+        return out;
+    }
+
+    public List<String> getKnownMirrorAddresses(String serverName) {
+        if (serverName == null || serverName.isBlank()) {
+            return List.of();
+        }
+        synchronized (knownMirrors) {
+            List<String> exact = knownMirrors.get(serverName);
+            if (exact != null) {
+                return List.copyOf(exact);
+            }
+            for (Map.Entry<String, List<String>> entry : knownMirrors.entrySet()) {
+                if (entry.getKey().equalsIgnoreCase(serverName)) {
+                    return List.copyOf(entry.getValue());
+                }
+            }
+            return List.of();
+        }
     }
 
     public String getLocalAuthorName(Minecraft client) {
@@ -821,6 +918,9 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         lastServerErrorCode = 0;
         lastServerErrorRawMessage = "";
         lastSubscribedCenter = null;
+        pendingAdminRequestIds.clear();
+        knownWhitelistNames.clear();
+        knownMirrors.clear();
         worldStore.clearAll();
         triggerRenderResetHooks();
     }
@@ -902,6 +1002,20 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                 worldStore.removePendingUpload(requestId);
             }
             String safeMsg = message == null ? "" : message;
+            boolean isAdminRequest = requestId > 0 && pendingAdminRequestIds.remove(requestId);
+
+            if (code == 4 && latestContextAck != null) {
+                latestContextAck = null;
+                lastSubscribedCenter = null;
+                worldStore.clearAll();
+                triggerRenderResetHooks();
+            }
+
+            if (isAdminRequest) {
+                sendSystemChat(formatPlayerError(code, safeMsg).withStyle(ChatFormatting.RED));
+                return;
+            }
+
             lastServerError = "[" + code + "] " + safeMsg;
             lastServerErrorCode = code;
             lastServerErrorRawMessage = safeMsg;
@@ -933,10 +1047,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             }
             explicitReconnectPending = false;
 
-            Minecraft mc = Minecraft.getInstance();
-            if (mc != null && mc.player != null) {
-                mc.player.sendSystemMessage(formatPlayerError(code, safeMsg).withStyle(ChatFormatting.RED));
-            }
+            sendSystemChat(formatPlayerError(code, safeMsg).withStyle(ChatFormatting.RED));
         });
     }
 
@@ -961,10 +1072,34 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                 }
                 yield Component.translatable("graffiti.chat.error.limit_exceeded");
             }
-            case 8 -> Component.translatable("graffiti.chat.error.invalid_payload");
+            case 8 -> {
+                String lower = msg.toLowerCase(Locale.ROOT);
+                if (lower.contains("username")) {
+                    yield Component.translatable("graffiti.chat.error.invalid_username");
+                }
+                if (lower.contains("already bound")) {
+                    yield Component.translatable("graffiti.chat.error.mirror_conflict");
+                }
+                if (lower.contains("mirror") || lower.contains("address") || lower.contains("server")) {
+                    yield Component.translatable("graffiti.chat.error.invalid_mirror");
+                }
+                yield Component.translatable("graffiti.chat.error.invalid_payload");
+            }
             case 9 -> Component.translatable("graffiti.chat.error.internal");
             case 10 -> Component.translatable("graffiti.chat.error.forbidden");
-            case 11 -> Component.translatable("graffiti.chat.error.not_found");
+            case 11 -> {
+                String lower = msg.toLowerCase(Locale.ROOT);
+                if (lower.contains("mojang")) {
+                    yield Component.translatable("graffiti.chat.error.player_not_found_mojang");
+                }
+                if (lower.contains("whitelist")) {
+                    yield Component.translatable("graffiti.chat.error.player_not_in_whitelist");
+                }
+                if (lower.contains("logical server") || lower.contains("mirror")) {
+                    yield Component.translatable("graffiti.chat.error.mirror_server_not_found");
+                }
+                yield Component.translatable("graffiti.chat.error.not_found");
+            }
             default -> Component.translatable("graffiti.chat.error.generic", msg);
         };
     }
@@ -975,6 +1110,9 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             latestContextAck = null;
             lastSubscribedCenter = null;
             adminRole = false;
+            pendingAdminRequestIds.clear();
+            knownWhitelistNames.clear();
+            knownMirrors.clear();
             worldStore.clearServerAndPending();
             if (syncEnabled && activeLevel != null && wsClient.isAutoReconnectEligible()) {
                 scheduleNextReconnect(System.currentTimeMillis());
@@ -1005,5 +1143,151 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
     @Override
     public void onDeletePush(long drawingId) {
         runOnClientThread(() -> worldStore.removeServerDrawing(drawingId));
+    }
+
+    @Override
+    public void onWhitelistAck(int requestId, GraffitiProtocol.WhitelistAck ack) {
+        runOnClientThread(() -> {
+            pendingAdminRequestIds.remove(requestId);
+            switch (ack.action()) {
+                case GraffitiProtocol.ADMIN_ACTION_ADD -> {
+                    upsertKnownWhitelistName(ack.targetName());
+                    String key = ack.changed()
+                            ? "graffiti.chat.whitelist.added"
+                            : "graffiti.chat.whitelist.already_present";
+                    ChatFormatting color = ack.changed() ? ChatFormatting.GREEN : ChatFormatting.YELLOW;
+                    sendSystemChat(Component.translatable(key, ack.targetName()).withStyle(color));
+                }
+                case GraffitiProtocol.ADMIN_ACTION_REMOVE -> {
+                    removeKnownWhitelistName(ack.targetName());
+                    Component msg = ack.kickedClients() > 0
+                            ? Component.translatable("graffiti.chat.whitelist.removed_kicked",
+                            ack.targetName(), ack.kickedClients())
+                            : Component.translatable("graffiti.chat.whitelist.removed", ack.targetName());
+                    sendSystemChat(msg.copy().withStyle(ChatFormatting.YELLOW));
+                }
+                case GraffitiProtocol.ADMIN_ACTION_LIST -> {
+                    List<String> names = new ArrayList<>(ack.entries().size());
+                    for (GraffitiProtocol.WhitelistEntry entry : ack.entries()) {
+                        if (entry.name() != null && !entry.name().isBlank()) {
+                            names.add(entry.name());
+                        }
+                    }
+                    names.sort(String.CASE_INSENSITIVE_ORDER);
+                    synchronized (knownWhitelistNames) {
+                        knownWhitelistNames.clear();
+                        knownWhitelistNames.addAll(names);
+                    }
+                    sendSystemChat(Component.translatable("graffiti.chat.whitelist.list_header", names.size())
+                            .withStyle(ChatFormatting.AQUA));
+                    if (names.isEmpty()) {
+                        sendSystemChat(Component.translatable("graffiti.chat.whitelist.list_empty")
+                                .withStyle(ChatFormatting.GRAY));
+                    } else {
+                        sendSystemChat(Component.literal(String.join(", ", names)).withStyle(ChatFormatting.WHITE));
+                    }
+                }
+                default -> {
+                }
+            }
+        });
+    }
+
+    @Override
+    public void onMirrorAck(int requestId, GraffitiProtocol.MirrorAck ack) {
+        runOnClientThread(() -> {
+            pendingAdminRequestIds.remove(requestId);
+            synchronized (knownMirrors) {
+                knownMirrors.clear();
+                for (GraffitiProtocol.MirrorServer srv : ack.servers()) {
+                    knownMirrors.put(srv.name(), srv.addresses());
+                }
+            }
+
+            if (ack.action() == GraffitiProtocol.ADMIN_ACTION_ADD
+                    && ack.changed()
+                    && syncEnabled
+                    && activeLevel != null
+                    && wsClient.isAuthenticated()
+                    && latestContextAck == null) {
+                lastServerError = "";
+                lastServerErrorCode = 0;
+                lastServerErrorRawMessage = "";
+                worldContextPending = true;
+                worldContextReadyAtMs = System.currentTimeMillis();
+            }
+
+            switch (ack.action()) {
+                case GraffitiProtocol.ADMIN_ACTION_ADD -> {
+                    if (ack.changed()) {
+                        sendSystemChat(Component.translatable("graffiti.chat.mirror.added",
+                                ack.targetServer(), String.join(", ", ack.addresses()))
+                                .withStyle(ChatFormatting.GREEN));
+                    } else {
+                        sendSystemChat(Component.translatable("graffiti.chat.mirror.already_present",
+                                ack.targetServer())
+                                .withStyle(ChatFormatting.YELLOW));
+                    }
+                }
+                case GraffitiProtocol.ADMIN_ACTION_REMOVE -> {
+                    if (!ack.changed()) {
+                        sendSystemChat(Component.translatable("graffiti.chat.mirror.none_removed",
+                                ack.targetServer())
+                                .withStyle(ChatFormatting.YELLOW));
+                    } else {
+                        String joined = String.join(", ", ack.addresses());
+                        Component msg = ack.affectedClients() > 0
+                                ? Component.translatable("graffiti.chat.mirror.removed_invalidated",
+                                ack.targetServer(), joined, ack.affectedClients())
+                                : Component.translatable("graffiti.chat.mirror.removed",
+                                ack.targetServer(), joined);
+                        sendSystemChat(msg.copy().withStyle(ChatFormatting.YELLOW));
+                    }
+                }
+                case GraffitiProtocol.ADMIN_ACTION_LIST -> {
+                    sendSystemChat(Component.translatable("graffiti.chat.mirror.list_header", ack.servers().size())
+                            .withStyle(ChatFormatting.AQUA));
+                    if (ack.servers().isEmpty()) {
+                        sendSystemChat(Component.translatable("graffiti.chat.mirror.list_empty")
+                                .withStyle(ChatFormatting.GRAY));
+                    } else {
+                        for (GraffitiProtocol.MirrorServer srv : ack.servers()) {
+                            sendSystemChat(Component.literal(" - " + srv.name() + ": ")
+                                    .withStyle(ChatFormatting.GREEN)
+                                    .append(Component.literal(String.join(", ", srv.addresses()))
+                                            .withStyle(ChatFormatting.WHITE)));
+                        }
+                    }
+                }
+                default -> {
+                }
+            }
+        });
+    }
+
+    private void upsertKnownWhitelistName(String name) {
+        if (name == null || name.isBlank()) {
+            return;
+        }
+        synchronized (knownWhitelistNames) {
+            knownWhitelistNames.removeIf(existing -> existing.equalsIgnoreCase(name));
+            knownWhitelistNames.add(name);
+        }
+    }
+
+    private void removeKnownWhitelistName(String name) {
+        if (name == null || name.isBlank()) {
+            return;
+        }
+        synchronized (knownWhitelistNames) {
+            knownWhitelistNames.removeIf(existing -> existing.equalsIgnoreCase(name));
+        }
+    }
+
+    private static void sendSystemChat(Component component) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc != null && mc.player != null) {
+            mc.player.sendSystemMessage(component);
+        }
     }
 }
