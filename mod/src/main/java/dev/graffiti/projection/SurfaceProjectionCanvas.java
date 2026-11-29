@@ -250,13 +250,14 @@ public final class SurfaceProjectionCanvas {
 
     /**
      * Проецирует мазок кисти (или ластика) из экранных координат GUI в реальном времени
-     * непосредственно на видимые 3D-квады моделей блоков.
+     * непосредственно на видимые 3D-квады моделей блоков. Тексели вне рамки clip не закрашиваются.
      */
     public synchronized void applyScreenBrushStroke(
             Minecraft client,
             ClientLevel level,
             FrozenCameraSnapshot snapshot,
             FrozenCameraSnapshot.NormalizedWindow zoom,
+            FrozenCameraSnapshot.NormalizedWindow clip,
             double mx0,
             double my0,
             double mx1,
@@ -266,7 +267,8 @@ public final class SurfaceProjectionCanvas {
             float radiusGuiPx,
             GraffitiCanvas.BrushShape shape,
             int mapArtArgb) {
-        if (client == null || level == null || snapshot == null || zoom == null || guiWidth <= 0 || guiHeight <= 0) {
+        if (client == null || level == null || snapshot == null || zoom == null || clip == null
+                || guiWidth <= 0 || guiHeight <= 0) {
             return;
         }
         if (!strokeInProgress) {
@@ -277,7 +279,8 @@ public final class SurfaceProjectionCanvas {
                     "Color is outside the survival map-art palette: " + ColorUtils.toHexRgb(mapArtArgb));
         }
 
-        FrozenCameraSnapshot.NormalizedWindow zb = zoom.boundsOnZoomedScreen();
+        // zoom — что сейчас развёрнуто на экран (с учётом пользовательского зума), clip — выделенная рабочая рамка.
+        FrozenCameraSnapshot.NormalizedWindow zb = clip.boundsOnScreen(zoom);
         double zx1 = zb.left() * guiWidth;
         double zy1 = zb.top() * guiHeight;
         double zx2 = zb.right() * guiWidth;

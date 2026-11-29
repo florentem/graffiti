@@ -1,6 +1,7 @@
 package dev.graffiti.ui;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import dev.graffiti.camera.CameraFreezeController;
 import dev.graffiti.camera.FrozenCameraSnapshot;
 import dev.graffiti.canvas.BrushTool;
 import dev.graffiti.canvas.CanvasDraft;
@@ -44,7 +45,8 @@ public final class GraffitiDrawingScreen extends Screen {
         CANVAS_STROKE,
         CANVAS_LINE,
         SLIDER_SIZE,
-        PANEL_MOVE
+        PANEL_MOVE,
+        VIEW_PAN
     }
 
     private enum PanelTab {
@@ -123,6 +125,13 @@ public final class GraffitiDrawingScreen extends Screen {
     private long lastDragHandleClickMs = 0L;
     private boolean submittedOrSaved = false;
 
+    /** Максимальное приближение относительно исходного вида рамки. */
+    private static final double MAX_VIEW_ZOOM = 24.0;
+    private static final double VIEW_ZOOM_STEP = 1.25;
+
+    // Пользовательский зум/панорама: окно исходного экрана, развёрнутое на весь экран.
+    private FrozenCameraSnapshot.NormalizedWindow viewWindow;
+
     private int zoomX1;
     private int zoomY1;
     private int zoomX2;
@@ -174,6 +183,7 @@ public final class GraffitiDrawingScreen extends Screen {
         this.surfaceCanvas = new SurfaceProjectionCanvas(
                 config.getTexelResolution(),
                 config.getMaxRaycastDistance());
+        this.viewWindow = selection.window();
     }
 
     @Override
@@ -185,6 +195,7 @@ public final class GraffitiDrawingScreen extends Screen {
             customPanelYRatio = config.getPanelPosY();
         }
         updateSystemCursorVisibility(false);
+        CameraFreezeController.setZoomWindow(viewWindow);
         worldStore.setActiveLiveCanvas(surfaceCanvas);
         worldStore.setPreviewTarget(selectedPreviewTarget);
         refreshZoneState();
@@ -205,7 +216,7 @@ public final class GraffitiDrawingScreen extends Screen {
     public void extractRenderState(GuiGraphicsExtractor gui, int mouseX, int mouseY, float partialTick) {
         refreshZoneState();
         recomputeLayout();
-        boolean movingPanel = dragTarget == UiDragTarget.PANEL_MOVE;
+        boolean movingPanel = dragTarget == UiDragTarget.PANEL_MOVE || dragTarget == UiDragTarget.VIEW_PAN;
         boolean overPanel = panelsVisible && (sidePanelRect.contains(mouseX, mouseY) || panelsToggleRect.contains(mouseX, mouseY));
         boolean drawingActive = dragTarget == UiDragTarget.CANVAS_STROKE || dragTarget == UiDragTarget.CANVAS_LINE;
         updateSystemCursorVisibility(!movingPanel && (drawingActive || (isInsideZoom(mouseX, mouseY) && !overPanel)));
@@ -249,6 +260,15 @@ public final class GraffitiDrawingScreen extends Screen {
             return false;
         }
 
+        if (event.button() == InputConstants.MOUSE_BUTTON_MIDDLE) {
+            if (dragTarget == UiDragTarget.NONE && !isOverPanel(mx, my)) {
+                dragTarget = UiDragTarget.VIEW_PAN;
+                lastMouseX = mx;
+                lastMouseY = my;
+            }
+            return true;
+        }
+
         if (event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
             return false;
         }
@@ -289,6 +309,7 @@ public final class GraffitiDrawingScreen extends Screen {
                     minecraft,
                     minecraft.level,
                     selection.cameraSnapshot(),
+                    view(),
                     selection.window(),
                     mx, my, mx, my,
                     width, height,
@@ -301,6 +322,15 @@ public final class GraffitiDrawingScreen extends Screen {
 
     @Override
     public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
+        if (event.button() == InputConstants.MOUSE_BUTTON_MIDDLE && dragTarget == UiDragTarget.VIEW_PAN) {
+            if (width > 0 && height > 0) {
+                setView(FrozenCameraSnapshot.panView(viewWindow,
+                        (event.x() - lastMouseX) / width, (event.y() - lastMouseY) / height, selection.window()));
+            }
+            lastMouseX = event.x();
+            lastMouseY = event.y();
+            return true;
+        }
         if (event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
             return super.mouseDragged(event, dx, dy);
         }
@@ -331,6 +361,7 @@ public final class GraffitiDrawingScreen extends Screen {
                             minecraft,
                             minecraft.level,
                             selection.cameraSnapshot(),
+                            view(),
                             selection.window(),
                             lineOriginX, lineOriginY, cx, cy,
                             width, height,
@@ -351,6 +382,7 @@ public final class GraffitiDrawingScreen extends Screen {
                         minecraft,
                         minecraft.level,
                         selection.cameraSnapshot(),
+                        view(),
                         selection.window(),
                         lastMouseX, lastMouseY, cx, cy,
                         width, height,
@@ -367,6 +399,10 @@ public final class GraffitiDrawingScreen extends Screen {
 
     @Override
     public boolean mouseReleased(MouseButtonEvent event) {
+        if (event.button() == InputConstants.MOUSE_BUTTON_MIDDLE && dragTarget == UiDragTarget.VIEW_PAN) {
+            dragTarget = UiDragTarget.NONE;
+            return true;
+        }
         if (event.button() == InputConstants.MOUSE_BUTTON_LEFT && dragTarget != UiDragTarget.NONE) {
             if (dragTarget == UiDragTarget.PANEL_MOVE) {
                 hasCustomPanelPos = true;
@@ -387,6 +423,7 @@ public final class GraffitiDrawingScreen extends Screen {
                                 minecraft,
                                 minecraft.level,
                                 selection.cameraSnapshot(),
+                                view(),
                                 selection.window(),
                                 lineOriginX, lineOriginY, cx, cy,
                                 width, height,
@@ -405,6 +442,7 @@ public final class GraffitiDrawingScreen extends Screen {
                                 minecraft,
                                 minecraft.level,
                                 selection.cameraSnapshot(),
+                                view(),
                                 selection.window(),
                                 lastMouseX, lastMouseY, cx, cy,
                                 width, height,
@@ -433,6 +471,18 @@ public final class GraffitiDrawingScreen extends Screen {
             int maxOffset = Math.max(0, zoneDrawingsDesc.size() - VISIBLE_LAYER_ROWS);
             int delta = scrollY > 0 ? -1 : 1;
             layerScrollOffset = Math.max(0, Math.min(maxOffset, layerScrollOffset + delta));
+            return true;
+        }
+        // Зум не меняется посреди мазка: экранные координаты штриха привязаны к текущему виду.
+        if (minecraft != null && minecraft.hasControlDown() && !isOverPanel(mouseX, mouseY) && width > 0 && height > 0) {
+            if (dragTarget != UiDragTarget.NONE) {
+                return true;
+            }
+            double base = selection.window().zoomNormScale();
+            setView(FrozenCameraSnapshot.zoomView(viewWindow,
+                    scrollY > 0 ? 1.0 / VIEW_ZOOM_STEP : VIEW_ZOOM_STEP,
+                    mouseX / width, mouseY / height,
+                    base / MAX_VIEW_ZOOM, base, selection.window()));
             return true;
         }
         if (hasShiftDownPublic()) {
@@ -703,7 +753,7 @@ public final class GraffitiDrawingScreen extends Screen {
         }
         double normX = Math.max(0.0, Math.min(1.0, mx / width));
         double normY = Math.max(0.0, Math.min(1.0, my / height));
-        Vec3 dir = selection.cameraSnapshot().screenRay(normX, normY, selection.window());
+        Vec3 dir = selection.cameraSnapshot().screenRay(normX, normY, view());
 
         Integer painted = isReadOnlyPreview() ? null : surfaceCanvas.samplePaintedColorAlongRay(
                 minecraft, minecraft.level, selection.cameraSnapshot().position(), dir);
@@ -1183,7 +1233,7 @@ public final class GraffitiDrawingScreen extends Screen {
         if (minecraft == null || minecraft.level == null || width <= 0 || height <= 0) {
             return false;
         }
-        Vec3 dir = selection.cameraSnapshot().screenRay(mx / (double) width, my / (double) height, selection.window());
+        Vec3 dir = selection.cameraSnapshot().screenRay(mx / (double) width, my / (double) height, view());
         return ModelRaycaster.raycastVisibleTexel(
                 minecraft, minecraft.level, selection.cameraSnapshot().position(), dir, config.getMaxRaycastDistance()) != null;
     }
@@ -1336,17 +1386,22 @@ public final class GraffitiDrawingScreen extends Screen {
     }
 
     private void recomputeLayout() {
-        FrozenCameraSnapshot.NormalizedWindow zb = selection.window().boundsOnZoomedScreen();
+        // Рабочая рамка на экране с учётом зума/панорамы (может выходить за край экрана).
+        FrozenCameraSnapshot.NormalizedWindow zb = selection.window().boundsOnScreen(viewWindow);
         zoomX1 = (int) Math.round(zb.left() * width);
         zoomY1 = (int) Math.round(zb.top() * height);
         zoomX2 = (int) Math.round(zb.right() * width);
         zoomY2 = (int) Math.round(zb.bottom() * height);
 
+        // Панель по умолчанию ставится по исходному виду, чтобы не прыгать при зуме.
+        FrozenCameraSnapshot.NormalizedWindow base = selection.window().boundsOnZoomedScreen();
+        int baseX1 = (int) Math.round(base.left() * width);
+        int baseX2 = (int) Math.round(base.right() * width);
         int defaultPx;
-        if (zoomX1 >= SIDE_PANEL_W + 14) {
-            defaultPx = zoomX1 - SIDE_PANEL_W - 8;
-        } else if (width - zoomX2 >= SIDE_PANEL_W + 14 && (width - zoomX2) > zoomX1) {
-            defaultPx = zoomX2 + 8;
+        if (baseX1 >= SIDE_PANEL_W + 14) {
+            defaultPx = baseX1 - SIDE_PANEL_W - 8;
+        } else if (width - baseX2 >= SIDE_PANEL_W + 14 && (width - baseX2) > baseX1) {
+            defaultPx = baseX2 + 8;
         } else {
             defaultPx = 6;
         }
@@ -1524,6 +1579,24 @@ public final class GraffitiDrawingScreen extends Screen {
 
     private int currentActiveArgb() {
         return activeEntry.argb(activeTone);
+    }
+
+    private FrozenCameraSnapshot.NormalizedWindow view() {
+        return viewWindow;
+    }
+
+    private void setView(FrozenCameraSnapshot.NormalizedWindow next) {
+        if (next.equals(viewWindow)) {
+            return;
+        }
+        viewWindow = next;
+        CameraFreezeController.setZoomWindow(next);
+        cachedHoverMouseX = -1;
+        recomputeLayout();
+    }
+
+    private boolean isOverPanel(double mx, double my) {
+        return panelsVisible && (sidePanelRect.contains(mx, my) || panelsToggleRect.contains(mx, my));
     }
 
     private boolean isInsideZoom(double mx, double my) {
