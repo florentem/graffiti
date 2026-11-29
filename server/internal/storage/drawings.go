@@ -31,6 +31,7 @@ var (
 	ErrLimitTexels        = errors.New("per-player texel limit exceeded")
 	ErrLimitLayersPerFace = errors.New("per-surface layer limit exceeded")
 	ErrDrawingNotFound    = errors.New("drawing not found or already deleted")
+	ErrNotDrawingAuthor   = errors.New("only the author can edit this drawing")
 	ErrDeleteForbidden    = errors.New("permission denied: you can only delete your own drawings")
 )
 
@@ -211,31 +212,9 @@ func ValidateAndCountOpaqueTexels(layer LayerInput, minRes, maxRes int) (int, er
 
 // CreateDrawing атомарно проверяет лимиты и сохраняет рисунок со всеми слоями в одной транзакции.
 func (s *Store) CreateDrawing(ctx context.Context, p CreateDrawingParams) (CreateDrawingResult, error) {
-	if len(p.Layers) == 0 {
-		return CreateDrawingResult{}, fmt.Errorf("%w: drawing has no layers", ErrInvalidLayerData)
-	}
-	if len(p.Layers) > p.MaxLayersPerDrawing {
-		return CreateDrawingResult{}, fmt.Errorf("%w: layer count %d > limit %d", ErrInvalidLayerData, len(p.Layers), p.MaxLayersPerDrawing)
-	}
-
-	seenSurfaces := make(map[surfaceKey]struct{}, len(p.Layers))
-	totalOpaque := 0
-	for _, layer := range p.Layers {
-		sk := surfaceKey{x: layer.BlockX, y: layer.BlockY, z: layer.BlockZ, surfaceID: layer.SurfaceID}
-		if _, dup := seenSurfaces[sk]; dup {
-			return CreateDrawingResult{}, fmt.Errorf("%w: duplicate surface (%d,%d,%d surface=%d) in one drawing",
-				ErrInvalidLayerData, layer.BlockX, layer.BlockY, layer.BlockZ, layer.SurfaceID)
-		}
-		seenSurfaces[sk] = struct{}{}
-
-		opaque, err := ValidateAndCountOpaqueTexels(layer, p.MinResolution, p.MaxResolution)
-		if err != nil {
-			return CreateDrawingResult{}, err
-		}
-		totalOpaque += opaque
-		if totalOpaque > p.MaxTexelsPerDrawing {
-			return CreateDrawingResult{}, fmt.Errorf("%w: texels in drawing > limit %d", ErrInvalidLayerData, p.MaxTexelsPerDrawing)
-		}
+	totalOpaque, err := validateDrawingLayers(p.Layers, p.MaxLayersPerDrawing, p.MaxTexelsPerDrawing, p.MinResolution, p.MaxResolution)
+	if err != nil {
+		return CreateDrawingResult{}, err
 	}
 
 	now := time.Now().UnixMilli()
@@ -311,48 +290,9 @@ func (s *Store) CreateDrawing(ctx context.Context, p CreateDrawingParams) (Creat
 		return CreateDrawingResult{}, err
 	}
 
-	insertLayerStmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO layers(drawing_id, block_x, block_y, block_z, surface_id, face, quad_verts, chunk_x, chunk_z, texel_format, width, height, texels, block_hash)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`)
+	stored, err := insertDrawingLayers(ctx, tx, drawingID, nextSeq, p.AuthorUUID, p.AuthorName, now, p.Layers)
 	if err != nil {
 		return CreateDrawingResult{}, err
-	}
-	defer func() { _ = insertLayerStmt.Close() }()
-
-	stored := make([]StoredLayer, 0, len(p.Layers))
-	for _, layer := range p.Layers {
-		cx := layer.BlockX >> 4
-		cz := layer.BlockZ >> 4
-		qvSlice := layer.QuadVerts[:]
-		if _, err := insertLayerStmt.ExecContext(ctx,
-			drawingID, layer.BlockX, layer.BlockY, layer.BlockZ,
-			int(layer.SurfaceID), int(layer.Face), qvSlice,
-			cx, cz, int(layer.TexelFormat), int(layer.Width), int(layer.Height),
-			layer.Texels, layer.BlockHash,
-		); err != nil {
-			return CreateDrawingResult{}, err
-		}
-		stored = append(stored, StoredLayer{
-			DrawingID:   drawingID,
-			Seq:         nextSeq,
-			AuthorUUID:  p.AuthorUUID,
-			AuthorName:  p.AuthorName,
-			CreatedAt:   now,
-			BlockX:      layer.BlockX,
-			BlockY:      layer.BlockY,
-			BlockZ:      layer.BlockZ,
-			SurfaceID:   layer.SurfaceID,
-			Face:        layer.Face,
-			QuadVerts:   layer.QuadVerts,
-			ChunkX:      cx,
-			ChunkZ:      cz,
-			TexelFormat: layer.TexelFormat,
-			Width:       layer.Width,
-			Height:      layer.Height,
-			Texels:      layer.Texels,
-			BlockHash:   layer.BlockHash,
-		})
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -508,4 +448,197 @@ func (s *Store) DeleteDrawing(
 		Seq:        seq,
 		DeletedAt:  now,
 	}, nil
+}
+
+// validateDrawingLayers проверяет состав слоёв рисунка (без дублей поверхностей, лимиты, палитра) и считает тексели.
+func validateDrawingLayers(layers []LayerInput, maxLayers, maxTexels, minRes, maxRes int) (int, error) {
+	if len(layers) == 0 {
+		return 0, fmt.Errorf("%w: drawing has no layers", ErrInvalidLayerData)
+	}
+	if len(layers) > maxLayers {
+		return 0, fmt.Errorf("%w: layer count %d > limit %d", ErrInvalidLayerData, len(layers), maxLayers)
+	}
+	seenSurfaces := make(map[surfaceKey]struct{}, len(layers))
+	totalOpaque := 0
+	for _, layer := range layers {
+		sk := surfaceKey{x: layer.BlockX, y: layer.BlockY, z: layer.BlockZ, surfaceID: layer.SurfaceID}
+		if _, dup := seenSurfaces[sk]; dup {
+			return 0, fmt.Errorf("%w: duplicate surface (%d,%d,%d surface=%d) in one drawing",
+				ErrInvalidLayerData, layer.BlockX, layer.BlockY, layer.BlockZ, layer.SurfaceID)
+		}
+		seenSurfaces[sk] = struct{}{}
+
+		opaque, err := ValidateAndCountOpaqueTexels(layer, minRes, maxRes)
+		if err != nil {
+			return 0, err
+		}
+		totalOpaque += opaque
+		if totalOpaque > maxTexels {
+			return 0, fmt.Errorf("%w: texels in drawing > limit %d", ErrInvalidLayerData, maxTexels)
+		}
+	}
+	return totalOpaque, nil
+}
+
+// insertDrawingLayers записывает слои рисунка и возвращает их в виде для рассылки клиентам.
+func insertDrawingLayers(
+	ctx context.Context, tx *sql.Tx,
+	drawingID, seq int64, authorUUID, authorName string, createdAt int64,
+	layers []LayerInput,
+) ([]StoredLayer, error) {
+	insertLayerStmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO layers(drawing_id, block_x, block_y, block_z, surface_id, face, quad_verts, chunk_x, chunk_z, texel_format, width, height, texels, block_hash)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = insertLayerStmt.Close() }()
+
+	stored := make([]StoredLayer, 0, len(layers))
+	for _, layer := range layers {
+		cx := layer.BlockX >> 4
+		cz := layer.BlockZ >> 4
+		qvSlice := layer.QuadVerts[:]
+		if _, err := insertLayerStmt.ExecContext(ctx,
+			drawingID, layer.BlockX, layer.BlockY, layer.BlockZ,
+			int(layer.SurfaceID), int(layer.Face), qvSlice,
+			cx, cz, int(layer.TexelFormat), int(layer.Width), int(layer.Height),
+			layer.Texels, layer.BlockHash,
+		); err != nil {
+			return nil, err
+		}
+		stored = append(stored, StoredLayer{
+			DrawingID:   drawingID,
+			Seq:         seq,
+			AuthorUUID:  authorUUID,
+			AuthorName:  authorName,
+			CreatedAt:   createdAt,
+			BlockX:      layer.BlockX,
+			BlockY:      layer.BlockY,
+			BlockZ:      layer.BlockZ,
+			SurfaceID:   layer.SurfaceID,
+			Face:        layer.Face,
+			QuadVerts:   layer.QuadVerts,
+			ChunkX:      cx,
+			ChunkZ:      cz,
+			TexelFormat: layer.TexelFormat,
+			Width:       layer.Width,
+			Height:      layer.Height,
+			Texels:      layer.Texels,
+			BlockHash:   layer.BlockHash,
+		})
+	}
+	return stored, nil
+}
+
+// EditDrawingParams описывает замену слоёв существующего рисунка его автором.
+type EditDrawingParams struct {
+	DrawingID           int64
+	EditorUUID          string
+	ServerID            int64
+	BackendID           int64
+	DimensionID         string
+	Layers              []LayerInput
+	MaxLayersPerDrawing int
+	MaxTexelsPerDrawing int
+	MaxTexelsPerPlayer  int64
+	MaxLayersPerFace    int
+	MinResolution       int
+	MaxResolution       int
+}
+
+// EditDrawingResult — сохранённая новая версия рисунка (drawing_id, seq и авторство прежние).
+type EditDrawingResult struct {
+	Seq          int64
+	OpaqueTexels int
+	StoredLayers []StoredLayer
+}
+
+// EditDrawing атомарно заменяет все слои рисунка. Редактировать может только автор (и не администратор
+// чужой рисунок); drawing_id, seq (место в стеке) и авторство сохраняются. Квоты считаются так, будто
+// старой версии нет: тексели игрока без неё, слои на поверхности без слоёв этого же рисунка.
+func (s *Store) EditDrawing(ctx context.Context, p EditDrawingParams) (EditDrawingResult, error) {
+	totalOpaque, err := validateDrawingLayers(p.Layers, p.MaxLayersPerDrawing, p.MaxTexelsPerDrawing, p.MinResolution, p.MaxResolution)
+	if err != nil {
+		return EditDrawingResult{}, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return EditDrawingResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var authorUUID, authorName string
+	var seq, createdAt int64
+	var oldOpaque int
+	err = tx.QueryRowContext(ctx, `
+		SELECT author_uuid, author_name, seq, created_at, opaque_texels
+		FROM drawings
+		WHERE id = ? AND server_id = ? AND backend_id = ? AND dimension_id = ? AND deleted_at IS NULL
+	`, p.DrawingID, p.ServerID, p.BackendID, p.DimensionID).Scan(&authorUUID, &authorName, &seq, &createdAt, &oldOpaque)
+	if errors.Is(err, sql.ErrNoRows) {
+		return EditDrawingResult{}, ErrDrawingNotFound
+	}
+	if err != nil {
+		return EditDrawingResult{}, err
+	}
+	if authorUUID != p.EditorUUID {
+		return EditDrawingResult{}, ErrNotDrawingAuthor
+	}
+
+	var playerTexels int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(opaque_texels), 0) FROM drawings WHERE author_uuid = ? AND deleted_at IS NULL
+	`, authorUUID).Scan(&playerTexels); err != nil {
+		return EditDrawingResult{}, err
+	}
+	if playerTexels-int64(oldOpaque)+int64(totalOpaque) > p.MaxTexelsPerPlayer {
+		return EditDrawingResult{}, fmt.Errorf("%w (%d-%d+%d > %d)", ErrLimitTexels, playerTexels, oldOpaque, totalOpaque, p.MaxTexelsPerPlayer)
+	}
+
+	surfaceCheckStmt, err := tx.PrepareContext(ctx, `
+		SELECT COUNT(*)
+		FROM layers l
+		INNER JOIN drawings d ON d.id = l.drawing_id
+		WHERE d.deleted_at IS NULL
+		  AND d.id <> ?
+		  AND d.server_id = ?
+		  AND d.backend_id = ?
+		  AND d.dimension_id = ?
+		  AND l.block_x = ? AND l.block_y = ? AND l.block_z = ? AND l.surface_id = ?
+	`)
+	if err != nil {
+		return EditDrawingResult{}, err
+	}
+	defer func() { _ = surfaceCheckStmt.Close() }()
+	for _, layer := range p.Layers {
+		var cnt int
+		if err := surfaceCheckStmt.QueryRowContext(ctx,
+			p.DrawingID, p.ServerID, p.BackendID, p.DimensionID,
+			layer.BlockX, layer.BlockY, layer.BlockZ, int(layer.SurfaceID),
+		).Scan(&cnt); err != nil {
+			return EditDrawingResult{}, err
+		}
+		if cnt >= p.MaxLayersPerFace {
+			return EditDrawingResult{}, fmt.Errorf("%w: (%d,%d,%d surface=%d) already has %d/%d layers",
+				ErrLimitLayersPerFace, layer.BlockX, layer.BlockY, layer.BlockZ, layer.SurfaceID, cnt, p.MaxLayersPerFace)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM layers WHERE drawing_id = ?`, p.DrawingID); err != nil {
+		return EditDrawingResult{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE drawings SET opaque_texels = ? WHERE id = ?`, totalOpaque, p.DrawingID); err != nil {
+		return EditDrawingResult{}, err
+	}
+	stored, err := insertDrawingLayers(ctx, tx, p.DrawingID, seq, authorUUID, authorName, createdAt, p.Layers)
+	if err != nil {
+		return EditDrawingResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return EditDrawingResult{}, err
+	}
+	return EditDrawingResult{Seq: seq, OpaqueTexels: totalOpaque, StoredLayers: stored}, nil
 }

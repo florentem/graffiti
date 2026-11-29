@@ -357,70 +357,69 @@ func DecodeSubscribe(payload []byte) (SubscribeMsg, error) {
 	}, nil
 }
 
-// DecodeCreate декодирует MsgCreate.
-func DecodeCreate(payload []byte, maxLayers int) (CreateMsg, error) {
-	rd := newReader(payload)
+// readLayers читает список слоёв в формате MsgCreate (общий для Create и Edit).
+func readLayers(rd *reader, maxLayers int) ([]storage.LayerInput, error) {
 	cnt, err := rd.readU16()
 	if err != nil {
-		return CreateMsg{}, err
+		return nil, err
 	}
 	if cnt == 0 || int(cnt) > maxLayers {
-		return CreateMsg{}, fmt.Errorf("invalid layer count %d (max %d)", cnt, maxLayers)
+		return nil, fmt.Errorf("invalid layer count %d (max %d)", cnt, maxLayers)
 	}
 	layers := make([]storage.LayerInput, cnt)
 	for i := 0; i < int(cnt); i++ {
 		bx, err := rd.readI32()
 		if err != nil {
-			return CreateMsg{}, err
+			return nil, err
 		}
 		by, err := rd.readI32()
 		if err != nil {
-			return CreateMsg{}, err
+			return nil, err
 		}
 		bz, err := rd.readI32()
 		if err != nil {
-			return CreateMsg{}, err
+			return nil, err
 		}
 		surfaceID, err := rd.readU16()
 		if err != nil {
-			return CreateMsg{}, err
+			return nil, err
 		}
 		face, err := rd.readU8()
 		if err != nil {
-			return CreateMsg{}, err
+			return nil, err
 		}
 		qvBytes, err := rd.readBytesN(storage.QuadVertsSize)
 		if err != nil {
-			return CreateMsg{}, err
+			return nil, err
 		}
 		var qv [storage.QuadVertsSize]byte
 		copy(qv[:], qvBytes)
 		tfmt, err := rd.readU8()
 		if err != nil {
-			return CreateMsg{}, err
+			return nil, err
 		}
 		w, err := rd.readU16()
 		if err != nil {
-			return CreateMsg{}, err
+			return nil, err
 		}
 		h, err := rd.readU16()
 		if err != nil {
-			return CreateMsg{}, err
+			return nil, err
 		}
 		bHash, err := rd.readI64()
 		if err != nil {
-			return CreateMsg{}, err
+			return nil, err
 		}
 		tLen, err := rd.readU32()
 		if err != nil {
-			return CreateMsg{}, err
+			return nil, err
 		}
 		if tLen == 0 || int(tLen) > rd.remaining() {
-			return CreateMsg{}, fmt.Errorf("invalid texels length %d", tLen)
+			return nil, fmt.Errorf("invalid texels length %d", tLen)
 		}
 		texels, err := rd.readBytesN(int(tLen))
 		if err != nil {
-			return CreateMsg{}, err
+			return nil, err
 		}
 		layers[i] = storage.LayerInput{
 			BlockX:      bx,
@@ -436,10 +435,45 @@ func DecodeCreate(payload []byte, maxLayers int) (CreateMsg, error) {
 			Texels:      texels,
 		}
 	}
+	return layers, nil
+}
+
+// DecodeCreate декодирует MsgCreate.
+func DecodeCreate(payload []byte, maxLayers int) (CreateMsg, error) {
+	rd := newReader(payload)
+	layers, err := readLayers(rd, maxLayers)
+	if err != nil {
+		return CreateMsg{}, err
+	}
 	if rd.remaining() != 0 {
 		return CreateMsg{}, errors.New("trailing bytes in Create")
 	}
 	return CreateMsg{Layers: layers}, nil
+}
+
+// DecodeEdit декодирует MsgEdit: id рисунка и полный новый набор его слоёв (формат как в Create).
+func DecodeEdit(payload []byte, maxLayers int) (EditMsg, error) {
+	rd := newReader(payload)
+	drawingID, err := rd.readI64()
+	if err != nil {
+		return EditMsg{}, err
+	}
+	layers, err := readLayers(rd, maxLayers)
+	if err != nil {
+		return EditMsg{}, err
+	}
+	if rd.remaining() != 0 {
+		return EditMsg{}, errors.New("trailing bytes in Edit")
+	}
+	return EditMsg{DrawingID: drawingID, Layers: layers}, nil
+}
+
+// EncodeEditAck кодирует MsgEditAck.
+func EncodeEditAck(reqID uint32, msg EditAckMsg) []byte {
+	var wr writer
+	wr.writeI64(msg.DrawingID)
+	wr.writeI64(msg.Seq)
+	return EncodeFrame(MsgEditAck, reqID, wr.buf.Bytes())
 }
 
 // EncodeCreateAck кодирует MsgCreateAck.

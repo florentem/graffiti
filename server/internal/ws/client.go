@@ -224,6 +224,8 @@ func (c *Client) handleFrame(ctx context.Context, frame protocol.Frame) {
 		c.handleCreate(ctx, frame)
 	case protocol.MsgDelete:
 		c.handleDelete(ctx, frame)
+	case protocol.MsgEdit:
+		c.handleEdit(ctx, frame)
 	case protocol.MsgWhitelist:
 		c.handleWhitelist(ctx, frame)
 	case protocol.MsgMirror:
@@ -753,6 +755,83 @@ func (c *Client) handleCreate(ctx context.Context, frame protocol.Frame) {
 	)
 
 	c.hub.BroadcastDrawing(w.serverID, w.backendID, w.dimensionID, res.StoredLayers)
+}
+
+// handleEdit заменяет слои своего рисунка. Только автор: права администратора на чужие рисунки —
+// лишь удаление, не правка. Отказы — понятные коды ошибок, чтобы клиент мог предложить удаление и т.п.
+func (c *Client) handleEdit(ctx context.Context, frame protocol.Frame) {
+	if !c.createRL.Allow() {
+		c.sendError(frame.RequestID, protocol.ErrRateLimited, "too many drawing submissions (rate limit)")
+		return
+	}
+
+	msg, err := protocol.DecodeEdit(frame.Payload, c.hub.cfg.MaxLayersPerDrawing)
+	if err != nil {
+		c.sendError(frame.RequestID, protocol.ErrBadProtocol, err.Error())
+		return
+	}
+
+	c.mu.RLock()
+	w := c.world
+	uuidStr := c.uuidStr
+	username := c.username
+	c.mu.RUnlock()
+
+	if !w.active {
+		c.sendError(frame.RequestID, protocol.ErrNoWorldContext, "WorldContext is not set")
+		return
+	}
+	if _, _, stillValid := c.hub.mirrors.Resolve(w.normalizedAddr); !stillValid {
+		c.resetWorldContext(frame.RequestID, "server mirror is no longer registered")
+		return
+	}
+
+	res, err := c.hub.store.EditDrawing(ctx, storage.EditDrawingParams{
+		DrawingID:           msg.DrawingID,
+		EditorUUID:          uuidStr,
+		ServerID:            w.serverID,
+		BackendID:           w.backendID,
+		DimensionID:         w.dimensionID,
+		Layers:              msg.Layers,
+		MaxLayersPerDrawing: c.hub.cfg.MaxLayersPerDrawing,
+		MaxTexelsPerDrawing: c.hub.cfg.MaxTexelsPerDrawing,
+		MaxTexelsPerPlayer:  c.hub.cfg.MaxTexelsPerPlayer,
+		MaxLayersPerFace:    c.hub.cfg.MaxLayersPerFace,
+		MinResolution:       c.hub.cfg.MinTexelResolution,
+		MaxResolution:       c.hub.cfg.MaxTexelResolution,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, storage.ErrDrawingNotFound):
+			c.sendError(frame.RequestID, protocol.ErrNotFound, err.Error())
+		case errors.Is(err, storage.ErrNotDrawingAuthor):
+			c.sendError(frame.RequestID, protocol.ErrForbidden, err.Error())
+		case errors.Is(err, storage.ErrLimitTexels),
+			errors.Is(err, storage.ErrLimitLayersPerFace):
+			c.sendError(frame.RequestID, protocol.ErrLimitExceeded, err.Error())
+		case errors.Is(err, storage.ErrInvalidLayerData):
+			c.sendError(frame.RequestID, protocol.ErrInvalidPayload, err.Error())
+		default:
+			c.hub.log.Error("failed to edit drawing", "err", err)
+			c.sendError(frame.RequestID, protocol.ErrInternal, "failed to edit drawing")
+		}
+		return
+	}
+
+	c.enqueue(protocol.EncodeEditAck(frame.RequestID, protocol.EditAckMsg{DrawingID: msg.DrawingID, Seq: res.Seq}))
+
+	c.hub.log.Info("graffiti edited",
+		"drawing_id", msg.DrawingID,
+		"seq", res.Seq,
+		"author", username,
+		"server", w.serverName,
+		"backend_id", w.backendID,
+		"dimension", w.dimensionID,
+		"layers", len(res.StoredLayers),
+		"opaque_texels", res.OpaqueTexels,
+	)
+
+	c.hub.BroadcastEdit(w.serverID, w.backendID, w.dimensionID, msg.DrawingID, res.StoredLayers)
 }
 
 func (c *Client) handleDelete(ctx context.Context, frame protocol.Frame) {

@@ -34,7 +34,11 @@ const (
 	MsgWhitelistAck      uint8 = 20
 	MsgMirror            uint8 = 21
 	MsgMirrorAck         uint8 = 22
-	MsgError             uint8 = 255
+	// MsgEdit/MsgEditAck добавлены без смены версии заголовка: старые клиенты их не шлют, а правку
+	// у всех видят как уже знакомые DeletePush + UpdatePush.
+	MsgEdit    uint8 = 23
+	MsgEditAck uint8 = 24
+	MsgError   uint8 = 255
 )
 
 // Режимы аутентификации в MsgAuth.
@@ -178,6 +182,18 @@ type CreateAckMsg struct {
 // UpdatePushMsg рассылает новый рисунок подписанным клиентам.
 type UpdatePushMsg struct {
 	Layers []WireLayer
+}
+
+// EditMsg заменяет все слои своего рисунка (id и место в стеке сохраняются).
+type EditMsg struct {
+	DrawingID int64
+	Layers    []storage.LayerInput
+}
+
+// EditAckMsg подтверждает правку рисунка автору.
+type EditAckMsg struct {
+	DrawingID int64
+	Seq       int64
 }
 
 // DeleteMsg requests soft-deletion of a drawing by drawingId (allowed for admins or the drawing author).

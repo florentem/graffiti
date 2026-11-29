@@ -219,6 +219,28 @@ func (h *Hub) BroadcastDelete(serverID, backendID int64, dimensionID string, dra
 	}
 }
 
+// BroadcastEdit рассылает новую версию рисунка как удаление старой + новые слои (тот же drawing_id и seq).
+// Это понимают и клиенты без поддержки MsgEdit; DeletePush уходит всем в мире, чтобы снять старые слои
+// даже там, где новых слоёв в подписке нет.
+func (h *Hub) BroadcastEdit(serverID, backendID int64, dimensionID string, drawingID int64, stored []storage.StoredLayer) {
+	deleteFrame := protocol.EncodeDeletePush(protocol.DeletePushMsg{DrawingID: drawingID})
+	wireLayers := make([]protocol.WireLayer, 0, len(stored))
+	for _, sl := range stored {
+		if wl, err := toWireLayer(sl); err == nil {
+			wireLayers = append(wireLayers, wl)
+		}
+	}
+	for _, c := range h.snapshotClients() {
+		if !c.matchesWorld(serverID, backendID, dimensionID) {
+			continue
+		}
+		c.enqueue(deleteFrame)
+		if filtered := c.filterSubscribedLayers(serverID, backendID, dimensionID, stored, wireLayers); len(filtered) > 0 {
+			c.enqueue(protocol.EncodeUpdatePush(protocol.UpdatePushMsg{Layers: filtered}))
+		}
+	}
+}
+
 func (h *Hub) snapshotClients() []*Client {
 	h.mu.RLock()
 	active := make([]*Client, 0, len(h.clients))
