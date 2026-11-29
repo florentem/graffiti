@@ -16,15 +16,14 @@ This guide deploys the Graffiti sync server behind Caddy 2 using [`docker-compos
     ```
 - Firewall open **only** for SSH and Caddy HTTP/HTTPS:
   - Allow `80/tcp` (required for ACME HTTP-01 challenge and HTTP->HTTPS redirects)
-  - Allow `443/tcp` and `443/udp` (HTTPS / `wss://grfft.mooo.com/ws`)
+  - Allow `${GRAFFITI_TLS_PORT:-443}/tcp` (e.g. `443/tcp` or `8443/tcp` if `443` is already used by another service)
   - Do **not** expose port `8080` publicly (`graffiti-server` listens only inside the private Docker network `graffiti_net`).
 
 Example with UFW:
 
 ```bash
 sudo ufw allow 80/tcp
-sudo ufw allow 443/tcp
-sudo ufw allow 443/udp
+sudo ufw allow 8443/tcp # or 443/tcp if default
 ```
 
 ## 2. Configure & Launch

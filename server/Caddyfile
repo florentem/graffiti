@@ -1,7 +1,13 @@
-# Automatic HTTPS (ACME / Let's Encrypt + ZeroSSL) with background renewal for grfft.mooo.com.
-# Caddy handles HTTP->HTTPS redirects, WebSocket upgrades, and forwards client IPs cleanly.
+# Automatic HTTPS (ACME HTTP-01 via port 80) with background renewal for {$GRAFFITI_DOMAIN:grfft.mooo.com}.
+# Uses non-standard HTTPS port cleanly via {$GRAFFITI_TLS_PORT:443} (e.g. 8443 when 443 is occupied by VPN/proxy).
 
-{$GRAFFITI_DOMAIN:grfft.mooo.com} {
+{$GRAFFITI_DOMAIN:grfft.mooo.com}:{$GRAFFITI_TLS_PORT:443} {
+	tls {
+		issuer acme {
+			disable_tlsalpn_challenge
+		}
+	}
+
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
