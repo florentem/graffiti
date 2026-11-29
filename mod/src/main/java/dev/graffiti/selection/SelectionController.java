@@ -8,6 +8,7 @@ import dev.graffiti.config.GraffitiConfig;
 import dev.graffiti.projection.GraffitiLayerData;
 import dev.graffiti.render.GraffitiWorldStore;
 import dev.graffiti.ui.GraffitiDrawingScreen;
+import dev.graffiti.ui.TemplateEditorScreen;
 import dev.graffiti.world.WorldContextManager;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
@@ -170,6 +171,21 @@ public final class SelectionController {
         }
     }
 
+    /** Открывает 2D-редактор шаблонов из режима выделения (камера остаётся замороженной). */
+    public void openTemplateEditor(Minecraft client) {
+        if (client == null || !CameraFreezeController.isFrozen()) {
+            return;
+        }
+        transitioningFrozenScreens = true;
+        try {
+            this.activeDrawingScreen = null;
+            CameraFreezeController.clearZoom();
+            client.gui.setScreen(new TemplateEditorScreen(config, this));
+        } finally {
+            transitioningFrozenScreens = false;
+        }
+    }
+
     public void returnToFraming(Minecraft client, FrozenCameraSnapshot.NormalizedWindow currentWindow) {
         if (client == null || !CameraFreezeController.isFrozen()) {
             return;
@@ -285,7 +301,9 @@ public final class SelectionController {
     }
 
     private static boolean isGraffitiScreen(Screen screen) {
-        return screen instanceof SelectionScreen || screen instanceof GraffitiDrawingScreen;
+        return screen instanceof SelectionScreen
+                || screen instanceof GraffitiDrawingScreen
+                || screen instanceof TemplateEditorScreen;
     }
 
     private static InputConstants.Type resolveConfiguredKeyType(String keyName) {
