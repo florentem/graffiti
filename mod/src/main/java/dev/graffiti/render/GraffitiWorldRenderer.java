@@ -7,6 +7,7 @@ import dev.graffiti.mixin.FrustumAccessor;
 import dev.graffiti.projection.GraffitiLayerData;
 import dev.graffiti.projection.SurfaceKey;
 import dev.graffiti.projection.SurfaceProjectionCanvas;
+import dev.graffiti.raycast.BakedModelCache;
 import net.fabricmc.fabric.api.client.rendering.v1.InvalidateRenderStateCallback;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
@@ -531,7 +532,7 @@ public final class GraffitiWorldRenderer {
             return entry.activeLayer;
         }
         entry.lastBlockState = state;
-        if (state.isAir()) {
+        if (!BakedModelCache.isRenderableBlockState(state)) {
             applyResolvedLayer(entry, null);
             return null;
         }

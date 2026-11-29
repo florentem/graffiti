@@ -561,20 +561,26 @@ func TestDeleteDrawingSoftDeletesAllLayersAndFreesQuotas(t *testing.T) {
 	}
 
 	// Удаление в чужом измерении не должно находить рисунок.
-	if _, err := st.DeleteDrawing(ctx, created.DrawingID, "99999999-9999-9999-9999-999999999999", wctx.ServerID, wctx.BackendID, "minecraft:the_nether"); !errors.Is(err, ErrDrawingNotFound) {
+	if _, err := st.DeleteDrawing(ctx, created.DrawingID, "99999999-9999-9999-9999-999999999999", true, wctx.ServerID, wctx.BackendID, "minecraft:the_nether"); !errors.Is(err, ErrDrawingNotFound) {
 		t.Fatalf("ожидалась ErrDrawingNotFound в чужом измерении, получено %v", err)
 	}
 
-	delRes, err := st.DeleteDrawing(ctx, created.DrawingID, "99999999-9999-9999-9999-999999999999", wctx.ServerID, wctx.BackendID, wctx.DimensionID)
-	if err != nil {
-		t.Fatalf("DeleteDrawing: %v", err)
+	// Non-admin cannot delete another player's drawing.
+	if _, err := st.DeleteDrawing(ctx, created.DrawingID, "99999999-9999-9999-9999-999999999999", false, wctx.ServerID, wctx.BackendID, wctx.DimensionID); !errors.Is(err, ErrDeleteForbidden) {
+		t.Fatalf("expected ErrDeleteForbidden for non-owner non-admin, got %v", err)
 	}
-	if delRes.DrawingID != created.DrawingID || delRes.AuthorName != "Alex" {
-		t.Fatalf("неожиданный DeleteDrawingResult: %+v", delRes)
+
+	// Author can self-delete their own drawing when allowAnyAuthor=false.
+	selfDelRes, err := st.DeleteDrawing(ctx, created.DrawingID, "11111111-1111-1111-1111-111111111111", false, wctx.ServerID, wctx.BackendID, wctx.DimensionID)
+	if err != nil {
+		t.Fatalf("self DeleteDrawing: %v", err)
+	}
+	if selfDelRes.DrawingID != created.DrawingID || selfDelRes.AuthorName != "Alex" {
+		t.Fatalf("unexpected self DeleteDrawingResult: %+v", selfDelRes)
 	}
 
 	// Повторное удаление возвращает ErrDrawingNotFound.
-	if _, err := st.DeleteDrawing(ctx, created.DrawingID, "99999999-9999-9999-9999-999999999999", wctx.ServerID, wctx.BackendID, wctx.DimensionID); !errors.Is(err, ErrDrawingNotFound) {
+	if _, err := st.DeleteDrawing(ctx, created.DrawingID, "99999999-9999-9999-9999-999999999999", true, wctx.ServerID, wctx.BackendID, wctx.DimensionID); !errors.Is(err, ErrDrawingNotFound) {
 		t.Fatalf("ожидалась ErrDrawingNotFound при повторном удалении, получено %v", err)
 	}
 
@@ -583,7 +589,7 @@ func TestDeleteDrawingSoftDeletesAllLayersAndFreesQuotas(t *testing.T) {
 		t.Fatalf("после удаления слоёв не должно остаться, len=%d err=%v", len(active), err)
 	}
 
-	// Лимит и грань освобождены.
+	// Лимит и грань освобождены; админ также может удалить чужой рисунок (allowAnyAuthor=true).
 	recreated, err := st.CreateDrawing(ctx, CreateDrawingParams{
 		AuthorUUID: "11111111-1111-1111-1111-111111111111", AuthorName: "Alex",
 		ServerID: wctx.ServerID, BackendID: wctx.BackendID, DimensionID: wctx.DimensionID,
@@ -597,5 +603,10 @@ func TestDeleteDrawingSoftDeletesAllLayersAndFreesQuotas(t *testing.T) {
 	})
 	if err != nil || recreated.Seq != 2 {
 		t.Fatalf("после удаления должен создаться seq=2 без конфликта: res=%+v err=%v", recreated, err)
+	}
+
+	adminDelRes, err := st.DeleteDrawing(ctx, recreated.DrawingID, "99999999-9999-9999-9999-999999999999", true, wctx.ServerID, wctx.BackendID, wctx.DimensionID)
+	if err != nil || adminDelRes.DrawingID != recreated.DrawingID {
+		t.Fatalf("admin DeleteDrawing failed: res=%+v err=%v", adminDelRes, err)
 	}
 }

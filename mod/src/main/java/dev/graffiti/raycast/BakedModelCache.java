@@ -15,6 +15,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
@@ -109,6 +110,18 @@ public final class BakedModelCache {
     }
 
     /**
+     * Returns true when a block state can visually present either a baked block model
+     * or a BlockEntity mesh in the world (excluding air, light blocks, barriers, fluids, etc.).
+     */
+    public static boolean isRenderableBlockState(BlockState state) {
+        return state != null && isRenderableProperties(state.isAir(), state.getRenderShape(), state.hasBlockEntity());
+    }
+
+    static boolean isRenderableProperties(boolean air, RenderShape renderShape, boolean hasBlockEntity) {
+        return !air && (renderShape == RenderShape.MODEL || hasBlockEntity);
+    }
+
+    /**
      * Возвращает все потенциально видимые квады модели BlockState в позиции pos
      * (с учётом сида вариаций модели, случайного смещения state.getOffset,
      * моделей BlockEntity и отсечения соседних закрытых граней).
@@ -118,21 +131,25 @@ public final class BakedModelCache {
             ClientLevel level,
             BlockPos pos,
             BlockState state) {
-        if (state.isAir()) {
+        if (!isRenderableBlockState(state)) {
             return List.of();
         }
-        long seed = state.getSeed(pos);
-        CacheKey key = new CacheKey(state, seed);
-        List<ModelSurface> allSurfaces = CACHE.get(key);
-        if (allSurfaces == null) {
-            allSurfaces = extractAllSurfaces(client, state, seed);
-            if (CACHE.size() >= MAX_CACHE_ENTRIES) {
-                CACHE.clear();
-                OFFSET_CACHE.clear();
-            }
-            CACHE.put(key, allSurfaces);
-        }
         boolean hasBlockEntity = state.hasBlockEntity();
+        List<ModelSurface> allSurfaces = List.of();
+        long seed = 0L;
+        if (state.getRenderShape() == RenderShape.MODEL) {
+            seed = state.getSeed(pos);
+            CacheKey key = new CacheKey(state, seed);
+            allSurfaces = CACHE.get(key);
+            if (allSurfaces == null) {
+                allSurfaces = extractAllSurfaces(client, state, seed);
+                if (CACHE.size() >= MAX_CACHE_ENTRIES) {
+                    CACHE.clear();
+                    OFFSET_CACHE.clear();
+                }
+                CACHE.put(key, allSurfaces);
+            }
+        }
         if (allSurfaces.isEmpty() && !hasBlockEntity) {
             return List.of();
         }

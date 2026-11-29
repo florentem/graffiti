@@ -777,10 +777,7 @@ func (c *Client) handleDelete(ctx context.Context, frame protocol.Frame) {
 	username := c.username
 	c.mu.RUnlock()
 
-	if c.hub.admins == nil || !c.hub.admins.IsAdmin(uuidStr) {
-		c.sendError(frame.RequestID, protocol.ErrForbidden, "permission denied: deleting graffiti requires admin privileges")
-		return
-	}
+	isAdmin := c.hub.admins != nil && c.hub.admins.IsAdmin(uuidStr)
 	if !w.active {
 		c.sendError(frame.RequestID, protocol.ErrNoWorldContext, "WorldContext is not set")
 		return
@@ -790,8 +787,12 @@ func (c *Client) handleDelete(ctx context.Context, frame protocol.Frame) {
 		return
 	}
 
-	res, err := c.hub.store.DeleteDrawing(ctx, msg.DrawingID, uuidStr, w.serverID, w.backendID, w.dimensionID)
+	res, err := c.hub.store.DeleteDrawing(ctx, msg.DrawingID, uuidStr, isAdmin, w.serverID, w.backendID, w.dimensionID)
 	if err != nil {
+		if errors.Is(err, storage.ErrDeleteForbidden) {
+			c.sendError(frame.RequestID, protocol.ErrForbidden, err.Error())
+			return
+		}
 		if errors.Is(err, storage.ErrDrawingNotFound) {
 			c.sendError(frame.RequestID, protocol.ErrNotFound, "drawing not found or already deleted")
 			return
@@ -805,11 +806,12 @@ func (c *Client) handleDelete(ctx context.Context, frame protocol.Frame) {
 		DrawingID: res.DrawingID,
 	}))
 
-	c.hub.log.Info("graffiti deleted by admin",
+	c.hub.log.Info("graffiti deleted",
 		"drawing_id", res.DrawingID,
 		"seq", res.Seq,
 		"author", res.AuthorName,
 		"deleted_by", username,
+		"by_admin", isAdmin,
 		"server", w.serverName,
 		"backend_id", w.backendID,
 		"dimension", w.dimensionID,

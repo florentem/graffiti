@@ -20,6 +20,7 @@ import net.minecraft.resources.Identifier;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 
 /**
  * Контроллер режима выделения (Этап 3) и живого 3D-рисования на гранях моделей (Этапы 4-5).
@@ -37,6 +38,7 @@ public final class SelectionController {
 
     private ScreenSelection confirmedSelection;
     private CanvasDraft confirmedDraft;
+    private GraffitiDrawingScreen activeDrawingScreen;
     private boolean transitioningFrozenScreens = false;
 
     public SelectionController(
@@ -51,6 +53,7 @@ public final class SelectionController {
                 resolveConfiguredKeyType(config.getSelectionKey()),
                 resolveConfiguredKeyCode(config.getSelectionKey()),
                 KEY_CATEGORY));
+        this.worldContextManager.setUnexpectedExitLayersSupplier(this::consumeUnsavedDrawingOnUnexpectedExit);
         instance = this;
     }
 
@@ -94,8 +97,42 @@ public final class SelectionController {
         return worldContextManager.isSyncEnabled();
     }
 
+    public boolean isOnlineSynced() {
+        return worldContextManager.isOnlineSynced();
+    }
+
+    public boolean isOnlineAdmin() {
+        return worldContextManager.isOnlineAdmin();
+    }
+
+    public UUID getAuthenticatedPlayerUuid() {
+        return worldContextManager.getAuthenticatedPlayerUuid();
+    }
+
+    public String getAuthenticatedPlayerName() {
+        return worldContextManager.getAuthenticatedPlayerName();
+    }
+
     public boolean deleteDrawing(long drawingId) {
         return worldContextManager.deleteDrawing(drawingId);
+    }
+
+    public boolean deleteDrawing(boolean local, long drawingId) {
+        return worldContextManager.deleteDrawing(local, drawingId);
+    }
+
+    public List<GraffitiLayerData> consumeUnsavedDrawingOnUnexpectedExit() {
+        GraffitiDrawingScreen screen = activeDrawingScreen;
+        if (screen == null) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null && mc.gui.screen() instanceof GraffitiDrawingScreen gds) {
+                screen = gds;
+            }
+        }
+        if (screen == null) {
+            return List.of();
+        }
+        return screen.consumeUnsavedLayersForDisconnect();
     }
 
     public Optional<String> getSyncUnavailableWarning() {
@@ -125,7 +162,9 @@ public final class SelectionController {
         transitioningFrozenScreens = true;
         try {
             CameraFreezeController.setZoomWindow(selection.window());
-            client.gui.setScreen(new GraffitiDrawingScreen(config, this, worldStore, selection));
+            GraffitiDrawingScreen drawingScreen = new GraffitiDrawingScreen(config, this, worldStore, selection);
+            this.activeDrawingScreen = drawingScreen;
+            client.gui.setScreen(drawingScreen);
         } finally {
             transitioningFrozenScreens = false;
         }
@@ -137,6 +176,7 @@ public final class SelectionController {
         }
         transitioningFrozenScreens = true;
         try {
+            this.activeDrawingScreen = null;
             CameraFreezeController.clearZoom();
             client.gui.setScreen(new SelectionScreen(config, worldContextManager, this, currentWindow));
         } finally {
@@ -178,6 +218,7 @@ public final class SelectionController {
 
     public void closeAndUnfreeze(Minecraft client) {
         transitioningFrozenScreens = false;
+        activeDrawingScreen = null;
         worldStore.setActiveLiveCanvas(null);
         worldStore.setPreviewTarget(null);
         CameraFreezeController.unfreeze();
@@ -188,6 +229,7 @@ public final class SelectionController {
 
     public void onFrozenScreenRemoved() {
         if (!transitioningFrozenScreens) {
+            activeDrawingScreen = null;
             worldStore.setActiveLiveCanvas(null);
             worldStore.setPreviewTarget(null);
             CameraFreezeController.unfreeze();
@@ -197,6 +239,7 @@ public final class SelectionController {
     public void clearSelectionAndLocalDrawings() {
         confirmedSelection = null;
         confirmedDraft = null;
+        activeDrawingScreen = null;
         worldStore.clearAll();
         Minecraft mc = Minecraft.getInstance();
         if (mc != null && isGraffitiScreen(mc.gui.screen())) {
@@ -208,6 +251,7 @@ public final class SelectionController {
     public void resetAll() {
         confirmedSelection = null;
         confirmedDraft = null;
+        activeDrawingScreen = null;
         transitioningFrozenScreens = false;
         worldStore.setActiveLiveCanvas(null);
         worldStore.setPreviewTarget(null);

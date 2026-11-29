@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"time"
 )
 
@@ -30,6 +31,7 @@ var (
 	ErrLimitTexels        = errors.New("per-player texel limit exceeded")
 	ErrLimitLayersPerFace = errors.New("per-surface layer limit exceeded")
 	ErrDrawingNotFound    = errors.New("drawing not found or already deleted")
+	ErrDeleteForbidden    = errors.New("permission denied: you can only delete your own drawings")
 )
 
 // LayerInput описывает один окрашенный квад 3D-модели блока из запроса Create.
@@ -431,12 +433,13 @@ type DeleteDrawingResult struct {
 	DeletedAt  int64
 }
 
-// DeleteDrawing выполняет мягкое удаление рисунка целиком (deleted_at, deleted_by)
-// в пределах указанного мира/бэкенда/измерения.
+// DeleteDrawing soft-deletes a drawing (deleted_at, deleted_by) within the given world/backend/dimension.
+// Non-admin callers (allowAnyAuthor == false) may only delete drawings they authored.
 func (s *Store) DeleteDrawing(
 	ctx context.Context,
 	drawingID int64,
 	deletedByUUID string,
+	allowAnyAuthor bool,
 	serverID int64,
 	backendID int64,
 	dimensionID string,
@@ -474,6 +477,9 @@ func (s *Store) DeleteDrawing(
 	}
 	if deletedAt.Valid || rowServerID != serverID || rowBackendID != backendID || rowDimID != dimensionID {
 		return DeleteDrawingResult{}, ErrDrawingNotFound
+	}
+	if !allowAnyAuthor && !strings.EqualFold(strings.TrimSpace(authorUUID), strings.TrimSpace(deletedByUUID)) {
+		return DeleteDrawingResult{}, ErrDeleteForbidden
 	}
 
 	res, err := tx.ExecContext(ctx, `

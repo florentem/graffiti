@@ -401,15 +401,44 @@ func TestEndToEndAuthContextSyncAndRevoke(t *testing.T) {
 		t.Fatalf("Steve ожидал UpdatePush, получил %d", sPush.Type)
 	}
 
-	// Не-администратор Alex не может удалить свой же рисунок через MsgDelete.
+	// Non-admin Steve cannot delete Alex's drawing via MsgDelete.
 	delPayload := encodeTestPayload(func(b *bytes.Buffer) {
 		_ = binary.Write(b, binary.BigEndian, createdDrawingID)
 	})
-	_ = alexConn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgDelete, 13, delPayload))
-	forbiddenErr := readFrame(t, ctx, alexConn)
+	_ = steveConn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgDelete, 13, delPayload))
+	forbiddenErr := readFrame(t, ctx, steveConn)
 	if forbiddenErr.Type != protocol.MsgError {
-		t.Fatalf("Alex без прав админа должен получить MsgError на удаление, получил %d", forbiddenErr.Type)
+		t.Fatalf("non-admin Steve must receive MsgError deleting Alex's drawing, got %d", forbiddenErr.Type)
 	}
+	if code, _ := decodeErrorFrame(t, forbiddenErr); code != protocol.ErrForbidden {
+		t.Fatalf("expected ErrForbidden for non-admin deleting another player's drawing, got %d", code)
+	}
+
+	// Non-admin Alex CAN self-delete their own drawing -> Alex gets DeleteAck + DeletePush, Steve gets DeletePush.
+	_ = alexConn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgDelete, 14, delPayload))
+	selfDelAck := readFrame(t, ctx, alexConn)
+	if selfDelAck.Type != protocol.MsgDeleteAck {
+		t.Fatalf("Alex expected DeleteAck on self-delete, got %d", selfDelAck.Type)
+	}
+	aSelfDelPush := readFrame(t, ctx, alexConn)
+	if aSelfDelPush.Type != protocol.MsgDeletePush {
+		t.Fatalf("Alex expected DeletePush on self-delete, got %d", aSelfDelPush.Type)
+	}
+	sSelfDelPush := readFrame(t, ctx, steveConn)
+	if sSelfDelPush.Type != protocol.MsgDeletePush {
+		t.Fatalf("Steve expected DeletePush when Alex self-deleted, got %d", sSelfDelPush.Type)
+	}
+
+	// Alex creates a second drawing for the admin-delete check.
+	_ = alexConn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCreate, 15, createPayload))
+	cAck2 := readFrame(t, ctx, alexConn)
+	if cAck2.Type != protocol.MsgCreateAck {
+		t.Fatalf("Alex expected second CreateAck, got %d", cAck2.Type)
+	}
+	var secondDrawingID int64
+	_ = binary.Read(bytes.NewReader(cAck2.Payload), binary.BigEndian, &secondDrawingID)
+	_ = readFrame(t, ctx, alexConn) // UpdatePush
+	_ = readFrame(t, ctx, steveConn) // UpdatePush
 
 	// Выдаём Steve права администратора вживую -> Steve получает MsgRoleUpdate{IsAdmin: true} без перезахода.
 	if _, err := exec.Execute(ctx, []string{"admin", "add", "Steve"}); err != nil {
@@ -421,7 +450,10 @@ func TestEndToEndAuthContextSyncAndRevoke(t *testing.T) {
 	}
 
 	// Steve-админ удаляет рисунок Alex -> Steve получает DeleteAck и DeletePush, Alex получает DeletePush.
-	_ = steveConn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgDelete, 14, delPayload))
+	delPayload2 := encodeTestPayload(func(b *bytes.Buffer) {
+		_ = binary.Write(b, binary.BigEndian, secondDrawingID)
+	})
+	_ = steveConn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgDelete, 16, delPayload2))
 	delAck := readFrame(t, ctx, steveConn)
 	if delAck.Type != protocol.MsgDeleteAck {
 		t.Fatalf("Steve ожидал DeleteAck, получил %d", delAck.Type)

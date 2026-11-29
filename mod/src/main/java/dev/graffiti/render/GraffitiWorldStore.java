@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * Хранилище активных 3D-слоёв граффити для отрисовки в мире и синхронизации с сервером:
@@ -38,8 +39,28 @@ public final class GraffitiWorldStore {
             boolean local,
             long drawingId,
             long seq,
+            UUID authorUuid,
             String authorName,
             List<GraffitiLayerData> layers) {
+        public DrawingSummary(
+                boolean local,
+                long drawingId,
+                long seq,
+                String authorName,
+                List<GraffitiLayerData> layers) {
+            this(local, drawingId, seq, null, authorName, layers);
+        }
+
+        public boolean isOwnedBy(UUID playerUuid, String playerName) {
+            if (local) {
+                return true;
+            }
+            if (authorUuid != null) {
+                return playerUuid != null && playerUuid.equals(authorUuid);
+            }
+            return playerName != null && !playerName.isBlank()
+                    && authorName != null && authorName.equalsIgnoreCase(playerName);
+        }
     }
 
     private static final int MAX_LAYERS_PER_SURFACE = 8;
@@ -353,6 +374,26 @@ public final class GraffitiWorldStore {
         clearServerAndPending();
     }
 
+    public synchronized boolean hasLocalDrawings() {
+        return !localStandaloneDrawings.isEmpty();
+    }
+
+    public synchronized boolean isServerDrawingOwnedBy(long drawingId, UUID playerUuid, String playerName) {
+        if (drawingId <= 0L) {
+            return false;
+        }
+        for (GraffitiLayerData layer : serverLayers) {
+            if (layer.drawingId() == drawingId) {
+                if (layer.authorUuid() != null) {
+                    return playerUuid != null && playerUuid.equals(layer.authorUuid());
+                }
+                return playerName != null && !playerName.isBlank()
+                        && layer.authorName() != null && layer.authorName().equalsIgnoreCase(playerName);
+            }
+        }
+        return false;
+    }
+
     public synchronized List<DrawingSummary> getDrawingSummaries(boolean includeServer, boolean includeLocal) {
         List<DrawingSummary> out = new ArrayList<>();
         if (includeServer) {
@@ -383,6 +424,7 @@ public final class GraffitiWorldStore {
                     local,
                     entry.getKey(),
                     first.seq(),
+                    first.authorUuid(),
                     first.authorName(),
                     List.copyOf(layers)));
         }
@@ -500,6 +542,7 @@ public final class GraffitiWorldStore {
                 serverCacheKey(wl),
                 wl.drawingId(),
                 wl.seq(),
+                wl.authorUuid(),
                 wl.authorName(),
                 pos,
                 wl.surfaceId(),

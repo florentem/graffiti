@@ -10,7 +10,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Скрывает прицел и хотбар, пока камера заморожена в режимах выделения и рисования граффити.
+ * Скрывает прицел, хотбар и чат, пока камера заморожена в режимах выделения и рисования граффити.
  */
 @Mixin(Hud.class)
 public abstract class HudFreezeMixin {
@@ -26,6 +26,16 @@ public abstract class HudFreezeMixin {
 
     @Inject(method = "extractHotbarAndDecorations", at = @At("HEAD"), cancellable = true)
     private void graffiti$hideHotbarWhenFrozen(
+            GuiGraphicsExtractor gui,
+            DeltaTracker deltaTracker,
+            CallbackInfo ci) {
+        if (CameraFreezeController.isFrozen()) {
+            ci.cancel();
+        }
+    }
+
+    @Inject(method = "extractChat", at = @At("HEAD"), cancellable = true)
+    private void graffiti$hideChatWhenFrozen(
             GuiGraphicsExtractor gui,
             DeltaTracker deltaTracker,
             CallbackInfo ci) {

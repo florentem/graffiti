@@ -27,7 +27,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * Клиентские команды мода Graffiti (/graffiti status, context, select, selection, reconnect, reload).
+ * Клиентские команды мода Graffiti (/graffiti ..., /whynograffiti).
  */
 public final class GraffitiCommands {
     private GraffitiCommands() {
@@ -37,113 +37,136 @@ public final class GraffitiCommands {
             GraffitiConfig config,
             WorldContextManager worldContextManager,
             SelectionController selectionController) {
-        ClientCommandRegistrationCallback.EVENT.register((dispatcher, buildContext) -> dispatcher.register(
-                ClientCommands.literal("graffiti")
-                        .executes(ctx -> showStatus(ctx.getSource(), config, worldContextManager, selectionController))
-                        .then(ClientCommands.literal("status")
-                                .executes(ctx -> showStatus(ctx.getSource(), config, worldContextManager, selectionController)))
-                        .then(ClientCommands.literal("context")
-                                .executes(ctx -> showContext(ctx.getSource(), config, worldContextManager)))
-                        .then(ClientCommands.literal("select")
-                                .executes(ctx -> {
-                                    selectionController.toggleSelectionMode(ctx.getSource().getClient());
-                                    return 1;
-                                }))
-                        .then(ClientCommands.literal("selection")
-                                .executes(ctx -> showSelection(ctx.getSource(), selectionController))
-                                .then(ClientCommands.literal("clear")
-                                        .executes(ctx -> {
-                                            selectionController.clearSelectionAndLocalDrawings();
-                                            ctx.getSource().sendFeedback(Component.translatable("graffiti.chat.selection_cleared")
-                                                    .withStyle(ChatFormatting.GRAY));
-                                            return 1;
-                                        })))
-                        .then(ClientCommands.literal("reconnect")
-                                .executes(ctx -> {
-                                    String msg = worldContextManager.requestReconnect(ctx.getSource().getClient());
-                                    ctx.getSource().sendFeedback(Component.literal(msg)
-                                            .withStyle(ChatFormatting.AQUA));
-                                    return 1;
-                                }))
-                        .then(ClientCommands.literal("reload")
-                                .executes(ctx -> {
-                                    config.reloadFromDisk();
-                                    try {
-                                        config.parsedServerUri();
-                                        ctx.getSource().sendFeedback(Component.translatable(
-                                                "graffiti.chat.config_reloaded", config.getServerUrl())
-                                                .withStyle(ChatFormatting.GREEN));
-                                    } catch (IllegalArgumentException e) {
-                                        ctx.getSource().sendFeedback(Component.translatable(
-                                                "graffiti.chat.config_invalid", e.getMessage())
-                                                .withStyle(ChatFormatting.RED));
-                                    }
-                                    return 1;
-                                }))
-                        .then(ClientCommands.literal("whitelist")
-                                .then(ClientCommands.literal("add")
-                                        .then(ClientCommands.argument("player", StringArgumentType.word())
-                                                .suggests((ctx, builder) -> suggestWhitelistTargets(
-                                                        ctx.getSource(), worldContextManager, false, builder))
-                                                .executes(ctx -> executeWhitelist(
-                                                        ctx.getSource(),
-                                                        worldContextManager,
-                                                        GraffitiProtocol.ADMIN_ACTION_ADD,
-                                                        StringArgumentType.getString(ctx, "player")))))
-                                .then(ClientCommands.literal("remove")
-                                        .then(ClientCommands.argument("player", StringArgumentType.word())
-                                                .suggests((ctx, builder) -> suggestWhitelistTargets(
-                                                        ctx.getSource(), worldContextManager, true, builder))
-                                                .executes(ctx -> executeWhitelist(
-                                                        ctx.getSource(),
-                                                        worldContextManager,
-                                                        GraffitiProtocol.ADMIN_ACTION_REMOVE,
-                                                        StringArgumentType.getString(ctx, "player")))))
-                                .then(ClientCommands.literal("list")
-                                        .executes(ctx -> executeWhitelist(
-                                                ctx.getSource(),
-                                                worldContextManager,
-                                                GraffitiProtocol.ADMIN_ACTION_LIST,
-                                                ""))))
-                        .then(ClientCommands.literal("mirror")
-                                .then(ClientCommands.literal("add")
-                                        .then(ClientCommands.argument("server", StringArgumentType.word())
-                                                .suggests((ctx, builder) -> suggestMirrorServers(
-                                                        worldContextManager, builder))
-                                                .executes(ctx -> executeMirrorAdd(
-                                                        ctx.getSource(),
-                                                        worldContextManager,
-                                                        StringArgumentType.getString(ctx, "server"),
-                                                        ""))
-                                                .then(ClientCommands.argument("targets", StringArgumentType.greedyString())
-                                                        .suggests((ctx, builder) -> suggestMirrorTargets(
-                                                                worldContextManager,
-                                                                StringArgumentType.getString(ctx, "server"),
-                                                                false,
-                                                                builder))
-                                                        .executes(ctx -> executeMirrorAdd(
-                                                                ctx.getSource(),
-                                                                worldContextManager,
-                                                                StringArgumentType.getString(ctx, "server"),
-                                                                StringArgumentType.getString(ctx, "targets"))))))
-                                .then(ClientCommands.literal("remove")
-                                        .then(ClientCommands.argument("server", StringArgumentType.word())
-                                                .suggests((ctx, builder) -> suggestMirrorServers(
-                                                        worldContextManager, builder))
-                                                .then(ClientCommands.argument("targets", StringArgumentType.greedyString())
-                                                        .suggests((ctx, builder) -> suggestMirrorTargets(
-                                                                worldContextManager,
-                                                                StringArgumentType.getString(ctx, "server"),
-                                                                true,
-                                                                builder))
-                                                        .executes(ctx -> executeMirrorRemove(
-                                                                ctx.getSource(),
-                                                                worldContextManager,
-                                                                StringArgumentType.getString(ctx, "server"),
-                                                                StringArgumentType.getString(ctx, "targets"))))))
-                                .then(ClientCommands.literal("list")
-                                        .executes(ctx -> executeMirrorList(ctx.getSource(), worldContextManager))))
-        ));
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, buildContext) -> {
+            dispatcher.register(
+                    ClientCommands.literal("whynograffiti")
+                            .executes(ctx -> showWhyNoGraffiti(ctx.getSource(), config, worldContextManager, selectionController))
+            );
+
+            dispatcher.register(
+                    ClientCommands.literal("graffiti")
+                            .executes(ctx -> showStatus(ctx.getSource(), config, worldContextManager, selectionController))
+                            .then(ClientCommands.literal("status")
+                                    .executes(ctx -> showStatus(ctx.getSource(), config, worldContextManager, selectionController)))
+                            .then(ClientCommands.literal("why")
+                                    .executes(ctx -> showWhyNoGraffiti(ctx.getSource(), config, worldContextManager, selectionController)))
+                            .then(ClientCommands.literal("context")
+                                    .executes(ctx -> showContext(ctx.getSource(), config, worldContextManager)))
+                            .then(ClientCommands.literal("select")
+                                    .executes(ctx -> {
+                                        selectionController.toggleSelectionMode(ctx.getSource().getClient());
+                                        return 1;
+                                    }))
+                            .then(ClientCommands.literal("selection")
+                                    .executes(ctx -> showSelection(ctx.getSource(), selectionController))
+                                    .then(ClientCommands.literal("clear")
+                                            .executes(ctx -> {
+                                                selectionController.clearSelectionAndLocalDrawings();
+                                                ctx.getSource().sendFeedback(Component.translatable("graffiti.chat.selection_cleared")
+                                                        .withStyle(ChatFormatting.GRAY));
+                                                return 1;
+                                            })))
+                            .then(ClientCommands.literal("reconnect")
+                                    .executes(ctx -> {
+                                        String msg = worldContextManager.requestReconnect(ctx.getSource().getClient());
+                                        ctx.getSource().sendFeedback(Component.literal(msg)
+                                                .withStyle(ChatFormatting.AQUA));
+                                        return 1;
+                                    }))
+                            .then(ClientCommands.literal("reload")
+                                    .executes(ctx -> {
+                                        config.reloadFromDisk();
+                                        try {
+                                            config.parsedServerUri();
+                                            ctx.getSource().sendFeedback(Component.translatable(
+                                                    "graffiti.chat.config_reloaded", config.getServerUrl())
+                                                    .withStyle(ChatFormatting.GREEN));
+                                        } catch (IllegalArgumentException e) {
+                                            ctx.getSource().sendFeedback(Component.translatable(
+                                                    "graffiti.chat.config_invalid", e.getMessage())
+                                                    .withStyle(ChatFormatting.RED));
+                                        }
+                                        return 1;
+                                    }))
+                            .then(ClientCommands.literal("whitelist")
+                                    .then(ClientCommands.literal("add")
+                                            .then(ClientCommands.argument("player", StringArgumentType.word())
+                                                    .suggests((ctx, builder) -> suggestWhitelistTargets(
+                                                            ctx.getSource(), worldContextManager, false, builder))
+                                                    .executes(ctx -> executeWhitelist(
+                                                            ctx.getSource(),
+                                                            worldContextManager,
+                                                            GraffitiProtocol.ADMIN_ACTION_ADD,
+                                                            StringArgumentType.getString(ctx, "player")))))
+                                    .then(ClientCommands.literal("remove")
+                                            .then(ClientCommands.argument("player", StringArgumentType.word())
+                                                    .suggests((ctx, builder) -> suggestWhitelistTargets(
+                                                            ctx.getSource(), worldContextManager, true, builder))
+                                                    .executes(ctx -> executeWhitelist(
+                                                            ctx.getSource(),
+                                                            worldContextManager,
+                                                            GraffitiProtocol.ADMIN_ACTION_REMOVE,
+                                                            StringArgumentType.getString(ctx, "player")))))
+                                    .then(ClientCommands.literal("list")
+                                            .executes(ctx -> executeWhitelist(
+                                                    ctx.getSource(),
+                                                    worldContextManager,
+                                                    GraffitiProtocol.ADMIN_ACTION_LIST,
+                                                    ""))))
+                            .then(ClientCommands.literal("mirror")
+                                    .then(ClientCommands.literal("add")
+                                            .then(ClientCommands.argument("server", StringArgumentType.word())
+                                                    .suggests((ctx, builder) -> suggestMirrorServers(
+                                                            worldContextManager, builder))
+                                                    .executes(ctx -> executeMirrorAdd(
+                                                            ctx.getSource(),
+                                                            worldContextManager,
+                                                            StringArgumentType.getString(ctx, "server"),
+                                                            ""))
+                                                    .then(ClientCommands.argument("targets", StringArgumentType.greedyString())
+                                                            .suggests((ctx, builder) -> suggestMirrorTargets(
+                                                                    worldContextManager,
+                                                                    StringArgumentType.getString(ctx, "server"),
+                                                                    false,
+                                                                    builder))
+                                                            .executes(ctx -> executeMirrorAdd(
+                                                                    ctx.getSource(),
+                                                                    worldContextManager,
+                                                                    StringArgumentType.getString(ctx, "server"),
+                                                                    StringArgumentType.getString(ctx, "targets"))))))
+                                    .then(ClientCommands.literal("remove")
+                                            .then(ClientCommands.argument("server", StringArgumentType.word())
+                                                    .suggests((ctx, builder) -> suggestMirrorServers(
+                                                            worldContextManager, builder))
+                                                    .then(ClientCommands.argument("targets", StringArgumentType.greedyString())
+                                                            .suggests((ctx, builder) -> suggestMirrorTargets(
+                                                                    worldContextManager,
+                                                                    StringArgumentType.getString(ctx, "server"),
+                                                                    true,
+                                                                    builder))
+                                                            .executes(ctx -> executeMirrorRemove(
+                                                                    ctx.getSource(),
+                                                                    worldContextManager,
+                                                                    StringArgumentType.getString(ctx, "server"),
+                                                                    StringArgumentType.getString(ctx, "targets"))))))
+                                    .then(ClientCommands.literal("list")
+                                            .executes(ctx -> executeMirrorList(ctx.getSource(), worldContextManager))))
+            );
+        });
+    }
+
+    private static int showWhyNoGraffiti(
+            FabricClientCommandSource source,
+            GraffitiConfig config,
+            WorldContextManager manager,
+            SelectionController selectionController) {
+        WorldContextManager.DiagnosticSnapshot snap = manager.snapshot();
+        GraffitiDiagnostics.DiagnosisReport report = GraffitiDiagnostics.analyze(
+                snap, config, selectionController.getSelectKeyDisplayName());
+        for (Component line : report.allLines()) {
+            source.sendFeedback(line);
+        }
+        return 1;
     }
 
     private static int showStatus(

@@ -7,6 +7,7 @@ import org.joml.Vector3f;
 import org.joml.Vector3fc;
 
 import java.util.Arrays;
+import java.util.UUID;
 
 /**
  * Неизменяемый слой граффити на конкретном кваде 3D-модели блока
@@ -16,6 +17,7 @@ public record GraffitiLayerData(
         String cacheKey,
         long drawingId,
         long seq,
+        UUID authorUuid,
         String authorName,
         BlockPos blockPos,
         int surfaceId,
@@ -35,10 +37,52 @@ public record GraffitiLayerData(
         pixelsArgb = Arrays.copyOf(pixelsArgb, pixelsArgb.length);
     }
 
+    public GraffitiLayerData(
+            String cacheKey,
+            long drawingId,
+            long seq,
+            String authorName,
+            BlockPos blockPos,
+            int surfaceId,
+            int face,
+            Vector3fc p0,
+            Vector3fc p1,
+            Vector3fc p2,
+            Vector3fc p3,
+            Vec3 normal,
+            int width,
+            int height,
+            long blockHash,
+            int[] pixelsArgb,
+            long revision) {
+        this(cacheKey, drawingId, seq, null, authorName, blockPos, surfaceId, face,
+                p0, p1, p2, p3, normal, width, height, blockHash, pixelsArgb, revision);
+    }
+
     public static GraffitiLayerData fromQuadVerts48(
             String cacheKey,
             long drawingId,
             long seq,
+            String authorName,
+            BlockPos blockPos,
+            int surfaceId,
+            int face,
+            byte[] quadVerts48,
+            int width,
+            int height,
+            long blockHash,
+            int[] pixelsArgb,
+            long revision) {
+        return fromQuadVerts48(
+                cacheKey, drawingId, seq, null, authorName, blockPos, surfaceId, face,
+                quadVerts48, width, height, blockHash, pixelsArgb, revision);
+    }
+
+    public static GraffitiLayerData fromQuadVerts48(
+            String cacheKey,
+            long drawingId,
+            long seq,
+            UUID authorUuid,
             String authorName,
             BlockPos blockPos,
             int surfaceId,
@@ -56,7 +100,7 @@ public record GraffitiLayerData(
         Vector3fc p3 = new Vector3f(v[9], v[10], v[11]);
         Vec3 normal = RayTriangleMath.computeNormal(p0, p1, p2);
         return new GraffitiLayerData(
-                cacheKey, drawingId, seq, authorName,
+                cacheKey, drawingId, seq, authorUuid, authorName,
                 blockPos.immutable(), surfaceId, face,
                 p0, p1, p2, p3, normal,
                 width, height, blockHash, pixelsArgb, revision);

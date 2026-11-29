@@ -222,4 +222,40 @@ class GraffitiWorldStoreTest {
         assertEquals(1, store.collectRenderableLayers().size());
         assertEquals(56L, store.collectRenderableLayers().get(0).data().drawingId());
     }
+
+    @Test
+    void tracksAuthorUuidOwnershipForSelfDeletionAndLocalDrawings() {
+        GraffitiWorldStore store = new GraffitiWorldStore();
+        byte[] qv = RayTriangleMath.packQuadVerts(
+                new Vector3f(1, 1, 0),
+                new Vector3f(1, 0, 0),
+                new Vector3f(0, 0, 0),
+                new Vector3f(0, 1, 0));
+        int[] px = new int[16 * 16];
+        px[0] = MapArtPalette.argb(4, MapArtPalette.Tone.HIGH);
+
+        UUID alexUuid = UUID.fromString("11111111-1111-1111-1111-111111111111");
+        UUID steveUuid = UUID.fromString("22222222-2222-2222-2222-222222222222");
+
+        store.applySnapshotBatch(new GraffitiProtocol.SnapshotBatch(0, 1, List.of(
+                new GraffitiProtocol.WireLayer(101L, 1L, alexUuid, "AlexOldName", 1000L, 1, 64, 1, 0, 2, qv, 1, 16, 16, 1L, px),
+                new GraffitiProtocol.WireLayer(102L, 2L, steveUuid, "Steve", 2000L, 2, 64, 1, 0, 2, qv, 1, 16, 16, 1L, px)
+        )));
+
+        // Ownership matches by UUID even if display name changed.
+        assertTrue(store.isServerDrawingOwnedBy(101L, alexUuid, "AlexNewName"));
+        assertFalse(store.isServerDrawingOwnedBy(102L, alexUuid, "AlexNewName"));
+        assertFalse(store.isServerDrawingOwnedBy(999L, alexUuid, "AlexNewName"));
+
+        List<GraffitiWorldStore.DrawingSummary> summaries = store.getDrawingSummaries(true, false);
+        assertEquals(2, summaries.size());
+        assertTrue(summaries.get(0).isOwnedBy(alexUuid, "AlexNewName"));
+        assertFalse(summaries.get(1).isOwnedBy(alexUuid, "AlexNewName"));
+
+        assertFalse(store.hasLocalDrawings());
+        GraffitiLayerData localLayer = GraffitiLayerData.fromQuadVerts48(
+                "live", 0L, 0L, "", new BlockPos(3, 64, 3), 0, 2, qv, 16, 16, 1L, px, 1L);
+        store.addLocalStandaloneDrawing(List.of(localLayer), "Alex");
+        assertTrue(store.hasLocalDrawings());
+    }
 }

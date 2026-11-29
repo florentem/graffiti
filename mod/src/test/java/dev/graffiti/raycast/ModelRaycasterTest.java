@@ -3,6 +3,7 @@ package dev.graffiti.raycast;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.Identifier;
+import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
@@ -105,5 +106,16 @@ class ModelRaycasterTest {
         assertEquals(new BlockPos(10, 64, 20), hit.pos());
         assertTrue(hit.texelX() >= 8 && hit.texelX() < 16);
         assertTrue(hit.texelY() >= 8 && hit.texelY() < 16);
+    }
+
+    @Test
+    void ignoresInvisibleNonEntityBlocksSuchAsLightAndBarriers() {
+        assertFalse(BakedModelCache.isRenderableBlockState(null));
+        assertFalse(BakedModelCache.isRenderableProperties(true, RenderShape.INVISIBLE, false));
+        assertFalse(BakedModelCache.isRenderableProperties(true, RenderShape.MODEL, false));
+        assertFalse(BakedModelCache.isRenderableProperties(false, RenderShape.INVISIBLE, false));
+        assertTrue(BakedModelCache.isRenderableProperties(false, RenderShape.MODEL, false));
+        assertTrue(BakedModelCache.isRenderableProperties(false, RenderShape.MODEL, true));
+        assertTrue(BakedModelCache.isRenderableProperties(false, RenderShape.INVISIBLE, true));
     }
 }

@@ -9,13 +9,19 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class GraffitiLangTest {
     private static final Pattern CYRILLIC = Pattern.compile("[\\p{IsCyrillic}]");
+    private static final Pattern TRANSLATABLE_LITERAL =
+            Pattern.compile("(?:Component\\.translatable|GraffitiText\\.tr)\\s*\\(\\s*\"(graffiti\\.[a-z0-9_.]+)\"");
 
     @Test
     void englishAndRussianLocalesHaveIdenticalKeysAndCleanScripts() throws IOException {
@@ -32,6 +38,23 @@ class GraffitiLangTest {
         }
         for (Map.Entry<String, String> e : ru.entrySet()) {
             assertFalse(e.getValue().isBlank(), "Blank ru_ru value for key " + e.getKey());
+        }
+    }
+
+    @Test
+    void allTranslatableKeyLiteralsExistInLocales() throws IOException {
+        Map<String, String> en = loadLang("/assets/graffiti/lang/en_us.json");
+        Path mainSrc = Path.of("src/main/java");
+        assertTrue(Files.isDirectory(mainSrc), "Expected src/main/java directory");
+        try (Stream<Path> files = Files.walk(mainSrc)) {
+            for (Path p : files.filter(f -> f.toString().endsWith(".java")).toList()) {
+                String content = Files.readString(p, StandardCharsets.UTF_8);
+                Matcher m = TRANSLATABLE_LITERAL.matcher(content);
+                while (m.find()) {
+                    String key = m.group(1);
+                    assertTrue(en.containsKey(key), "Missing translation key '" + key + "' referenced in " + p);
+                }
+            }
         }
     }
 

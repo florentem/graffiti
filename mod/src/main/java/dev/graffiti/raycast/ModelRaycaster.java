@@ -89,7 +89,7 @@ public final class ModelRaycaster {
         return raycastVisibleTexel(client, origin, dir, maxDistance, (bx, by, bz, onlyIfSpecialNeighbor) -> {
             mutablePos.set(bx, by, bz);
             BlockState state = level.getBlockState(mutablePos);
-            if (state.isAir()) {
+            if (!BakedModelCache.isRenderableBlockState(state)) {
                 return onlyIfSpecialNeighbor ? null : List.of();
             }
             if (onlyIfSpecialNeighbor && !state.hasOffsetFunction() && !state.hasBlockEntity()) {

@@ -180,7 +180,7 @@ type UpdatePushMsg struct {
 	Layers []WireLayer
 }
 
-// DeleteMsg запрашивает удаление рисунка целиком по его drawingId (только администратор).
+// DeleteMsg requests soft-deletion of a drawing by drawingId (allowed for admins or the drawing author).
 type DeleteMsg struct {
 	DrawingID int64
 }

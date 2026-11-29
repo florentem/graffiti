@@ -44,6 +44,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
  * Координатор определения сети, бэкенда и измерения, а также жизненного цикла синхронизации.
@@ -65,15 +66,28 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
 
     private static volatile WorldContextManager instance;
 
+    public enum SyncDisabledKind {
+        NONE,
+        NOT_CONNECTED,
+        DISCONNECTED,
+        SINGLEPLAYER,
+        NO_SERVER_DATA,
+        REALMS,
+        LAN,
+        EMPTY_ADDRESS
+    }
+
     /**
-     * Снимок текущего контекста для команды /graffiti context и UI.
+     * Снимок текущего контекста для команды /graffiti context, /whynograffiti и UI.
      */
     public record DiagnosticSnapshot(
             boolean syncEnabled,
+            SyncDisabledKind syncDisabledKind,
             String disabledReason,
             String rawAddress,
             String normalizedAddress,
             GraffitiWsClient.ConnectionState wsState,
+            GraffitiWsClient.FailureKind wsFailureKind,
             String wsStatusMessage,
             boolean isAdmin,
             GraffitiProtocol.ContextAck contextAck,
@@ -88,14 +102,27 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             int fingerprintsSent,
             int fingerprintsPending,
             boolean worldContextPending,
+            boolean worldContextSentForLevel,
             ChunkPos lastSubscribedCenter,
-            String lastServerError) {
+            String lastServerError,
+            int lastServerErrorCode,
+            String lastServerErrorRawMessage,
+            String modVersion,
+            String playerName,
+            UUID playerUuid,
+            boolean hasMinecraftSessionToken,
+            boolean autoConnectEnabled,
+            boolean autoReconnectEligible,
+            int reconnectAttemptCount,
+            long nextReconnectDelayMs) {
     }
 
     private final GraffitiConfig config;
+    private final String clientModVersion;
     private final GraffitiWsClient wsClient;
     private final GraffitiWorldStore worldStore;
     private final List<Runnable> renderResetHooks = new ArrayList<>();
+    private volatile Supplier<List<GraffitiLayerData>> unexpectedExitLayersSupplier;
 
     private volatile boolean worldInfoPayloadRegisteredByUs = false;
     private volatile boolean connectionAttemptedForCurrentMcServer = false;
@@ -104,6 +131,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
     private int reconnectAttemptCount = 0;
     private boolean explicitReconnectPending = false;
     private boolean shownAuthErrorForCurrentMcServer = false;
+    private int pendingDisconnectFlushReqId = 0;
 
     // Состояние Origin между ClientPacketListenerMixin и AFTER_CLIENT_LEVEL_CHANGE (поток клиента).
     private boolean hasPendingOrigin = false;
@@ -111,6 +139,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
 
     // Текущая оценка цели подключения (null = синхронизация активна).
     private boolean syncEnabled = false;
+    private SyncDisabledKind syncDisabledKind = SyncDisabledKind.NOT_CONNECTED;
     private String disabledReason = GraffitiText.tr("graffiti.sync.not_connected");
     private String rawAddress = "";
 
@@ -150,10 +179,42 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
     private final Map<String, List<String>> knownMirrors = Collections.synchronizedMap(new LinkedHashMap<>());
 
     public WorldContextManager(GraffitiConfig config, String clientModVersion, GraffitiWorldStore worldStore) {
+        this(config, clientModVersion, worldStore, new MojangAuthBridge());
+    }
+
+    WorldContextManager(
+            GraffitiConfig config,
+            String clientModVersion,
+            GraffitiWorldStore worldStore,
+            GraffitiWsClient.MojangAuthenticator authenticator) {
         this.config = Objects.requireNonNull(config, "config");
+        this.clientModVersion = Objects.requireNonNull(clientModVersion, "clientModVersion");
         this.worldStore = Objects.requireNonNull(worldStore, "worldStore");
-        this.wsClient = new GraffitiWsClient(config, clientModVersion, new MojangAuthBridge(), this);
+        this.wsClient = new GraffitiWsClient(config, clientModVersion, authenticator, this);
         instance = this;
+    }
+
+    GraffitiWsClient getWsClientForTest() {
+        return wsClient;
+    }
+
+    void setSyncEnabledForTest(boolean enabled) {
+        this.syncEnabled = enabled;
+    }
+
+    void triggerDisconnectFlushForTest(String reason) {
+        int extraReqId = tryAutoSaveActiveDrawingOnServerExit("test_disconnect");
+        int flushReqId = pendingDisconnectFlushReqId > 0 ? pendingDisconnectFlushReqId : extraReqId;
+        pendingDisconnectFlushReqId = 0;
+        if (flushReqId > 0) {
+            wsClient.flushAndDisconnect(reason, flushReqId, 2500L);
+        } else {
+            wsClient.disconnect(reason);
+        }
+    }
+
+    public void setUnexpectedExitLayersSupplier(Supplier<List<GraffitiLayerData>> supplier) {
+        this.unexpectedExitLayersSupplier = supplier;
     }
 
     public GraffitiWorldStore getWorldStore() {
@@ -172,8 +233,20 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         return isAuthenticatedAdmin() && latestContextAck != null;
     }
 
+    public boolean isOnlineSynced() {
+        return syncEnabled && wsClient.isAuthenticated() && latestContextAck != null;
+    }
+
+    public UUID getAuthenticatedPlayerUuid() {
+        return wsClient.getAuthenticatedUuid();
+    }
+
+    public String getAuthenticatedPlayerName() {
+        return wsClient.getAuthenticatedUsername();
+    }
+
     public boolean canManageLayers() {
-        return !syncEnabled || isOnlineAdmin();
+        return !syncEnabled || isOnlineSynced() || worldStore.hasLocalDrawings();
     }
 
     public Optional<Component> checkAdminCommandAccess() {
@@ -270,13 +343,21 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
     }
 
     public boolean deleteDrawing(long drawingId) {
+        return deleteDrawing(false, drawingId);
+    }
+
+    public boolean deleteDrawing(boolean local, long drawingId) {
         if (drawingId <= 0L) {
             return false;
         }
-        if (!syncEnabled) {
+        if (local || !syncEnabled) {
             return worldStore.removeLocalStandaloneDrawing(drawingId);
         }
-        if (!isOnlineAdmin()) {
+        if (!isOnlineSynced()) {
+            return false;
+        }
+        if (!isOnlineAdmin()
+                && !worldStore.isServerDrawingOwnedBy(drawingId, getAuthenticatedPlayerUuid(), getAuthenticatedPlayerName())) {
             return false;
         }
         return wsClient.sendDelete(drawingId) > 0;
@@ -300,11 +381,22 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
     }
 
     public SubmitResult submitDrawingWithResult(List<GraffitiLayerData> layers) {
+        int reqId = submitDrawingReturningRequestId(layers);
+        if (reqId > 0) {
+            return SubmitResult.SENT;
+        }
+        return reqId == -1 ? SubmitResult.TOO_LARGE : SubmitResult.UNAVAILABLE;
+    }
+
+    /**
+     * Returns >0 (requestId) when sent, -1 when too large, 0 when unavailable.
+     */
+    public int submitDrawingReturningRequestId(List<GraffitiLayerData> layers) {
         if (layers == null || layers.isEmpty() || !wsClient.isAuthenticated() || latestContextAck == null) {
-            return SubmitResult.UNAVAILABLE;
+            return 0;
         }
         if (layers.size() > MAX_CREATE_LAYERS) {
-            return SubmitResult.TOO_LARGE;
+            return -1;
         }
         int totalOpaque = 0;
         List<GraffitiProtocol.CreateLayer> wireLayers = new ArrayList<>(layers.size());
@@ -315,7 +407,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                 }
             }
             if (totalOpaque > MAX_CREATE_TEXELS) {
-                return SubmitResult.TOO_LARGE;
+                return -1;
             }
             byte[] compressed = GraffitiProtocol.compressArgbToZlibRgba8BinaryAlpha(
                     d.pixelsArgb(), d.width(), d.height());
@@ -334,13 +426,13 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         int reqId = wsClient.allocateRequestId();
         byte[] frame = GraffitiProtocol.encodeCreate(reqId, wireLayers);
         if (frame.length > MAX_CREATE_FRAME_BYTES) {
-            return SubmitResult.TOO_LARGE;
+            return -1;
         }
         if (!wsClient.sendPreparedCreateFrame(frame)) {
-            return SubmitResult.UNAVAILABLE;
+            return 0;
         }
         worldStore.addPendingUpload(reqId, layers);
-        return SubmitResult.SENT;
+        return reqId;
     }
 
     public static WorldContextManager getInstance() {
@@ -362,7 +454,13 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
     public void registerEvents() {
         ClientLifecycleEvents.CLIENT_STARTED.register(client -> registerWorldInfoQueryPayloadSafely());
 
-        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> wsClient.shutdown());
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
+            int stopFlushReqId = tryAutoSaveActiveDrawingOnServerExit("client_stopping");
+            if (stopFlushReqId > 0) {
+                wsClient.flushAndDisconnect(GraffitiText.tr("graffiti.ws.disconnect.shutdown"), stopFlushReqId, 1500L);
+            }
+            wsClient.shutdown();
+        });
 
         ClientPlayConnectionEvents.INIT.register((handler, client) -> {
             activeConnection = handler;
@@ -371,11 +469,13 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             nextReconnectAtMs = 0L;
             explicitReconnectPending = false;
             shownAuthErrorForCurrentMcServer = false;
+            pendingDisconnectFlushReqId = 0;
             resetLevelState();
         });
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             activeConnection = handler;
+            pendingDisconnectFlushReqId = 0;
             evaluateTarget(client, handler);
             if (!syncEnabled) {
                 if (wsClient.getState() != GraffitiWsClient.ConnectionState.DISCONNECTED) {
@@ -394,6 +494,9 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         });
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            int extraReqId = tryAutoSaveActiveDrawingOnServerExit("disconnect");
+            int flushReqId = pendingDisconnectFlushReqId > 0 ? pendingDisconnectFlushReqId : extraReqId;
+            pendingDisconnectFlushReqId = 0;
             activeConnection = null;
             connectionAttemptedForCurrentMcServer = false;
             reconnectAttemptCount = 0;
@@ -403,10 +506,16 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             hasPendingOrigin = false;
             resetLevelState();
             syncEnabled = false;
+            syncDisabledKind = SyncDisabledKind.DISCONNECTED;
             adminRole = false;
             disabledReason = GraffitiText.tr("graffiti.sync.disconnected");
             rawAddress = "";
-            wsClient.disconnect(GraffitiText.tr("graffiti.ws.disconnect.mc_left"));
+            String reason = GraffitiText.tr("graffiti.ws.disconnect.mc_left");
+            if (flushReqId > 0) {
+                wsClient.flushAndDisconnect(reason, flushReqId, 2500L);
+            } else {
+                wsClient.disconnect(reason);
+            }
         });
 
         ServerboundPlayChannelEvents.REGISTER.register((handler, sender, client, channels) -> {
@@ -471,6 +580,10 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
     public static void onLevelCleared() {
         WorldContextManager mgr = instance;
         if (mgr != null) {
+            int flushReqId = mgr.tryAutoSaveActiveDrawingOnServerExit("level_cleared");
+            if (flushReqId > 0) {
+                mgr.pendingDisconnectFlushReqId = flushReqId;
+            }
             mgr.resetLevelState();
         }
     }
@@ -492,11 +605,33 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
     }
 
     private void onMarkOrigin(ClientPacketListener connection, boolean viaLogin) {
+        if (!viaLogin && activeLevel != null) {
+            tryAutoSaveActiveDrawingOnServerExit("respawn_transition");
+        }
         if (connection != null) {
             activeConnection = connection;
         }
         hasPendingOrigin = true;
         pendingViaLogin = viaLogin;
+    }
+
+    private int tryAutoSaveActiveDrawingOnServerExit(String trigger) {
+        Supplier<List<GraffitiLayerData>> supplier = unexpectedExitLayersSupplier;
+        if (supplier == null || !isOnlineSynced()) {
+            return 0;
+        }
+        List<GraffitiLayerData> layers = supplier.get();
+        if (layers == null || layers.isEmpty()) {
+            return 0;
+        }
+        int reqId = submitDrawingReturningRequestId(layers);
+        if (reqId > 0) {
+            LOGGER.info("Auto-saving unsaved graffiti drawing ({} layers, reqId={}) on {}", layers.size(), reqId, trigger);
+            return reqId;
+        }
+        LOGGER.warn("Failed to auto-save unsaved graffiti drawing ({} layers, status={}) on {}",
+                layers.size(), reqId, trigger);
+        return 0;
     }
 
     private void onAfterLevelChange(Minecraft client, ClientLevel level) {
@@ -800,14 +935,36 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
     }
 
     public DiagnosticSnapshot snapshot() {
+        String playerName = wsClient.getAuthenticatedUsername();
+        UUID playerUuid = wsClient.getAuthenticatedUuid();
+        boolean hasMcToken = false;
+        try {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null && mc.getUser() != null) {
+                if (playerName == null || playerName.isBlank()) {
+                    playerName = mc.getUser().getName();
+                }
+                if (playerUuid == null) {
+                    playerUuid = mc.getUser().getProfileId();
+                }
+                String accessToken = mc.getUser().getAccessToken();
+                hasMcToken = accessToken != null && !accessToken.isBlank();
+            }
+        } catch (Throwable ignored) {
+        }
+        long now = System.currentTimeMillis();
+        long reconnectDelayMs = nextReconnectAtMs > now ? (nextReconnectAtMs - now) : 0L;
+
         return new DiagnosticSnapshot(
                 syncEnabled,
+                syncDisabledKind,
                 disabledReason,
                 rawAddress,
                 ServerAddressUtil.normalizeForDisplay(rawAddress),
                 wsClient.getState(),
+                wsClient.getFailureKind(),
                 wsClient.getLastStatusMessage(),
-                wsClient.isAdmin(),
+                isAuthenticatedAdmin(),
                 latestContextAck,
                 currentDimId,
                 currentDimTypeId,
@@ -820,13 +977,25 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                 fingerprintsSent,
                 pendingFingerprints.size(),
                 worldContextPending,
+                worldContextSentForLevel,
                 lastSubscribedCenter,
-                lastServerError);
+                lastServerError,
+                lastServerErrorCode,
+                lastServerErrorRawMessage,
+                clientModVersion,
+                playerName == null ? "" : playerName,
+                playerUuid,
+                hasMcToken,
+                config.isAutoConnect(),
+                wsClient.isAutoReconnectEligible(),
+                reconnectAttemptCount,
+                reconnectDelayMs);
     }
 
     private void evaluateTarget(Minecraft client, ClientPacketListener connection) {
         if (client.isLocalServer() || client.hasSingleplayerServer() || client.getSingleplayerServer() != null) {
             syncEnabled = false;
+            syncDisabledKind = SyncDisabledKind.SINGLEPLAYER;
             disabledReason = GraffitiText.tr("graffiti.sync.singleplayer");
             rawAddress = "";
             return;
@@ -839,30 +1008,35 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         }
         if (data == null) {
             syncEnabled = false;
+            syncDisabledKind = SyncDisabledKind.NO_SERVER_DATA;
             disabledReason = GraffitiText.tr("graffiti.sync.no_server_data");
             rawAddress = "";
             return;
         }
         if (data.isRealm()) {
             syncEnabled = false;
+            syncDisabledKind = SyncDisabledKind.REALMS;
             disabledReason = GraffitiText.tr("graffiti.sync.realms");
             rawAddress = data.ip != null ? data.ip : "";
             return;
         }
         if (data.isLan()) {
             syncEnabled = false;
+            syncDisabledKind = SyncDisabledKind.LAN;
             disabledReason = GraffitiText.tr("graffiti.sync.lan");
             rawAddress = data.ip != null ? data.ip : "";
             return;
         }
         if (data.ip == null || data.ip.isBlank()) {
             syncEnabled = false;
+            syncDisabledKind = SyncDisabledKind.EMPTY_ADDRESS;
             disabledReason = GraffitiText.tr("graffiti.sync.empty_address");
             rawAddress = "";
             return;
         }
 
         syncEnabled = true;
+        syncDisabledKind = SyncDisabledKind.NONE;
         disabledReason = "";
         rawAddress = data.ip.trim();
     }
