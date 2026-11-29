@@ -32,6 +32,8 @@ var (
 	ErrLimitLayersPerFace = errors.New("per-surface layer limit exceeded")
 	ErrDrawingNotFound    = errors.New("drawing not found or already deleted")
 	ErrNotDrawingAuthor   = errors.New("only the author can edit this drawing")
+	ErrRestoreForbidden   = errors.New("you can restore only your own drawings that you deleted yourself")
+	ErrNotDeleted         = errors.New("drawing is not deleted")
 	ErrDeleteForbidden    = errors.New("permission denied: you can only delete your own drawings")
 )
 
@@ -336,7 +338,11 @@ func (s *Store) QueryLayersInChunks(
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
+	return scanStoredLayers(rows)
+}
 
+// scanStoredLayers читает строки слоёв в колонках QueryLayersInChunks.
+func scanStoredLayers(rows *sql.Rows) ([]StoredLayer, error) {
 	var out []StoredLayer
 	for rows.Next() {
 		var item StoredLayer
@@ -641,4 +647,205 @@ func (s *Store) EditDrawing(ctx context.Context, p EditDrawingParams) (EditDrawi
 		return EditDrawingResult{}, err
 	}
 	return EditDrawingResult{Seq: seq, OpaqueTexels: totalOpaque, StoredLayers: stored}, nil
+}
+
+// DeletedDrawing — запись журнала удалений: кто, когда и где (габариты по блокам слоёв).
+type DeletedDrawing struct {
+	ID               int64
+	Seq              int64
+	AuthorUUID       string
+	AuthorName       string
+	DeletedBy        string
+	DeletedAt        int64
+	ServerID         int64
+	BackendID        int64
+	DimensionID      string
+	Layers           int
+	MinX, MinY, MinZ int32
+	MaxX, MaxY, MaxZ int32
+}
+
+// DeletedFilter ограничивает журнал удалений.
+type DeletedFilter struct {
+	// AnyWorld — без фильтра по миру (консоль сервера); иначе только ServerID/BackendID/DimensionID.
+	AnyWorld    bool
+	ServerID    int64
+	BackendID   int64
+	DimensionID string
+	// SelfDeletedBy — только рисунки этого игрока, удалённые им самим (для не-админов).
+	SelfDeletedBy string
+}
+
+// ListDeletedDrawings возвращает последние soft-deleted рисунки, новые первыми.
+func (s *Store) ListDeletedDrawings(ctx context.Context, f DeletedFilter, limit int) ([]DeletedDrawing, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	query := `
+		SELECT d.id, d.seq, d.author_uuid, d.author_name, COALESCE(d.deleted_by, ''), d.deleted_at,
+		       d.server_id, d.backend_id, d.dimension_id,
+		       COUNT(l.drawing_id),
+		       COALESCE(MIN(l.block_x), 0), COALESCE(MIN(l.block_y), 0), COALESCE(MIN(l.block_z), 0),
+		       COALESCE(MAX(l.block_x), 0), COALESCE(MAX(l.block_y), 0), COALESCE(MAX(l.block_z), 0)
+		FROM drawings d
+		LEFT JOIN layers l ON l.drawing_id = d.id
+		WHERE d.deleted_at IS NOT NULL`
+	var args []any
+	if !f.AnyWorld {
+		query += ` AND d.server_id = ? AND d.backend_id = ? AND d.dimension_id = ?`
+		args = append(args, f.ServerID, f.BackendID, f.DimensionID)
+	}
+	if f.SelfDeletedBy != "" {
+		query += ` AND d.author_uuid = ? AND d.deleted_by = ?`
+		args = append(args, f.SelfDeletedBy, f.SelfDeletedBy)
+	}
+	query += ` GROUP BY d.id ORDER BY d.deleted_at DESC, d.id DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []DeletedDrawing
+	for rows.Next() {
+		var d DeletedDrawing
+		if err := rows.Scan(&d.ID, &d.Seq, &d.AuthorUUID, &d.AuthorName, &d.DeletedBy, &d.DeletedAt,
+			&d.ServerID, &d.BackendID, &d.DimensionID, &d.Layers,
+			&d.MinX, &d.MinY, &d.MinZ, &d.MaxX, &d.MaxY, &d.MaxZ); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// RestoreDrawingParams — снятие soft-delete с рисунка.
+type RestoreDrawingParams struct {
+	DrawingID     int64
+	RequesterUUID string
+	// Admin — может восстановить любой рисунок; иначе только свой и удалённый им самим.
+	Admin bool
+	// AnyWorld — консоль: без проверки мира; иначе рисунок должен быть в ServerID/BackendID/DimensionID.
+	AnyWorld             bool
+	ServerID             int64
+	BackendID            int64
+	DimensionID          string
+	MaxDrawingsPerPlayer int
+	MaxTexelsPerPlayer   int64
+	MaxLayersPerFace     int
+}
+
+// RestoreDrawingResult — восстановленный рисунок (drawing_id и seq исходные) с мирами для рассылки.
+type RestoreDrawingResult struct {
+	DrawingID    int64
+	Seq          int64
+	AuthorName   string
+	ServerID     int64
+	BackendID    int64
+	DimensionID  string
+	StoredLayers []StoredLayer
+}
+
+// RestoreDrawing снимает soft-delete, сохраняя drawing_id и место в стеке (seq). Не даёт превысить квоты
+// автора и лимит слоёв на поверхности — тогда возвращает понятную причину и ничего не меняет.
+func (s *Store) RestoreDrawing(ctx context.Context, p RestoreDrawingParams) (RestoreDrawingResult, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RestoreDrawingResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var r RestoreDrawingResult
+	var authorUUID, deletedBy string
+	var deletedAt sql.NullInt64
+	var opaque int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT seq, author_uuid, author_name, COALESCE(deleted_by, ''), deleted_at, server_id, backend_id, dimension_id, opaque_texels
+		FROM drawings WHERE id = ?
+	`, p.DrawingID).Scan(&r.Seq, &authorUUID, &r.AuthorName, &deletedBy, &deletedAt, &r.ServerID, &r.BackendID, &r.DimensionID, &opaque)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RestoreDrawingResult{}, ErrDrawingNotFound
+	}
+	if err != nil {
+		return RestoreDrawingResult{}, err
+	}
+	if !p.AnyWorld && (r.ServerID != p.ServerID || r.BackendID != p.BackendID || r.DimensionID != p.DimensionID) {
+		return RestoreDrawingResult{}, ErrDrawingNotFound
+	}
+	if !deletedAt.Valid {
+		return RestoreDrawingResult{}, ErrNotDeleted
+	}
+	if !p.Admin && (authorUUID != p.RequesterUUID || deletedBy != p.RequesterUUID) {
+		// После удаления админом игрок свой рисунок не вернёт.
+		return RestoreDrawingResult{}, ErrRestoreForbidden
+	}
+	r.DrawingID = p.DrawingID
+
+	var playerDrawings int
+	var playerTexels int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*), COALESCE(SUM(opaque_texels), 0) FROM drawings WHERE author_uuid = ? AND deleted_at IS NULL
+	`, authorUUID).Scan(&playerDrawings, &playerTexels); err != nil {
+		return RestoreDrawingResult{}, err
+	}
+	if playerDrawings+1 > p.MaxDrawingsPerPlayer {
+		return RestoreDrawingResult{}, fmt.Errorf("%w: author already has %d/%d drawings", ErrLimitDrawings, playerDrawings, p.MaxDrawingsPerPlayer)
+	}
+	if playerTexels+opaque > p.MaxTexelsPerPlayer {
+		return RestoreDrawingResult{}, fmt.Errorf("%w: author texels %d+%d > %d", ErrLimitTexels, playerTexels, opaque, p.MaxTexelsPerPlayer)
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT l.block_x, l.block_y, l.block_z, l.surface_id,
+		       (SELECT COUNT(*) FROM layers l2 INNER JOIN drawings d2 ON d2.id = l2.drawing_id
+		        WHERE d2.deleted_at IS NULL AND d2.server_id = ? AND d2.backend_id = ? AND d2.dimension_id = ?
+		          AND l2.block_x = l.block_x AND l2.block_y = l.block_y AND l2.block_z = l.block_z
+		          AND l2.surface_id = l.surface_id)
+		FROM layers l WHERE l.drawing_id = ?
+	`, r.ServerID, r.BackendID, r.DimensionID, p.DrawingID)
+	if err != nil {
+		return RestoreDrawingResult{}, err
+	}
+	for rows.Next() {
+		var x, y, z int32
+		var surface, cnt int
+		if err := rows.Scan(&x, &y, &z, &surface, &cnt); err != nil {
+			_ = rows.Close()
+			return RestoreDrawingResult{}, err
+		}
+		if cnt >= p.MaxLayersPerFace {
+			_ = rows.Close()
+			return RestoreDrawingResult{}, fmt.Errorf("%w: surface (%d,%d,%d surface=%d) already has %d/%d layers",
+				ErrLimitLayersPerFace, x, y, z, surface, cnt, p.MaxLayersPerFace)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return RestoreDrawingResult{}, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE drawings SET deleted_at = NULL, deleted_by = NULL WHERE id = ?`, p.DrawingID); err != nil {
+		return RestoreDrawingResult{}, err
+	}
+	layerRows, err := tx.QueryContext(ctx, `
+		SELECT
+			l.drawing_id, d.seq, d.author_uuid, d.author_name, d.created_at,
+			l.block_x, l.block_y, l.block_z, l.surface_id, l.face, l.quad_verts,
+			l.chunk_x, l.chunk_z, l.texel_format, l.width, l.height, l.texels, l.block_hash
+		FROM layers l INNER JOIN drawings d ON d.id = l.drawing_id
+		WHERE l.drawing_id = ?
+		ORDER BY l.block_x, l.block_y, l.block_z, l.surface_id
+	`, p.DrawingID)
+	if err != nil {
+		return RestoreDrawingResult{}, err
+	}
+	r.StoredLayers, err = scanStoredLayers(layerRows)
+	_ = layerRows.Close()
+	if err != nil {
+		return RestoreDrawingResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return RestoreDrawingResult{}, err
+	}
+	return r, nil
 }

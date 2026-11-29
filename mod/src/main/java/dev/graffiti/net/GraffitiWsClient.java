@@ -66,6 +66,9 @@ public final class GraffitiWsClient {
         default void onEditAck(int requestId, GraffitiProtocol.EditAck ack) {
         }
 
+        default void onRestoreAck(int requestId, GraffitiProtocol.RestoreAck ack) {
+        }
+
         default void onSnapshot(GraffitiProtocol.SnapshotBatch batch) {
         }
 
@@ -550,6 +553,14 @@ public final class GraffitiWsClient {
         return sendBytesIfActive(frame) ? reqId : -1;
     }
 
+    public int sendRestore(int action, long drawingId) {
+        if (!isAuthenticated()) {
+            return -1;
+        }
+        int reqId = nextReqId();
+        return sendBytesIfActive(GraffitiProtocol.encodeRestore(reqId, action, drawingId)) ? reqId : -1;
+    }
+
     public int sendWhitelist(int action, String targetName) {
         if (!isAuthenticated()) {
             return -1;
@@ -716,6 +727,10 @@ public final class GraffitiWsClient {
                     }
                     listener.onCreateAck(frame.requestId(), ack);
                     maybeCompleteGracefulClose(gen, frame.requestId());
+                }
+                case GraffitiProtocol.MSG_RESTORE_ACK -> {
+                    GraffitiProtocol.RestoreAck ack = GraffitiProtocol.decodeRestoreAck(frame.payload());
+                    listener.onRestoreAck(frame.requestId(), ack);
                 }
                 case GraffitiProtocol.MSG_EDIT_ACK -> {
                     GraffitiProtocol.EditAck ack = GraffitiProtocol.decodeEditAck(frame.payload());

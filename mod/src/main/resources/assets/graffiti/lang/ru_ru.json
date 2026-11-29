@@ -335,5 +335,16 @@
   "graffiti.chat.edit.not_found": "Рисунок удалили раньше, чем дошла правка",
   "graffiti.chat.edit.unavailable": "Для правки нужно соединение с сервером Graffiti",
 
-  "graffiti.drawing.banner.view_hint": "Ctrl+колесо — зум · СКМ — сдвиг · 0 — сбросить вид"
+  "graffiti.drawing.banner.view_hint": "Ctrl+колесо — зум · СКМ — сдвиг · 0 — сбросить вид",
+
+  "graffiti.cmd.restore.unavailable": "Для восстановления нужно соединение с сервером Graffiti в этом мире",
+  "graffiti.chat.restore.header": "Последние удалённые граффити в этом мире (%s):",
+  "graffiti.chat.restore.empty": "В этом мире нет удалённых граффити, которые вы можете восстановить",
+  "graffiti.chat.restore.entry": "#%s %s — удалил %s %s назад — у (%s, %s, %s), %s×%s×%s бл.",
+  "graffiti.chat.restore.button": "[Восстановить]",
+  "graffiti.chat.restore.button_hover": "Выполнить /graffiti restore %s",
+  "graffiti.chat.restore.done": "Граффити #%s восстановлено (%s поверхностей) — его снова видят все в этом мире",
+  "graffiti.chat.restore.ago_min": "%s мин",
+  "graffiti.chat.restore.ago_hour": "%s ч",
+  "graffiti.chat.restore.ago_day": "%s д"
 }

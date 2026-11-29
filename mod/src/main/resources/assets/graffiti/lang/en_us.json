@@ -335,5 +335,16 @@
   "graffiti.chat.edit.not_found": "The drawing was deleted before the edit arrived",
   "graffiti.chat.edit.unavailable": "Editing needs a connection to the Graffiti server",
 
-  "graffiti.drawing.banner.view_hint": "Ctrl+wheel — zoom · MMB — pan · 0 — reset view"
+  "graffiti.drawing.banner.view_hint": "Ctrl+wheel — zoom · MMB — pan · 0 — reset view",
+
+  "graffiti.cmd.restore.unavailable": "Restore needs a connection to the Graffiti server in this world",
+  "graffiti.chat.restore.header": "Last deleted graffiti in this world (%s):",
+  "graffiti.chat.restore.empty": "No deleted graffiti you can restore in this world",
+  "graffiti.chat.restore.entry": "#%s %s — deleted by %s %s ago — at (%s, %s, %s), %s×%s×%s blocks",
+  "graffiti.chat.restore.button": "[Restore]",
+  "graffiti.chat.restore.button_hover": "Run /graffiti restore %s",
+  "graffiti.chat.restore.done": "Graffiti #%s restored (%s surfaces) — everyone in this world sees it again",
+  "graffiti.chat.restore.ago_min": "%s min",
+  "graffiti.chat.restore.ago_hour": "%s h",
+  "graffiti.chat.restore.ago_day": "%s d"
 }

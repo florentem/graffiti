@@ -476,6 +476,54 @@ func EncodeEditAck(reqID uint32, msg EditAckMsg) []byte {
 	return EncodeFrame(MsgEditAck, reqID, wr.buf.Bytes())
 }
 
+// DecodeRestore декодирует MsgRestore: действие и id рисунка (для List/Last — 0).
+func DecodeRestore(payload []byte) (RestoreMsg, error) {
+	rd := newReader(payload)
+	action, err := rd.readU8()
+	if err != nil {
+		return RestoreMsg{}, err
+	}
+	drawingID, err := rd.readI64()
+	if err != nil {
+		return RestoreMsg{}, err
+	}
+	if rd.remaining() != 0 {
+		return RestoreMsg{}, errors.New("trailing bytes in Restore")
+	}
+	if action > RestoreActionLast {
+		return RestoreMsg{}, fmt.Errorf("unsupported restore action: %d", action)
+	}
+	return RestoreMsg{Action: action, DrawingID: drawingID}, nil
+}
+
+// EncodeRestoreAck кодирует MsgRestoreAck.
+func EncodeRestoreAck(reqID uint32, msg RestoreAckMsg) []byte {
+	var wr writer
+	wr.writeU8(msg.Action)
+	if msg.Action == RestoreActionList {
+		wr.writeU16(uint16(len(msg.Entries)))
+		for _, e := range msg.Entries {
+			wr.writeI64(e.DrawingID)
+			wr.writeI64(e.Seq)
+			wr.writeString(e.AuthorName)
+			wr.writeString(e.DeletedByName)
+			wr.writeI64(e.DeletedAt)
+			wr.writeU16(e.Layers)
+			wr.writeI32(e.CenterX)
+			wr.writeI32(e.CenterY)
+			wr.writeI32(e.CenterZ)
+			wr.writeI32(e.SizeX)
+			wr.writeI32(e.SizeY)
+			wr.writeI32(e.SizeZ)
+		}
+	} else {
+		wr.writeI64(msg.DrawingID)
+		wr.writeI64(msg.Seq)
+		wr.writeU16(msg.Layers)
+	}
+	return EncodeFrame(MsgRestoreAck, reqID, wr.buf.Bytes())
+}
+
 // EncodeCreateAck кодирует MsgCreateAck.
 func EncodeCreateAck(reqID uint32, msg CreateAckMsg) []byte {
 	var wr writer

@@ -50,6 +50,12 @@ public final class GraffitiProtocol {
     /** Правка своего рисунка (полный новый набор слоёв); версия заголовка не меняется. */
     public static final int MSG_EDIT = 23;
     public static final int MSG_EDIT_ACK = 24;
+    /** Журнал удалений и восстановление рисунков. */
+    public static final int MSG_RESTORE = 25;
+    public static final int MSG_RESTORE_ACK = 26;
+    public static final int RESTORE_ACTION_LIST = 0;
+    public static final int RESTORE_ACTION_BY_ID = 1;
+    public static final int RESTORE_ACTION_LAST = 2;
     public static final int MSG_ERROR = 255;
 
     public static final int ADMIN_ACTION_ADD = 0;
@@ -111,6 +117,46 @@ public final class GraffitiProtocol {
     }
 
     public record EditAck(long drawingId, long seq) {
+    }
+
+    /** Запись журнала удалений: центр и размер рисунка в блоках. */
+    public record DeletedEntry(
+            long drawingId, long seq, String authorName, String deletedByName, long deletedAtMs, int layers,
+            int centerX, int centerY, int centerZ, int sizeX, int sizeY, int sizeZ) {
+    }
+
+    /** Ответ на MsgRestore: список (action = LIST) или восстановленный рисунок. */
+    public record RestoreAck(int action, List<DeletedEntry> entries, long drawingId, long seq, int layers) {
+    }
+
+    public static byte[] encodeRestore(int requestId, int action, long drawingId) {
+        return frame(MSG_RESTORE, requestId, out -> {
+            out.writeByte(action);
+            out.writeLong(drawingId);
+        });
+    }
+
+    public static RestoreAck decodeRestoreAck(byte[] payload) throws IOException {
+        try (DataInputStream in = stream(payload)) {
+            int action = in.readUnsignedByte();
+            if (action == RESTORE_ACTION_LIST) {
+                int count = in.readUnsignedShort();
+                List<DeletedEntry> entries = new java.util.ArrayList<>(count);
+                for (int i = 0; i < count; i++) {
+                    entries.add(new DeletedEntry(
+                            in.readLong(), in.readLong(), readString(in), readString(in), in.readLong(),
+                            in.readUnsignedShort(), in.readInt(), in.readInt(), in.readInt(),
+                            in.readInt(), in.readInt(), in.readInt()));
+                }
+                ensureExhausted(in);
+                return new RestoreAck(action, List.copyOf(entries), 0L, 0L, 0);
+            }
+            long drawingId = in.readLong();
+            long seq = in.readLong();
+            int layers = in.readUnsignedShort();
+            ensureExhausted(in);
+            return new RestoreAck(action, List.of(), drawingId, seq, layers);
+        }
     }
 
     public record CreateAck(long drawingId, long seq, long createdAtMs) {

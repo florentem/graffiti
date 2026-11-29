@@ -323,4 +323,37 @@ class GraffitiProtocolTest {
         assertEquals(42L, editAck.drawingId());
         assertEquals(7L, editAck.seq());
     }
+
+    @Test
+    void restoreRequestAndListAckRoundTrip() throws Exception {
+        GraffitiProtocol.Frame req = GraffitiProtocol.decodeFrame(
+                GraffitiProtocol.encodeRestore(5, GraffitiProtocol.RESTORE_ACTION_BY_ID, 77L));
+        assertEquals(GraffitiProtocol.MSG_RESTORE, req.type());
+        java.nio.ByteBuffer body = java.nio.ByteBuffer.wrap(req.payload());
+        assertEquals(GraffitiProtocol.RESTORE_ACTION_BY_ID, body.get());
+        assertEquals(77L, body.getLong());
+
+        ByteArrayOutputStream raw = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(raw);
+        out.writeByte(GraffitiProtocol.RESTORE_ACTION_LIST);
+        out.writeShort(1);
+        out.writeLong(77L);
+        out.writeLong(3L);
+        for (String str : new String[]{"Alex", "Admin"}) {
+            byte[] b = str.getBytes(StandardCharsets.UTF_8);
+            out.writeShort(b.length);
+            out.write(b);
+        }
+        out.writeLong(1000L);
+        out.writeShort(4);
+        for (int v : new int[]{10, 64, -5, 3, 2, 1}) {
+            out.writeInt(v);
+        }
+        GraffitiProtocol.RestoreAck ack = GraffitiProtocol.decodeRestoreAck(raw.toByteArray());
+        assertEquals(1, ack.entries().size());
+        GraffitiProtocol.DeletedEntry e = ack.entries().get(0);
+        assertEquals("Admin", e.deletedByName());
+        assertEquals(-5, e.centerZ());
+        assertEquals(3, e.sizeX());
+    }
 }

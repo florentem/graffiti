@@ -274,6 +274,22 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         return true;
     }
 
+    /**
+     * Журнал удалений / восстановление в текущем мире. Игрокам сервер покажет и вернёт только их же
+     * самоудалённые рисунки, админам — любые; ошибки придут в чат как у админ-команд.
+     */
+    public boolean requestRestore(int action, long drawingId) {
+        if (!wsClient.isAuthenticated() || latestContextAck == null) {
+            return false;
+        }
+        int reqId = wsClient.sendRestore(action, drawingId);
+        if (reqId <= 0) {
+            return false;
+        }
+        pendingAdminRequestIds.add(reqId);
+        return true;
+    }
+
     public boolean requestMirror(int action, boolean removeAll, String serverName, List<String> addresses) {
         if (!isAuthenticatedAdmin()) {
             return false;
@@ -1353,6 +1369,53 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
     @Override
     public void onCreateAck(int requestId, GraffitiProtocol.CreateAck ack) {
         runOnClientThread(() -> worldStore.markUploadAcked(requestId, ack.drawingId(), ack.seq()));
+    }
+
+    @Override
+    public void onRestoreAck(int requestId, GraffitiProtocol.RestoreAck ack) {
+        runOnClientThread(() -> {
+            pendingAdminRequestIds.remove(requestId);
+            if (ack.action() != GraffitiProtocol.RESTORE_ACTION_LIST) {
+                sendSystemChat(Component.translatable("graffiti.chat.restore.done", ack.drawingId(), ack.layers())
+                        .withStyle(ChatFormatting.GREEN));
+                return;
+            }
+            if (ack.entries().isEmpty()) {
+                sendSystemChat(Component.translatable("graffiti.chat.restore.empty").withStyle(ChatFormatting.YELLOW));
+                return;
+            }
+            sendSystemChat(Component.translatable("graffiti.chat.restore.header", ack.entries().size())
+                    .withStyle(ChatFormatting.GOLD));
+            long now = System.currentTimeMillis();
+            for (GraffitiProtocol.DeletedEntry e : ack.entries()) {
+                String command = "/graffiti restore " + e.drawingId();
+                Component button = Component.translatable("graffiti.chat.restore.button")
+                        .withStyle(style -> style
+                                .withColor(ChatFormatting.GREEN)
+                                .withClickEvent(new net.minecraft.network.chat.ClickEvent.RunCommand(command))
+                                .withHoverEvent(new net.minecraft.network.chat.HoverEvent.ShowText(
+                                        Component.translatable("graffiti.chat.restore.button_hover", e.drawingId()))));
+                sendSystemChat(Component.translatable("graffiti.chat.restore.entry",
+                                e.drawingId(), e.authorName(), e.deletedByName(), formatAgo(now - e.deletedAtMs()),
+                                e.centerX(), e.centerY(), e.centerZ(), e.sizeX(), e.sizeY(), e.sizeZ())
+                        .withStyle(ChatFormatting.GRAY)
+                        .append(" ")
+                        .append(button));
+            }
+        });
+    }
+
+    /** «5 мин», «2 ч», «3 д» — сколько прошло с удаления. */
+    static Component formatAgo(long ms) {
+        long minutes = Math.max(0L, ms / 60000L);
+        if (minutes < 60) {
+            return Component.translatable("graffiti.chat.restore.ago_min", Math.max(1L, minutes));
+        }
+        long hours = minutes / 60;
+        if (hours < 48) {
+            return Component.translatable("graffiti.chat.restore.ago_hour", hours);
+        }
+        return Component.translatable("graffiti.chat.restore.ago_day", hours / 24);
     }
 
     @Override
