@@ -264,5 +264,11 @@
   "graffiti.drawing.banner.local_mode": "Локальный режим (без отправки на сервер)",
 
   "graffiti.palette.slot.tooltip_empty": "Избранный цвет %s: пусто. Перетащите сюда цвет или Shift+клик — сохранить активный",
-  "graffiti.palette.slot.tooltip_filled": "Избранный цвет %s: клик — выбрать, перетащите цвет сюда для замены, Shift+клик — перезаписать, ПКМ — очистить"
+  "graffiti.palette.slot.tooltip_filled": "Избранный цвет %s: клик — выбрать, перетащите цвет сюда для замены, Shift+клик — перезаписать, ПКМ — очистить",
+
+  "graffiti.dialog.cancel": "Остаться",
+  "graffiti.dialog.exit.title": "Выйти из режима граффити?",
+  "graffiti.dialog.exit.message": "Сохранять нечего — камера разморозится",
+  "graffiti.dialog.exit.message_unsaved": "Несохранённый рисунок будет потерян",
+  "graffiti.dialog.exit.confirm": "Выйти"
 }

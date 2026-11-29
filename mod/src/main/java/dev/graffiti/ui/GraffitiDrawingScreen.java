@@ -133,6 +133,8 @@ public final class GraffitiDrawingScreen extends Screen {
 
     private int dividerY;
     private final PaletteWidget palette;
+    /** Открытое модальное подтверждение (выход и т.п.) или null. */
+    private ConfirmDialog dialog;
 
     private Rect newLayerBtnRect = new Rect(0, 0, 0, 0);
     private Rect layerListRect = new Rect(0, 0, 0, 0);
@@ -196,7 +198,8 @@ public final class GraffitiDrawingScreen extends Screen {
         boolean movingPanel = dragTarget == UiDragTarget.PANEL_MOVE || dragTarget == UiDragTarget.VIEW_PAN;
         boolean overPanel = panelsVisible && (sidePanelRect.contains(mouseX, mouseY) || panelsToggleRect.contains(mouseX, mouseY));
         boolean drawingActive = dragTarget == UiDragTarget.CANVAS_STROKE || dragTarget == UiDragTarget.CANVAS_LINE;
-        updateSystemCursorVisibility(!movingPanel && (drawingActive || (isInsideZoom(mouseX, mouseY) && !overPanel)));
+        updateSystemCursorVisibility(dialog == null && !movingPanel
+                && (drawingActive || (isInsideZoom(mouseX, mouseY) && !overPanel)));
 
         renderZoomMatte(gui);
         if (panelsVisible) {
@@ -208,6 +211,9 @@ public final class GraffitiDrawingScreen extends Screen {
 
         super.extractRenderState(gui, mouseX, mouseY, partialTick);
         palette.renderDragOverlay(gui, mouseX, mouseY);
+        if (dialog != null) {
+            dialog.render(gui, font, width, height, mouseX, mouseY);
+        }
     }
 
     public List<GraffitiLayerData> consumeUnsavedLayersForDisconnect() {
@@ -224,6 +230,14 @@ public final class GraffitiDrawingScreen extends Screen {
         recomputeLayout();
         double mx = event.x();
         double my = event.y();
+
+        if (dialog != null) {
+            if (event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
+                dialog.mouseClicked(mx, my);
+                closeDialogIfDone();
+            }
+            return true;
+        }
 
         if (event.button() == InputConstants.MOUSE_BUTTON_RIGHT) {
             if (panelsVisible && activeTab == PanelTab.BRUSHES
@@ -304,6 +318,9 @@ public final class GraffitiDrawingScreen extends Screen {
 
     @Override
     public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
+        if (dialog != null) {
+            return true;
+        }
         if (event.button() == InputConstants.MOUSE_BUTTON_MIDDLE && dragTarget == UiDragTarget.VIEW_PAN) {
             if (width > 0 && height > 0) {
                 setView(FrozenCameraSnapshot.panView(viewWindow,
@@ -449,6 +466,9 @@ public final class GraffitiDrawingScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
+        if (dialog != null) {
+            return true;
+        }
         if (scrollY == 0.0) {
             return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
         }
@@ -488,8 +508,17 @@ public final class GraffitiDrawingScreen extends Screen {
 
     @Override
     public boolean keyPressed(KeyEvent event) {
-        if (controller.getSelectKeyMapping().matches(event) || event.isEscape()) {
-            controller.closeAndUnfreeze(minecraft);
+        if (dialog != null) {
+            if (event.isEscape()) {
+                dialog.cancel();
+            } else if (event.isConfirmation() || event.key() == InputConstants.KEY_RETURN) {
+                dialog.confirm();
+            }
+            closeDialogIfDone();
+            return true;
+        }
+        if (event.isEscape() || controller.getSelectKeyMapping().matches(event)) {
+            handleEscape();
             return true;
         }
 
@@ -1104,6 +1133,9 @@ public final class GraffitiDrawingScreen extends Screen {
     }
 
     private void renderBrushCursor(GuiGraphicsExtractor gui, int mx, int my) {
+        if (dialog != null) {
+            return;
+        }
         if (dragTarget == UiDragTarget.PANEL_MOVE || dragTarget == UiDragTarget.SLIDER_SIZE) {
             return;
         }
@@ -1229,7 +1261,7 @@ public final class GraffitiDrawingScreen extends Screen {
             return true;
         }
         if (cancelBtnRect.contains(mx, my)) {
-            controller.closeAndUnfreeze(minecraft);
+            requestExit();
             return true;
         }
 
@@ -1494,6 +1526,44 @@ public final class GraffitiDrawingScreen extends Screen {
 
     private int currentActiveArgb() {
         return palette.activeArgb();
+    }
+
+    /**
+     * Esc снимает сначала самое «временное» состояние (активный штрих, перенос цвета/панели/вида)
+     * и только потом спрашивает подтверждение выхода.
+     */
+    private void handleEscape() {
+        if (dragTarget == UiDragTarget.CANVAS_STROKE || dragTarget == UiDragTarget.CANVAS_LINE) {
+            surfaceCanvas.cancelActiveStroke();
+            dragTarget = UiDragTarget.NONE;
+            return;
+        }
+        if (palette.isTracking()) {
+            palette.cancelDrag();
+            return;
+        }
+        if (dragTarget != UiDragTarget.NONE) {
+            dragTarget = UiDragTarget.NONE;
+            return;
+        }
+        requestExit();
+    }
+
+    private void requestExit() {
+        String message = GraffitiText.tr(surfaceCanvas.hasPaintedPixels()
+                ? "graffiti.dialog.exit.message_unsaved"
+                : "graffiti.dialog.exit.message");
+        dialog = new ConfirmDialog(
+                GraffitiText.tr("graffiti.dialog.exit.title"),
+                message,
+                GraffitiText.tr("graffiti.dialog.exit.confirm"),
+                () -> controller.closeAndUnfreeze(minecraft));
+    }
+
+    private void closeDialogIfDone() {
+        if (dialog != null && dialog.isDone()) {
+            dialog = null;
+        }
     }
 
     private FrozenCameraSnapshot.NormalizedWindow view() {
