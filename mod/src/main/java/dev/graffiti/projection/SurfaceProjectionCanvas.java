@@ -453,6 +453,185 @@ public final class SurfaceProjectionCanvas {
         }
     }
 
+    /** Префикс ключей превью вставки шаблона (тоже «живые», рисуются поверх). */
+    private static final String PREVIEW_KEY_PREFIX = LIVE_KEY_PREFIX + "preview:";
+    /** Сколько лучей максимум на поиск поверхностей под шаблоном за один пересчёт. */
+    private static final int MAX_TEMPLATE_DISCOVERY_RAYS = 6000;
+
+    // Поверхности только для проверок видимости (без пикселей холста): их кэш видимости живёт, пока камера заморожена.
+    private final Map<SurfaceKey, MutableSurface> visibilityProbes = new HashMap<>();
+    private List<GraffitiLayerData> previewLayers = List.of();
+
+    /** Слои полупрозрачного превью вставки шаблона (не входят в рисунок и не отправляются). */
+    public synchronized List<GraffitiLayerData> exportPreviewLayers() {
+        return previewLayers;
+    }
+
+    public synchronized void clearTemplatePreview() {
+        if (!previewLayers.isEmpty()) {
+            previewLayers = List.of();
+            canvasVersion++;
+        }
+    }
+
+    /**
+     * Накладывает шаблон на видимые поверхности блоков обратной гомографией: каждый целевой тексель внутри
+     * рамки clip берёт пиксель шаблона под своим центром, поэтому дыр нет при любом растяжении и перспективе.
+     * quadX/quadY — углы шаблона (0,0), (1,0), (1,1), (0,1) в нормализованных координатах исходного кадра
+     * (без зума), так что привязка к стене не зависит от зума и панорамы.
+     *
+     * preview = true строит полупрозрачное (шахматное) превью отдельным слоем; false — записывает непрозрачные
+     * пиксели шаблона в холст одним шагом Undo. Прозрачные пиксели шаблона холст не трогают.
+     * Возвращает число затронутых текселей.
+     */
+    public synchronized int projectTemplate(
+            Minecraft client,
+            ClientLevel level,
+            FrozenCameraSnapshot snapshot,
+            FrozenCameraSnapshot.NormalizedWindow view,
+            FrozenCameraSnapshot.NormalizedWindow clip,
+            int guiWidth,
+            dev.graffiti.template.GraffitiTemplate template,
+            double[] quadX,
+            double[] quadY,
+            boolean preview) {
+        if (client == null || level == null || snapshot == null || template == null || view == null || clip == null) {
+            return 0;
+        }
+        Homography h = Homography.fromUnitSquare(quadX, quadY);
+        if (h == null) {
+            if (preview) {
+                clearTemplatePreview();
+            }
+            return 0;
+        }
+
+        // 1. Поверхности под шаблоном: лучи по сетке его экранного бокса (в пределах рамки).
+        double bx1 = Math.max(clip.left(), min4(quadX));
+        double bx2 = Math.min(clip.right(), max4(quadX));
+        double by1 = Math.max(clip.top(), min4(quadY));
+        double by2 = Math.min(clip.bottom(), max4(quadY));
+        Map<SurfaceKey, HitSurfaceCandidate> candidates = new LinkedHashMap<>();
+        if (bx2 > bx1 && by2 > by1) {
+            // Шаг ~3 GUI-пикселя текущего вида, но не больше лимита лучей.
+            double guiStep = 3.0 * view.zoomNormScale() / Math.max(1, guiWidth);
+            double area = (bx2 - bx1) * (by2 - by1);
+            double step = Math.max(guiStep, Math.sqrt(area / MAX_TEMPLATE_DISCOVERY_RAYS));
+            for (double y = by1 + step * 0.5; y < by2; y += step) {
+                for (double x = bx1 + step * 0.5; x < bx2; x += step) {
+                    collectOriginalRayHit(client, level, snapshot, x, y, candidates);
+                }
+            }
+            for (int i = 0; i < 4; i++) {
+                collectOriginalRayHit(client, level, snapshot,
+                        Math.max(bx1, Math.min(bx2, quadX[i])), Math.max(by1, Math.min(by2, quadY[i])), candidates);
+            }
+        }
+
+        // 2. Обратное отображение каждого текселя кандидатов.
+        int touched = 0;
+        List<GraffitiLayerData> nextPreview = new ArrayList<>();
+        boolean wasInStroke = strokeInProgress;
+        if (!preview && !wasInStroke) {
+            beginStroke(false);
+        }
+        for (HitSurfaceCandidate cand : candidates.values()) {
+            MutableSurface probe = probeForTemplate(cand);
+            int[] previewPixels = preview ? new int[probe.width * probe.height] : null;
+            boolean any = false;
+            for (int ty = 0; ty < probe.height; ty++) {
+                for (int tx = 0; tx < probe.width; tx++) {
+                    if (preview && ((tx + ty) & 1) != 0) {
+                        continue;
+                    }
+                    Vec3 center = texelWorldPoint(probe, (tx + 0.5) / probe.width, (ty + 0.5) / probe.height);
+                    FrozenCameraSnapshot.ScreenPoint sp = snapshot.worldToScreen(center, null);
+                    if (sp == null || sp.normX() < clip.left() || sp.normX() >= clip.right()
+                            || sp.normY() < clip.top() || sp.normY() >= clip.bottom()) {
+                        continue;
+                    }
+                    double[] uv = h.inverse(sp.normX(), sp.normY());
+                    if (!(uv[0] >= 0.0 && uv[0] < 1.0 && uv[1] >= 0.0 && uv[1] < 1.0)) {
+                        continue;
+                    }
+                    int argb = template.pixel(
+                            Math.min(template.width() - 1, (int) (uv[0] * template.width())),
+                            Math.min(template.height() - 1, (int) (uv[1] * template.height())));
+                    if ((argb >>> 24) != 255 || !MapArtPalette.isAllowedArgb(argb)) {
+                        continue;
+                    }
+                    if (!isTexelVisibleAndOpaque(client, level, snapshot, probe, tx, ty, center)) {
+                        continue;
+                    }
+                    int idx = ty * probe.width + tx;
+                    if (preview) {
+                        previewPixels[idx] = argb;
+                    } else {
+                        MutableSurface ms = surfaces.computeIfAbsent(probe.key, k -> probe);
+                        strokeBeforeSnapshots.computeIfAbsent(ms.key, k -> ms.pixels.clone());
+                        ms.pixels[idx] = argb;
+                        ms.revision = REVISION_SEQ.incrementAndGet();
+                    }
+                    any = true;
+                    touched++;
+                }
+            }
+            if (preview && any) {
+                nextPreview.add(new GraffitiLayerData(
+                        PREVIEW_KEY_PREFIX + probe.key.packedPos() + ":" + probe.surfaceId,
+                        0L, 0L, "", probe.pos, probe.surfaceId, probe.face,
+                        probe.modelSurface.p0(), probe.modelSurface.p1(), probe.modelSurface.p2(), probe.modelSurface.p3(),
+                        probe.normal, probe.width, probe.height, probe.blockHash, previewPixels,
+                        REVISION_SEQ.incrementAndGet()));
+            }
+        }
+        if (preview) {
+            previewLayers = List.copyOf(nextPreview);
+        } else if (!wasInStroke) {
+            endStroke();
+        }
+        canvasVersion++;
+        return touched;
+    }
+
+    private MutableSurface probeForTemplate(HitSurfaceCandidate cand) {
+        MutableSurface registered = surfaces.get(cand.key());
+        if (registered != null) {
+            return registered;
+        }
+        return visibilityProbes.computeIfAbsent(cand.key(), k -> {
+            RayTriangleMath.SurfaceDims dims = RayTriangleMath.computeSurfaceResolution(
+                    cand.modelSurface().p0(), cand.modelSurface().p1(), cand.modelSurface().p2(), cand.modelSurface().p3(),
+                    texelsPerBlock, 1, 64);
+            return new MutableSurface(k, cand.pos(), cand.modelSurface(), dims.width(), dims.height(),
+                    cand.blockHash(), REVISION_SEQ.incrementAndGet());
+        });
+    }
+
+    /** Луч через точку исходного (незазумленного) кадра. */
+    private void collectOriginalRayHit(
+            Minecraft client, ClientLevel level, FrozenCameraSnapshot snapshot,
+            double normX, double normY, Map<SurfaceKey, HitSurfaceCandidate> out) {
+        Vec3 dir = snapshot.screenRay(normX, normY, null);
+        ModelRaycaster.TexelHit hit = ModelRaycaster.raycastVisibleTexel(client, level, snapshot.position(), dir, maxRaycastDistance);
+        if (hit == null || hit.modelSurface() == null) {
+            return;
+        }
+        SurfaceKey key = SurfaceKey.of(hit.pos(), hit.surfaceId());
+        if (!out.containsKey(key)) {
+            out.put(key, new HitSurfaceCandidate(key, hit.pos(), hit.modelSurface(),
+                    computeBlockStateHash(level.getBlockState(hit.pos())), Set.of()));
+        }
+    }
+
+    private static double min4(double[] a) {
+        return Math.min(Math.min(a[0], a[1]), Math.min(a[2], a[3]));
+    }
+
+    private static double max4(double[] a) {
+        return Math.max(Math.max(a[0], a[1]), Math.max(a[2], a[3]));
+    }
+
     /** Итог заливки: что произошло, чтобы экран мог объяснить игроку. */
     public enum FillResult {
         FILLED,

@@ -296,5 +296,23 @@
   "graffiti.template.banner.save_failed": "Не удалось сохранить шаблон: %s",
   "graffiti.template.overwrite.title": "Заменить шаблон?",
   "graffiti.template.overwrite.message": "Шаблон «%s» уже существует",
-  "graffiti.template.overwrite.confirm": "Заменить"
+  "graffiti.template.overwrite.confirm": "Заменить",
+
+  "graffiti.drawing.tab.templates": "Шаблоны",
+  "graffiti.drawing.templates.empty_top": "Шаблонов пока нет",
+  "graffiti.drawing.templates.empty_bottom": "Создайте: G → T",
+  "graffiti.drawing.templates.place": "Вставить",
+  "graffiti.drawing.templates.apply": "Применить ⏎",
+  "graffiti.drawing.templates.cancel": "Отмена Esc",
+  "graffiti.drawing.templates.hint1": "Углы — перспектива",
+  "graffiti.drawing.templates.hint2": "Внутри — сдвиг · колесо — размер",
+  "graffiti.drawing.templates.hint_editor": "Двойной клик — вставить",
+  "graffiti.drawing.templates.delete_title": "Удалить шаблон?",
+  "graffiti.drawing.templates.delete_message": "«%s» будет удалён с этого компьютера",
+  "graffiti.drawing.banner.template_pending": "Сначала примените (Enter) или отмените (Esc) шаблон",
+  "graffiti.drawing.banner.template_load_failed": "Не удалось открыть шаблон «%s»",
+  "graffiti.drawing.banner.template_placing": "Вставка «%s»: тяните углы, Enter — применить, Esc — отмена",
+  "graffiti.drawing.banner.template_applied": "Шаблон вставлен — можно дорисовать, Ctrl+Z отменит",
+  "graffiti.drawing.banner.template_nothing": "Шаблон не попал ни на одну видимую поверхность в рамке",
+  "graffiti.drawing.banner.template_hint": "Тяните угол для перспективы или середину для сдвига; Shift+угол — масштаб"
 }

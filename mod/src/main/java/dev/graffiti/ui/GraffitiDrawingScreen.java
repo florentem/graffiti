@@ -17,6 +17,8 @@ import dev.graffiti.raycast.ModelRaycaster;
 import dev.graffiti.render.GraffitiWorldStore;
 import dev.graffiti.selection.ScreenSelection;
 import dev.graffiti.selection.SelectionController;
+import dev.graffiti.template.GraffitiTemplate;
+import dev.graffiti.template.TemplateStore;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
@@ -46,12 +48,14 @@ public final class GraffitiDrawingScreen extends Screen {
         CANVAS_LINE,
         SLIDER_SIZE,
         PANEL_MOVE,
-        VIEW_PAN
+        VIEW_PAN,
+        PLACEMENT
     }
 
     private enum PanelTab {
         BRUSHES,
-        LAYERS
+        LAYERS,
+        TEMPLATES
     }
 
     private static final int SIDE_PANEL_W = 132;
@@ -124,6 +128,31 @@ public final class GraffitiDrawingScreen extends Screen {
     private Rect dragHandleRect = new Rect(0, 0, 0, 0);
     private Rect tabBrushesRect = new Rect(0, 0, 0, 0);
     private Rect tabLayersRect = new Rect(0, 0, 0, 0);
+    private Rect tabTemplatesRect = Rect.EMPTY;
+
+    // Вкладка «Шаблоны» и режим вставки шаблона с 4 углами.
+    private static final int TEMPLATE_ROW_H = 13;
+    private static final int VISIBLE_TEMPLATE_ROWS = 9;
+    private static final double CORNER_GRAB_PX = 7.0;
+    private final TemplateStore templateStore = TemplateStore.createDefault();
+    private List<String> templateNames = List.of();
+    private int templateScroll = 0;
+    private String selectedTemplateName;
+    private GraffitiTemplate placingTemplate;
+    /** Углы вставки (0,0), (1,0), (1,1), (0,1) шаблона в координатах исходного кадра — привязка к стене. */
+    private final double[] quadX = new double[4];
+    private final double[] quadY = new double[4];
+    private boolean placementDirty = false;
+    /** 0..3 — тянем угол, 4 — двигаем весь шаблон. */
+    private int placementHandle = -1;
+    private double placementLastX;
+    private double placementLastY;
+    private Rect templateListRect = Rect.EMPTY;
+    private Rect templatePlaceBtn = Rect.EMPTY;
+    private Rect templateDeleteBtn = Rect.EMPTY;
+    private Rect templateApplyBtn = Rect.EMPTY;
+    private Rect templateCancelBtn = Rect.EMPTY;
+    private int templateHintY;
 
     private final Rect[] toolRects = new Rect[BrushTool.values().length];
     private Rect sizeSliderRect = new Rect(0, 0, 0, 0);
@@ -198,10 +227,15 @@ public final class GraffitiDrawingScreen extends Screen {
         boolean movingPanel = dragTarget == UiDragTarget.PANEL_MOVE || dragTarget == UiDragTarget.VIEW_PAN;
         boolean overPanel = panelsVisible && (sidePanelRect.contains(mouseX, mouseY) || panelsToggleRect.contains(mouseX, mouseY));
         boolean drawingActive = dragTarget == UiDragTarget.CANVAS_STROKE || dragTarget == UiDragTarget.CANVAS_LINE;
-        updateSystemCursorVisibility(dialog == null && !movingPanel
+        updateSystemCursorVisibility(dialog == null && placingTemplate == null && !movingPanel
                 && (drawingActive || (isInsideZoom(mouseX, mouseY) && !overPanel)));
 
+        if (placingTemplate != null && placementDirty) {
+            placementDirty = false;
+            refreshPlacementPreview();
+        }
         renderZoomMatte(gui);
+        renderPlacementOverlay(gui, mouseX, mouseY);
         if (panelsVisible) {
             renderUnifiedSidePanel(gui, mouseX, mouseY);
         }
@@ -278,6 +312,11 @@ public final class GraffitiDrawingScreen extends Screen {
             return true;
         }
 
+        if (placingTemplate != null) {
+            beginPlacementDrag(mx, my, event.hasShiftDown());
+            return true;
+        }
+
         if (!isInsideZoom(mx, my)) {
             return false;
         }
@@ -341,6 +380,10 @@ public final class GraffitiDrawingScreen extends Screen {
         double mx = event.x();
         double my = event.y();
         if (palette.mouseDragged(mx, my)) {
+            return true;
+        }
+        if (dragTarget == UiDragTarget.PLACEMENT) {
+            dragPlacement(mx, my, hasShiftDownPublic());
             return true;
         }
 
@@ -413,6 +456,11 @@ public final class GraffitiDrawingScreen extends Screen {
             dragTarget = UiDragTarget.NONE;
             return true;
         }
+        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT && dragTarget == UiDragTarget.PLACEMENT) {
+            dragTarget = UiDragTarget.NONE;
+            placementHandle = -1;
+            return true;
+        }
         if (event.button() == InputConstants.MOUSE_BUTTON_LEFT && dragTarget != UiDragTarget.NONE) {
             if (dragTarget == UiDragTarget.PANEL_MOVE) {
                 hasCustomPanelPos = true;
@@ -477,6 +525,11 @@ public final class GraffitiDrawingScreen extends Screen {
         if (scrollY == 0.0) {
             return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
         }
+        if (panelsVisible && activeTab == PanelTab.TEMPLATES && templateListRect.contains(mouseX, mouseY)) {
+            int maxOffset = Math.max(0, templateNames.size() - VISIBLE_TEMPLATE_ROWS);
+            templateScroll = Math.max(0, Math.min(maxOffset, templateScroll + (scrollY > 0 ? -1 : 1)));
+            return true;
+        }
         if (panelsVisible
                 && activeTab == PanelTab.LAYERS
                 && controller.canManageLayers()
@@ -496,6 +549,10 @@ public final class GraffitiDrawingScreen extends Screen {
                     scrollY > 0 ? 1.0 / VIEW_ZOOM_STEP : VIEW_ZOOM_STEP,
                     mouseX / width, mouseY / height,
                     base / MAX_VIEW_ZOOM, base, selection.window()));
+            return true;
+        }
+        if (placingTemplate != null && !isOverPanel(mouseX, mouseY)) {
+            scalePlacement(scrollY > 0 ? 1.08 : 1.0 / 1.08);
             return true;
         }
         if (hasShiftDownPublic()) {
@@ -558,7 +615,11 @@ public final class GraffitiDrawingScreen extends Screen {
         }
 
         if (event.isConfirmation() || event.key() == InputConstants.KEY_RETURN) {
-            handleConfirmAction();
+            if (placingTemplate != null) {
+                applyPlacement();
+            } else {
+                handleConfirmAction();
+            }
             return true;
         }
 
@@ -808,6 +869,275 @@ public final class GraffitiDrawingScreen extends Screen {
         setBanner(GraffitiText.tr("graffiti.drawing.banner.eyedropper_miss"), 1600L);
     }
 
+    // ---------------------------------------------------------------- шаблоны
+
+    private void refreshTemplateList() {
+        templateNames = templateStore.list();
+        if (selectedTemplateName != null && !templateNames.contains(selectedTemplateName)) {
+            selectedTemplateName = null;
+        }
+        templateScroll = Math.max(0, Math.min(Math.max(0, templateNames.size() - VISIBLE_TEMPLATE_ROWS), templateScroll));
+    }
+
+    private void renderTemplatesTab(GuiGraphicsExtractor gui, int mx, int my) {
+        Rect list = templateListRect;
+        gui.fill(list.x(), list.y(), list.right(), list.bottom(), 0xFF0D0E11);
+        if (templateNames.isEmpty()) {
+            gui.centeredText(font, GraffitiText.tr("graffiti.drawing.templates.empty_top"), list.x() + list.w() / 2, list.y() + list.h() / 2 - 9, 0xFF6B7280);
+            gui.centeredText(font, GraffitiText.tr("graffiti.drawing.templates.empty_bottom"), list.x() + list.w() / 2, list.y() + list.h() / 2 + 2, 0xFF6B7280);
+        } else {
+            for (int v = 0; v < VISIBLE_TEMPLATE_ROWS; v++) {
+                int idx = templateScroll + v;
+                if (idx >= templateNames.size()) {
+                    break;
+                }
+                String name = templateNames.get(idx);
+                Rect row = new Rect(list.x(), list.y() + v * TEMPLATE_ROW_H, list.w(), TEMPLATE_ROW_H);
+                boolean selected = name.equals(selectedTemplateName);
+                boolean hovered = row.contains(mx, my);
+                gui.fill(row.x() + 1, row.y() + 1, row.right() - 1, row.bottom(),
+                        selected ? 0xFF2E323B : (hovered ? 0xFF1F2229 : ((v & 1) == 0 ? 0xFF131519 : 0xFF101215)));
+                gui.text(font, ellipsize(name, row.w() - 8), row.x() + 4, row.y() + 3, selected ? 0xFFFFFFFF : 0xFFD1D5DB, false);
+            }
+        }
+        UiDraw.border(gui, list.x(), list.y(), list.right(), list.bottom(), 0xFF282B31);
+
+        if (placingTemplate != null) {
+            renderActionButton(gui, templateApplyBtn, GraffitiText.tr("graffiti.drawing.templates.apply"), mx, my, true, 0xFF15803D, 0xFF22C55E);
+            renderActionButton(gui, templateCancelBtn, GraffitiText.tr("graffiti.drawing.templates.cancel"), mx, my, true, 0xFF38191D, 0xFF991B1B);
+            gui.text(font, GraffitiText.tr("graffiti.drawing.templates.hint1"), templateListRect.x(), templateHintY, 0xFF9CA3AF, false);
+            gui.text(font, GraffitiText.tr("graffiti.drawing.templates.hint2"), templateListRect.x(), templateHintY + 10, 0xFF9CA3AF, false);
+        } else {
+            boolean hasSel = selectedTemplateName != null;
+            renderActionButton(gui, templatePlaceBtn, GraffitiText.tr("graffiti.drawing.templates.place"), mx, my, hasSel && !isReadOnlyPreview(), 0xFF1E2025, 0xFF22C55E);
+            renderActionButton(gui, templateDeleteBtn, GraffitiText.tr("graffiti.drawing.btn.delete"), mx, my, hasSel, 0xFF2B1518, 0xFFB91C1C);
+            gui.text(font, GraffitiText.tr("graffiti.drawing.templates.hint_editor"), templateListRect.x(), templateHintY, 0xFF6B7280, false);
+        }
+    }
+
+    private boolean handleTemplatesTabClick(double mx, double my) {
+        if (templateListRect.contains(mx, my)) {
+            int idx = templateScroll + (int) ((my - templateListRect.y()) / TEMPLATE_ROW_H);
+            if (idx >= 0 && idx < templateNames.size()) {
+                String name = templateNames.get(idx);
+                boolean secondClick = name.equals(selectedTemplateName);
+                selectedTemplateName = name;
+                if (secondClick && placingTemplate == null) {
+                    startPlacement(name);
+                }
+            }
+            return true;
+        }
+        if (placingTemplate != null) {
+            if (templateApplyBtn.contains(mx, my)) {
+                applyPlacement();
+                return true;
+            }
+            if (templateCancelBtn.contains(mx, my)) {
+                cancelPlacement();
+                return true;
+            }
+            return false;
+        }
+        if (templatePlaceBtn.contains(mx, my) && selectedTemplateName != null) {
+            startPlacement(selectedTemplateName);
+            return true;
+        }
+        if (templateDeleteBtn.contains(mx, my) && selectedTemplateName != null) {
+            String name = selectedTemplateName;
+            dialog = new ConfirmDialog(
+                    GraffitiText.tr("graffiti.drawing.templates.delete_title"),
+                    GraffitiText.tr("graffiti.drawing.templates.delete_message", name),
+                    GraffitiText.tr("graffiti.drawing.btn.delete"),
+                    () -> {
+                        templateStore.delete(name);
+                        refreshTemplateList();
+                    });
+            return true;
+        }
+        return false;
+    }
+
+    private void startPlacement(String name) {
+        if (isReadOnlyPreview()) {
+            setBanner(GraffitiText.tr("graffiti.drawing.banner.select_new_before_save"), 2200L);
+            return;
+        }
+        GraffitiTemplate template;
+        try {
+            template = templateStore.load(name);
+        } catch (Exception e) {
+            setBanner(GraffitiText.tr("graffiti.drawing.banner.template_load_failed", name), 2600L);
+            return;
+        }
+        // Видимая часть рабочей рамки в координатах исходного кадра.
+        FrozenCameraSnapshot.NormalizedWindow sel = selection.window();
+        double s = viewWindow.zoomNormScale();
+        double vx1 = Math.max(sel.left(), viewWindow.centerX() - s / 2);
+        double vx2 = Math.min(sel.right(), viewWindow.centerX() + s / 2);
+        double vy1 = Math.max(sel.top(), viewWindow.centerY() - s / 2);
+        double vy2 = Math.min(sel.bottom(), viewWindow.centerY() + s / 2);
+        double aspectFix = height > 0 ? (double) width / height : 1.0;
+        // Квадратные пиксели шаблона на экране: высота в долях высоты экрана с учётом его пропорций.
+        double w = 0.6 * (vx2 - vx1);
+        double h = w * template.height() / (double) template.width() * aspectFix;
+        if (h > 0.6 * (vy2 - vy1)) {
+            double k = 0.6 * (vy2 - vy1) / h;
+            w *= k;
+            h *= k;
+        }
+        double cx = (vx1 + vx2) / 2;
+        double cy = (vy1 + vy2) / 2;
+        quadX[0] = cx - w / 2; quadY[0] = cy - h / 2;
+        quadX[1] = cx + w / 2; quadY[1] = cy - h / 2;
+        quadX[2] = cx + w / 2; quadY[2] = cy + h / 2;
+        quadX[3] = cx - w / 2; quadY[3] = cy + h / 2;
+        placingTemplate = template;
+        placementDirty = true;
+        setBanner(GraffitiText.tr("graffiti.drawing.banner.template_placing", name), 3000L);
+    }
+
+    private void refreshPlacementPreview() {
+        if (minecraft == null || minecraft.level == null || placingTemplate == null) {
+            return;
+        }
+        surfaceCanvas.projectTemplate(minecraft, minecraft.level, selection.cameraSnapshot(), viewWindow,
+                selection.window(), width, placingTemplate, quadX, quadY, true);
+    }
+
+    private void applyPlacement() {
+        if (placingTemplate == null || minecraft == null || minecraft.level == null) {
+            return;
+        }
+        int written = surfaceCanvas.projectTemplate(minecraft, minecraft.level, selection.cameraSnapshot(), viewWindow,
+                selection.window(), width, placingTemplate, quadX, quadY, false);
+        cancelPlacement();
+        setBanner(GraffitiText.tr(written > 0
+                ? "graffiti.drawing.banner.template_applied"
+                : "graffiti.drawing.banner.template_nothing"), 2400L);
+    }
+
+    private void cancelPlacement() {
+        placingTemplate = null;
+        placementHandle = -1;
+        placementDirty = false;
+        if (dragTarget == UiDragTarget.PLACEMENT) {
+            dragTarget = UiDragTarget.NONE;
+        }
+        surfaceCanvas.clearTemplatePreview();
+    }
+
+    private double toOriginalX(double mx) {
+        return viewWindow.centerX() + (mx / Math.max(1, width) - 0.5) * viewWindow.zoomNormScale();
+    }
+
+    private double toOriginalY(double my) {
+        return viewWindow.centerY() + (my / Math.max(1, height) - 0.5) * viewWindow.zoomNormScale();
+    }
+
+    private double toScreenX(double ox) {
+        return (0.5 + (ox - viewWindow.centerX()) / viewWindow.zoomNormScale()) * width;
+    }
+
+    private double toScreenY(double oy) {
+        return (0.5 + (oy - viewWindow.centerY()) / viewWindow.zoomNormScale()) * height;
+    }
+
+    private void beginPlacementDrag(double mx, double my, boolean shift) {
+        placementHandle = -1;
+        double best = CORNER_GRAB_PX;
+        for (int i = 0; i < 4; i++) {
+            double d = Math.hypot(toScreenX(quadX[i]) - mx, toScreenY(quadY[i]) - my);
+            if (d <= best) {
+                best = d;
+                placementHandle = i;
+            }
+        }
+        if (placementHandle < 0 && placementContains(mx, my)) {
+            placementHandle = 4;
+        }
+        if (placementHandle < 0) {
+            setBanner(GraffitiText.tr("graffiti.drawing.banner.template_hint"), 2600L);
+            return;
+        }
+        dragTarget = UiDragTarget.PLACEMENT;
+        placementLastX = toOriginalX(mx);
+        placementLastY = toOriginalY(my);
+    }
+
+    private void dragPlacement(double mx, double my, boolean shift) {
+        double ox = toOriginalX(mx);
+        double oy = toOriginalY(my);
+        if (placementHandle == 4) {
+            for (int i = 0; i < 4; i++) {
+                quadX[i] += ox - placementLastX;
+                quadY[i] += oy - placementLastY;
+            }
+        } else if (placementHandle >= 0) {
+            if (shift) {
+                // Shift — пропорциональный размер относительно центра, перспектива сохраняется.
+                double cx = (quadX[0] + quadX[1] + quadX[2] + quadX[3]) / 4;
+                double cy = (quadY[0] + quadY[1] + quadY[2] + quadY[3]) / 4;
+                double before = Math.hypot(placementLastX - cx, placementLastY - cy);
+                double after = Math.hypot(ox - cx, oy - cy);
+                if (before > 1e-9) {
+                    scalePlacementAround(after / before, cx, cy);
+                }
+            } else {
+                quadX[placementHandle] = ox;
+                quadY[placementHandle] = oy;
+            }
+        }
+        placementLastX = ox;
+        placementLastY = oy;
+        placementDirty = true;
+    }
+
+    private void scalePlacement(double factor) {
+        double cx = (quadX[0] + quadX[1] + quadX[2] + quadX[3]) / 4;
+        double cy = (quadY[0] + quadY[1] + quadY[2] + quadY[3]) / 4;
+        scalePlacementAround(factor, cx, cy);
+        placementDirty = true;
+    }
+
+    private void scalePlacementAround(double factor, double cx, double cy) {
+        for (int i = 0; i < 4; i++) {
+            quadX[i] = cx + (quadX[i] - cx) * factor;
+            quadY[i] = cy + (quadY[i] - cy) * factor;
+        }
+    }
+
+    private boolean placementContains(double mx, double my) {
+        boolean pos = false;
+        boolean neg = false;
+        for (int i = 0; i < 4; i++) {
+            int j = (i + 1) & 3;
+            double ax = toScreenX(quadX[i]);
+            double ay = toScreenY(quadY[i]);
+            double cross = (toScreenX(quadX[j]) - ax) * (my - ay) - (toScreenY(quadY[j]) - ay) * (mx - ax);
+            pos |= cross > 0;
+            neg |= cross < 0;
+        }
+        return !(pos && neg);
+    }
+
+    private void renderPlacementOverlay(GuiGraphicsExtractor gui, int mx, int my) {
+        if (placingTemplate == null) {
+            return;
+        }
+        for (int i = 0; i < 4; i++) {
+            int j = (i + 1) & 3;
+            drawScreenGuideLine(gui, toScreenX(quadX[i]), toScreenY(quadY[i]), toScreenX(quadX[j]), toScreenY(quadY[j]));
+        }
+        for (int i = 0; i < 4; i++) {
+            int hx = (int) Math.round(toScreenX(quadX[i]));
+            int hy = (int) Math.round(toScreenY(quadY[i]));
+            boolean active = placementHandle == i || Math.hypot(hx - mx, hy - my) <= CORNER_GRAB_PX;
+            gui.fill(hx - 4, hy - 4, hx + 5, hy + 5, 0xFF000000);
+            gui.fill(hx - 3, hy - 3, hx + 4, hy + 4, active ? 0xFFFDE68A : 0xFFF3F4F6);
+        }
+    }
+
     private void applyFill(double mx, double my) {
         if (minecraft == null || minecraft.level == null) {
             return;
@@ -831,6 +1161,10 @@ public final class GraffitiDrawingScreen extends Screen {
     }
 
     private void handleConfirmAction() {
+        if (placingTemplate != null) {
+            setBanner(GraffitiText.tr("graffiti.drawing.banner.template_pending"), 2400L);
+            return;
+        }
         if (isReadOnlyPreview()) {
             setBanner(GraffitiText.tr("graffiti.drawing.banner.select_new_before_save"), 2200L);
             return;
@@ -908,16 +1242,20 @@ public final class GraffitiDrawingScreen extends Screen {
                     Optional.empty(), mx, my);
         }
 
+        renderTabButton(gui, tabBrushesRect, GraffitiText.tr("graffiti.drawing.tab.brushes"),
+                activeTab == PanelTab.BRUSHES, mx, my);
         if (controller.canManageLayers()) {
-            renderTabButton(gui, tabBrushesRect, GraffitiText.tr("graffiti.drawing.tab.brushes"),
-                    activeTab == PanelTab.BRUSHES, mx, my);
             renderTabButton(gui, tabLayersRect, GraffitiText.tr("graffiti.drawing.tab.layers", zoneDrawingsDesc.size()),
                     activeTab == PanelTab.LAYERS, mx, my);
-            gui.fill(sidePanelRect.x() + 7, tabBrushesRect.bottom() + 2, sidePanelRect.right() - 7, tabBrushesRect.bottom() + 3, 0xFF282B31);
         }
+        renderTabButton(gui, tabTemplatesRect, GraffitiText.tr("graffiti.drawing.tab.templates"),
+                activeTab == PanelTab.TEMPLATES, mx, my);
+        gui.fill(sidePanelRect.x() + 7, tabBrushesRect.bottom() + 2, sidePanelRect.right() - 7, tabBrushesRect.bottom() + 3, 0xFF282B31);
 
         if (activeTab == PanelTab.LAYERS && controller.canManageLayers()) {
             renderLayersTab(gui, mx, my);
+        } else if (activeTab == PanelTab.TEMPLATES) {
+            renderTemplatesTab(gui, mx, my);
         } else {
             renderBrushesTab(gui, mx, my);
         }
@@ -1155,7 +1493,7 @@ public final class GraffitiDrawingScreen extends Screen {
     }
 
     private void renderBrushCursor(GuiGraphicsExtractor gui, int mx, int my) {
-        if (dialog != null) {
+        if (dialog != null || placingTemplate != null) {
             return;
         }
         if (dragTarget == UiDragTarget.PANEL_MOVE || dragTarget == UiDragTarget.SLIDER_SIZE) {
@@ -1263,15 +1601,18 @@ public final class GraffitiDrawingScreen extends Screen {
             return true;
         }
 
-        if (controller.canManageLayers()) {
-            if (tabBrushesRect.contains(mx, my)) {
-                activeTab = PanelTab.BRUSHES;
-                return true;
-            }
-            if (tabLayersRect.contains(mx, my)) {
-                activeTab = PanelTab.LAYERS;
-                return true;
-            }
+        if (tabBrushesRect.contains(mx, my)) {
+            activeTab = PanelTab.BRUSHES;
+            return true;
+        }
+        if (controller.canManageLayers() && tabLayersRect.contains(mx, my)) {
+            activeTab = PanelTab.LAYERS;
+            return true;
+        }
+        if (tabTemplatesRect.contains(mx, my)) {
+            activeTab = PanelTab.TEMPLATES;
+            refreshTemplateList();
+            return true;
         }
 
         if (confirmBtnRect.contains(mx, my)) {
@@ -1289,6 +1630,13 @@ public final class GraffitiDrawingScreen extends Screen {
 
         if (activeTab == PanelTab.LAYERS && controller.canManageLayers()) {
             if (handleLayersTabClick(mx, my)) {
+                return true;
+            }
+            startPanelDrag(mx, my);
+            return true;
+        }
+        if (activeTab == PanelTab.TEMPLATES) {
+            if (handleTemplatesTabClick(mx, my)) {
                 return true;
             }
             startPanelDrag(mx, my);
@@ -1400,7 +1748,7 @@ public final class GraffitiDrawingScreen extends Screen {
             defaultPx = 6;
         }
 
-        boolean showTabs = controller.canManageLayers();
+        boolean showTabs = true;
         int panelH = showTabs ? 270 : 262;
         int defaultPanelTop = height >= panelH + 28 ? Math.max(24, (height - panelH) / 2) : Math.max(2, (height - panelH) / 2);
 
@@ -1450,9 +1798,19 @@ public final class GraffitiDrawingScreen extends Screen {
 
         int contentTopY;
         if (showTabs) {
-            int tabW = 54;
-            tabBrushesRect = new Rect(innerX, panelTop + 13, tabW, 15);
-            tabLayersRect = new Rect(innerX + tabW + 3, panelTop + 13, innerW - tabW - 3, 15);
+            String brushesLabel = GraffitiText.tr("graffiti.drawing.tab.brushes");
+            String templatesLabel = GraffitiText.tr("graffiti.drawing.tab.templates");
+            int bw = font.width(brushesLabel) + 8;
+            int tw = font.width(templatesLabel) + 8;
+            tabBrushesRect = new Rect(innerX, panelTop + 13, bw, 15);
+            if (controller.canManageLayers()) {
+                int lw = Math.max(20, innerW - bw - tw - 6);
+                tabLayersRect = new Rect(innerX + bw + 3, panelTop + 13, lw, 15);
+                tabTemplatesRect = new Rect(tabLayersRect.right() + 3, panelTop + 13, innerX + innerW - tabLayersRect.right() - 3, 15);
+            } else {
+                tabLayersRect = Rect.EMPTY;
+                tabTemplatesRect = new Rect(innerX + bw + 3, panelTop + 13, innerW - bw - 3, 15);
+            }
             contentTopY = panelTop + 32;
         } else {
             tabBrushesRect = new Rect(0, 0, 0, 0);
@@ -1498,6 +1856,17 @@ public final class GraffitiDrawingScreen extends Screen {
         layerY += layerListRect.h() + 3;
         layerInfoRect = new Rect(innerX, layerY, innerW, 24);
         deleteLayerBtnRect = new Rect(innerX, layerY + 26, innerW, 17);
+
+        // Компоновка вкладки «Шаблоны».
+        int tplY = contentTopY;
+        templateListRect = new Rect(innerX, tplY, innerW, TEMPLATE_ROW_H * VISIBLE_TEMPLATE_ROWS);
+        tplY += templateListRect.h() + 4;
+        int halfW = (innerW - 3) / 2;
+        templatePlaceBtn = new Rect(innerX, tplY, halfW, 15);
+        templateDeleteBtn = new Rect(innerX + halfW + 3, tplY, innerW - halfW - 3, 15);
+        templateApplyBtn = new Rect(innerX, tplY, halfW, 15);
+        templateCancelBtn = new Rect(innerX + halfW + 3, tplY, innerW - halfW - 3, 15);
+        templateHintY = tplY + 19;
 
         // Общие кнопки внизу панели.
         int bottomAreaTop = panelTop + panelH - 38;
@@ -1555,6 +1924,10 @@ public final class GraffitiDrawingScreen extends Screen {
      * и только потом спрашивает подтверждение выхода.
      */
     private void handleEscape() {
+        if (placingTemplate != null) {
+            cancelPlacement();
+            return;
+        }
         if (dragTarget == UiDragTarget.CANVAS_STROKE || dragTarget == UiDragTarget.CANVAS_LINE) {
             surfaceCanvas.cancelActiveStroke();
             dragTarget = UiDragTarget.NONE;

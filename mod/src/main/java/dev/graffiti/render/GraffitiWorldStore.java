@@ -498,9 +498,20 @@ public final class GraffitiWorldStore {
 
         ensureStaticCacheUpToDate();
 
-        List<GraffitiLayerData> liveLayers = activeLiveCanvas != null
-                ? activeLiveCanvas.exportPaintedLayers()
-                : List.of();
+        List<GraffitiLayerData> liveLayers = List.of();
+        if (activeLiveCanvas != null) {
+            List<GraffitiLayerData> painted = activeLiveCanvas.exportPaintedLayers();
+            List<GraffitiLayerData> preview = activeLiveCanvas.exportPreviewLayers();
+            if (preview.isEmpty()) {
+                liveLayers = painted;
+            } else {
+                // Превью вставки шаблона — поверх черновика.
+                List<GraffitiLayerData> merged = new ArrayList<>(painted.size() + preview.size());
+                merged.addAll(painted);
+                merged.addAll(preview);
+                liveLayers = merged;
+            }
+        }
         if (liveLayers.isEmpty()) {
             return cachedStaticLayers;
         }

@@ -296,5 +296,23 @@
   "graffiti.template.banner.save_failed": "Could not save template: %s",
   "graffiti.template.overwrite.title": "Replace template?",
   "graffiti.template.overwrite.message": "A template named \"%s\" already exists",
-  "graffiti.template.overwrite.confirm": "Replace"
+  "graffiti.template.overwrite.confirm": "Replace",
+
+  "graffiti.drawing.tab.templates": "Templates",
+  "graffiti.drawing.templates.empty_top": "No templates yet",
+  "graffiti.drawing.templates.empty_bottom": "Create one: G → T",
+  "graffiti.drawing.templates.place": "Place",
+  "graffiti.drawing.templates.apply": "Apply ⏎",
+  "graffiti.drawing.templates.cancel": "Cancel Esc",
+  "graffiti.drawing.templates.hint1": "Corners — perspective",
+  "graffiti.drawing.templates.hint2": "Inside — move · wheel — size",
+  "graffiti.drawing.templates.hint_editor": "Double-click — place",
+  "graffiti.drawing.templates.delete_title": "Delete template?",
+  "graffiti.drawing.templates.delete_message": "\"%s\" will be deleted from this computer",
+  "graffiti.drawing.banner.template_pending": "Apply (Enter) or cancel (Esc) the template first",
+  "graffiti.drawing.banner.template_load_failed": "Could not open template \"%s\"",
+  "graffiti.drawing.banner.template_placing": "Placing \"%s\": drag corners, Enter — apply, Esc — cancel",
+  "graffiti.drawing.banner.template_applied": "Template applied — you can paint over it, Ctrl+Z undoes it",
+  "graffiti.drawing.banner.template_nothing": "Template covers no visible surface in the frame",
+  "graffiti.drawing.banner.template_hint": "Drag a corner for perspective or the inside to move; Shift+corner — scale"
 }
