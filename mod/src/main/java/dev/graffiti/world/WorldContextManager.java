@@ -97,6 +97,8 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
     private volatile ClientPacketListener activeConnection;
     private long nextReconnectAtMs = 0L;
     private int reconnectAttemptCount = 0;
+    private boolean explicitReconnectPending = false;
+    private boolean shownAuthErrorForCurrentMcServer = false;
 
     // Состояние Origin между ClientPacketListenerMixin и AFTER_CLIENT_LEVEL_CHANGE (поток клиента).
     private boolean hasPendingOrigin = false;
@@ -123,6 +125,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
     private long lastWorldContextSentMs = 0L;
     private long lastFingerprintsSentMs = 0L;
     private long fingerprintCooldownUntilMs = 0L;
+    private long subscribeCooldownUntilMs = 0L;
 
     private final Set<Long> seenChunkKeys = new HashSet<>();
     private final Deque<GraffitiProtocol.ChunkFingerprint> pendingFingerprints = new ArrayDeque<>();
@@ -133,6 +136,8 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
 
     private volatile GraffitiProtocol.ContextAck latestContextAck;
     private volatile String lastServerError = "";
+    private volatile int lastServerErrorCode = 0;
+    private volatile String lastServerErrorRawMessage = "";
     private volatile boolean adminRole = false;
     private ChunkPos lastSubscribedCenter;
 
@@ -180,15 +185,41 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         return wsClient.sendDelete(drawingId) > 0;
     }
 
+    public enum SubmitResult {
+        SENT,
+        TOO_LARGE,
+        UNAVAILABLE
+    }
+
+    private static final int MAX_CREATE_LAYERS = 512;
+    private static final int MAX_CREATE_TEXELS = 65536;
+    private static final int MAX_CREATE_FRAME_BYTES = 1048576;
+
     /**
      * Сжимает спроецированные 3D-слои и отправляет новый рисунок (MsgCreate) на Go-сервер.
      */
     public boolean submitDrawing(List<GraffitiLayerData> layers) {
+        return submitDrawingWithResult(layers) == SubmitResult.SENT;
+    }
+
+    public SubmitResult submitDrawingWithResult(List<GraffitiLayerData> layers) {
         if (layers == null || layers.isEmpty() || !wsClient.isAuthenticated() || latestContextAck == null) {
-            return false;
+            return SubmitResult.UNAVAILABLE;
         }
+        if (layers.size() > MAX_CREATE_LAYERS) {
+            return SubmitResult.TOO_LARGE;
+        }
+        int totalOpaque = 0;
         List<GraffitiProtocol.CreateLayer> wireLayers = new ArrayList<>(layers.size());
         for (GraffitiLayerData d : layers) {
+            for (int px : d.pixelsArgb()) {
+                if ((px >>> 24) >= 128) {
+                    totalOpaque++;
+                }
+            }
+            if (totalOpaque > MAX_CREATE_TEXELS) {
+                return SubmitResult.TOO_LARGE;
+            }
             byte[] compressed = GraffitiProtocol.compressArgbToZlibRgba8BinaryAlpha(
                     d.pixelsArgb(), d.width(), d.height());
             wireLayers.add(new GraffitiProtocol.CreateLayer(
@@ -203,12 +234,16 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                     d.blockHash(),
                     compressed));
         }
-        int reqId = wsClient.sendCreate(wireLayers);
-        if (reqId < 0) {
-            return false;
+        int reqId = wsClient.allocateRequestId();
+        byte[] frame = GraffitiProtocol.encodeCreate(reqId, wireLayers);
+        if (frame.length > MAX_CREATE_FRAME_BYTES) {
+            return SubmitResult.TOO_LARGE;
+        }
+        if (!wsClient.sendPreparedCreateFrame(frame)) {
+            return SubmitResult.UNAVAILABLE;
         }
         worldStore.addPendingUpload(reqId, layers);
-        return true;
+        return SubmitResult.SENT;
     }
 
     public static WorldContextManager getInstance() {
@@ -237,6 +272,8 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             connectionAttemptedForCurrentMcServer = false;
             reconnectAttemptCount = 0;
             nextReconnectAtMs = 0L;
+            explicitReconnectPending = false;
+            shownAuthErrorForCurrentMcServer = false;
             resetLevelState();
         });
 
@@ -264,6 +301,8 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             connectionAttemptedForCurrentMcServer = false;
             reconnectAttemptCount = 0;
             nextReconnectAtMs = 0L;
+            explicitReconnectPending = false;
+            shownAuthErrorForCurrentMcServer = false;
             hasPendingOrigin = false;
             resetLevelState();
             syncEnabled = false;
@@ -556,7 +595,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             }
         }
 
-        if (latestContextAck != null && client.player != null) {
+        if (latestContextAck != null && client.player != null && now >= subscribeCooldownUntilMs) {
             ChunkPos playerChunk = client.player.chunkPosition();
             if (shouldUpdateSubscription(playerChunk)) {
                 int r = config.getSubscribeRadiusChunks();
@@ -582,11 +621,13 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         if (client.level != null && activeLevel != client.level) {
             activateLevel(client, client.level, client.getConnection(), true);
         }
+        explicitReconnectPending = true;
+        shownAuthErrorForCurrentMcServer = false;
         wsClient.disconnect(GraffitiText.tr("graffiti.ws.disconnect.reconnect"));
         reconnectAttemptCount = 0;
         nextReconnectAtMs = 0L;
         connectionAttemptedForCurrentMcServer = true;
-        wsClient.connect(client);
+        wsClient.connect(client, true);
         if (activeLevel != null) {
             worldContextPending = true;
             worldContextReadyAtMs = System.currentTimeMillis();
@@ -642,9 +683,23 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             return Optional.of(GraffitiText.tr("graffiti.sync.not_authenticated", wsClient.getLastStatusMessage()));
         }
         if (latestContextAck == null) {
+            if (lastServerErrorCode == 4) {
+                return Optional.of(GraffitiText.tr("graffiti.sync.server_not_configured"));
+            }
+            if (lastServerErrorCode == 3) {
+                return Optional.of(GraffitiText.tr("graffiti.sync.not_whitelisted"));
+            }
             return Optional.of(GraffitiText.tr("graffiti.sync.context_pending"));
         }
         return Optional.empty();
+    }
+
+    public int getLastServerErrorCode() {
+        return lastServerErrorCode;
+    }
+
+    public String getLastServerErrorRawMessage() {
+        return lastServerErrorRawMessage;
     }
 
     public DiagnosticSnapshot snapshot() {
@@ -754,6 +809,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         worldContextSentForLevel = false;
         worldContextReadyAtMs = 0L;
         fingerprintCooldownUntilMs = 0L;
+        subscribeCooldownUntilMs = 0L;
         seenChunkKeys.clear();
         pendingFingerprints.clear();
         recentFingerprints.clear();
@@ -762,6 +818,8 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         fingerprintsSent = 0;
         latestContextAck = null;
         lastServerError = "";
+        lastServerErrorCode = 0;
+        lastServerErrorRawMessage = "";
         lastSubscribedCenter = null;
         worldStore.clearAll();
         triggerRenderResetHooks();
@@ -777,12 +835,23 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         }
     }
 
+    private static void runOnClientThread(Runnable task) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.isSameThread()) {
+            task.run();
+        } else {
+            mc.execute(task);
+        }
+    }
+
     // --- Колбэки GraffitiWsClient.Listener (вызываются из потока WebSocket) ---
 
     @Override
     public void onAuthenticated(UUID uuid, String username, long expiresAtUnixMs, long maxValidUntilUnixMs, boolean isAdmin) {
-        Minecraft.getInstance().execute(() -> {
+        runOnClientThread(() -> {
             lastServerError = "";
+            lastServerErrorCode = 0;
+            lastServerErrorRawMessage = "";
             adminRole = isAdmin;
             reconnectAttemptCount = 0;
             nextReconnectAtMs = 0L;
@@ -795,10 +864,10 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
 
     @Override
     public void onRoleUpdated(boolean isAdmin) {
-        Minecraft.getInstance().execute(() -> {
+        runOnClientThread(() -> {
             adminRole = isAdmin;
             Minecraft mc = Minecraft.getInstance();
-            if (mc.player != null) {
+            if (mc != null && mc.player != null) {
                 Component msg = isAdmin
                         ? Component.translatable("graffiti.chat.admin_granted").withStyle(ChatFormatting.GREEN)
                         : Component.translatable("graffiti.chat.admin_revoked").withStyle(ChatFormatting.YELLOW);
@@ -809,10 +878,13 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
 
     @Override
     public void onContextAck(GraffitiProtocol.ContextAck ack) {
-        Minecraft.getInstance().execute(() -> {
+        runOnClientThread(() -> {
             GraffitiProtocol.ContextAck prev = latestContextAck;
             latestContextAck = ack;
             lastServerError = "";
+            lastServerErrorCode = 0;
+            lastServerErrorRawMessage = "";
+            explicitReconnectPending = false;
             if (prev == null || prev.backendId() != ack.backendId() || !Objects.equals(prev.dimId(), ack.dimId())) {
                 lastSubscribedCenter = null;
                 worldStore.clearServerAndPending();
@@ -825,28 +897,81 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
 
     @Override
     public void onServerError(int requestId, int code, String message) {
-        Minecraft.getInstance().execute(() -> {
+        runOnClientThread(() -> {
             if (requestId > 0) {
                 worldStore.removePendingUpload(requestId);
             }
-            lastServerError = "[" + code + "] " + message;
-            // Код 6 (ErrRateLimited) на фоновые отпечатки/контекст обрабатываем тихим cooldown без спама в чат.
-            if (code == 6 && (message.contains("fingerprint") || message.contains("WorldContext"))) {
-                fingerprintCooldownUntilMs = System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS;
-                LOGGER.debug("Server rate-limited background sync [{}]: {}", code, message);
+            String safeMsg = message == null ? "" : message;
+            lastServerError = "[" + code + "] " + safeMsg;
+            lastServerErrorCode = code;
+            lastServerErrorRawMessage = safeMsg;
+
+            // Код 6 (ErrRateLimited) на фоновые отпечатки/контекст/подписку обрабатываем тихим cooldown без спама в чат.
+            if (code == 6 && (safeMsg.contains("fingerprint") || safeMsg.contains("WorldContext") || safeMsg.contains("subscribe"))) {
+                long until = System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS;
+                if (safeMsg.contains("subscribe")) {
+                    subscribeCooldownUntilMs = until;
+                } else {
+                    fingerprintCooldownUntilMs = until;
+                }
+                LOGGER.debug("Server rate-limited background sync [{}]: {}", code, safeMsg);
                 return;
             }
+
+            // На обычных серверах без Graffiti не спамим ошибкой при пассивном автовходе;
+            // показываем её только при явном /graffiti reconnect (а в UI/статусе она всегда видна).
+            if (code == 4 && !explicitReconnectPending) {
+                LOGGER.info("Server '{}' is not configured for Graffiti sync: {}", rawAddress, safeMsg);
+                return;
+            }
+
+            if ((code == 2 || code == 3) && !explicitReconnectPending) {
+                if (shownAuthErrorForCurrentMcServer) {
+                    return;
+                }
+                shownAuthErrorForCurrentMcServer = true;
+            }
+            explicitReconnectPending = false;
+
             Minecraft mc = Minecraft.getInstance();
-            if (mc.player != null) {
-                mc.player.sendSystemMessage(Component.translatable("graffiti.chat.server_error", code, message)
-                        .withStyle(ChatFormatting.RED));
+            if (mc != null && mc.player != null) {
+                mc.player.sendSystemMessage(formatPlayerError(code, safeMsg).withStyle(ChatFormatting.RED));
             }
         });
     }
 
+    public static net.minecraft.network.chat.MutableComponent formatPlayerError(int code, String rawMessage) {
+        String msg = rawMessage == null ? "" : rawMessage;
+        return switch (code) {
+            case 1 -> Component.translatable("graffiti.chat.error.bad_protocol");
+            case 2 -> Component.translatable("graffiti.chat.error.unauthorized");
+            case 3 -> Component.translatable("graffiti.chat.error.not_whitelisted");
+            case 4 -> Component.translatable("graffiti.chat.error.unknown_server");
+            case 5 -> Component.translatable("graffiti.chat.error.no_world_context");
+            case 6 -> Component.translatable("graffiti.chat.error.rate_limited");
+            case 7 -> {
+                if (msg.contains("per-surface")) {
+                    yield Component.translatable("graffiti.chat.error.limit_surface");
+                }
+                if (msg.contains("drawing limit")) {
+                    yield Component.translatable("graffiti.chat.error.limit_drawings");
+                }
+                if (msg.contains("texel")) {
+                    yield Component.translatable("graffiti.chat.error.limit_texels");
+                }
+                yield Component.translatable("graffiti.chat.error.limit_exceeded");
+            }
+            case 8 -> Component.translatable("graffiti.chat.error.invalid_payload");
+            case 9 -> Component.translatable("graffiti.chat.error.internal");
+            case 10 -> Component.translatable("graffiti.chat.error.forbidden");
+            case 11 -> Component.translatable("graffiti.chat.error.not_found");
+            default -> Component.translatable("graffiti.chat.error.generic", msg);
+        };
+    }
+
     @Override
     public void onDisconnected(String reason) {
-        Minecraft.getInstance().execute(() -> {
+        runOnClientThread(() -> {
             latestContextAck = null;
             lastSubscribedCenter = null;
             adminRole = false;
@@ -859,40 +984,26 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
 
     @Override
     public void onCreateAck(int requestId, GraffitiProtocol.CreateAck ack) {
-        Minecraft.getInstance().execute(() -> {
-            worldStore.markUploadAcked(requestId, ack.seq());
-            Minecraft mc = Minecraft.getInstance();
-            if (mc.player != null) {
-                mc.player.sendSystemMessage(Component.translatable("graffiti.chat.published", ack.drawingId())
-                        .withStyle(ChatFormatting.GREEN));
-            }
-        });
+        runOnClientThread(() -> worldStore.markUploadAcked(requestId, ack.drawingId(), ack.seq()));
     }
 
     @Override
     public void onSnapshot(GraffitiProtocol.SnapshotBatch batch) {
-        Minecraft.getInstance().execute(() -> worldStore.applySnapshotBatch(batch));
+        runOnClientThread(() -> worldStore.applySnapshotBatch(batch));
     }
 
     @Override
     public void onUpdatePush(List<GraffitiProtocol.WireLayer> layers) {
-        Minecraft.getInstance().execute(() -> worldStore.applyUpdatePush(layers));
+        runOnClientThread(() -> worldStore.applyUpdatePush(layers));
     }
 
     @Override
     public void onDeleteAck(int requestId, long drawingId) {
-        Minecraft.getInstance().execute(() -> {
-            worldStore.removeServerDrawing(drawingId);
-            Minecraft mc = Minecraft.getInstance();
-            if (mc.player != null) {
-                mc.player.sendSystemMessage(Component.translatable("graffiti.chat.deleted", drawingId)
-                        .withStyle(ChatFormatting.GREEN));
-            }
-        });
+        runOnClientThread(() -> worldStore.removeServerDrawing(drawingId));
     }
 
     @Override
     public void onDeletePush(long drawingId) {
-        Minecraft.getInstance().execute(() -> worldStore.removeServerDrawing(drawingId));
+        runOnClientThread(() -> worldStore.removeServerDrawing(drawingId));
     }
 }

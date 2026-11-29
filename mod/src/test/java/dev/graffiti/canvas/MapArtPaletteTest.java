@@ -48,4 +48,33 @@ class MapArtPaletteTest {
         assertEquals(MapArtPalette.Tone.HIGH, picked.tone());
         assertTrue(MapArtPalette.isAllowedArgb(picked.argb()));
     }
+
+    @Test
+    void entriesAreSortedLogicallyByNeutralsAndHueBandsWithBrightToDarkOrder() {
+        var entries = MapArtPalette.entries();
+        assertEquals(61, entries.size());
+
+        // White (Snow, id=8) must be first, Black (id=29) must be last among neutrals.
+        assertEquals(8, entries.get(0).mapColorId());
+        int prevGroup = 0;
+        double prevLum = Double.POSITIVE_INFINITY;
+        java.util.Set<Integer> seenIds = new java.util.HashSet<>();
+
+        for (int i = 0; i < entries.size(); i++) {
+            MapArtPalette.Entry e = entries.get(i);
+            assertEquals(i, e.index());
+            assertTrue(seenIds.add(e.mapColorId()));
+            assertSame(e, MapArtPalette.getEntryByMapId(e.mapColorId()));
+
+            int group = MapArtPalette.paletteGroup(e.baseCol());
+            double lum = MapArtPalette.relativeLuminance(e.baseCol());
+            assertTrue(group >= prevGroup, "Palette group must be monotonic non-decreasing");
+            if (group == prevGroup) {
+                assertTrue(lum <= prevLum + 1e-9, "Colors within the same band must be sorted light-to-dark");
+            }
+            prevGroup = group;
+            prevLum = lum;
+        }
+        assertEquals(61, seenIds.size());
+    }
 }

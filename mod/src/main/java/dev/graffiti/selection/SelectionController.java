@@ -108,7 +108,6 @@ public final class SelectionController {
         }
         if (CameraFreezeController.isFrozen() || isGraffitiScreen(client.gui.screen())) {
             closeAndUnfreeze(client);
-            sendChat(client, Component.translatable("graffiti.chat.mode_closed"), ChatFormatting.GRAY);
             return;
         }
 
@@ -154,26 +153,25 @@ public final class SelectionController {
         this.confirmedSelection = draft.selection();
         List<GraffitiLayerData> layers = draft.layers();
 
-        boolean sentToServer = false;
+        WorldContextManager.SubmitResult submitResult = WorldContextManager.SubmitResult.UNAVAILABLE;
         if (!layers.isEmpty() && worldContextManager.getDrawingUnavailableReason().isEmpty()) {
-            sentToServer = worldContextManager.submitDrawing(layers);
+            submitResult = worldContextManager.submitDrawingWithResult(layers);
         }
+        boolean sentToServer = submitResult == WorldContextManager.SubmitResult.SENT;
         if (!sentToServer && !layers.isEmpty()) {
             worldStore.addLocalStandaloneDrawing(layers, worldContextManager.getLocalAuthorName(client));
         }
 
         if (closeAfter) {
             closeAndUnfreeze(client);
-            if (sentToServer) {
-                sendChat(client, Component.translatable(
-                        "graffiti.chat.sent_to_server",
-                        layers.size(),
-                        draft.totalPaintedTexels()), ChatFormatting.AQUA);
-            } else {
-                sendChat(client, Component.translatable(
-                        "graffiti.chat.saved_locally",
-                        layers.size(),
-                        draft.totalPaintedTexels()), ChatFormatting.GREEN);
+            if (!sentToServer && !layers.isEmpty()) {
+                if (submitResult == WorldContextManager.SubmitResult.TOO_LARGE) {
+                    sendChat(client, Component.translatable("graffiti.chat.error.drawing_too_large_local"),
+                            ChatFormatting.RED);
+                } else if (worldContextManager.isSyncEnabled()) {
+                    sendChat(client, Component.translatable("graffiti.chat.upload_unavailable_local"),
+                            ChatFormatting.YELLOW);
+                }
             }
         }
     }

@@ -2,6 +2,7 @@ package dev.graffiti.config;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import dev.graffiti.i18n.GraffitiText;
 import net.fabricmc.loader.api.FabricLoader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -23,9 +24,10 @@ public final class GraffitiConfig {
     private static final Logger LOGGER = LoggerFactory.getLogger("GraffitiConfig");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final String CONFIG_FILE_NAME = "graffiti-client.json";
+    public static final String DEFAULT_SERVER_URL = "ws://127.0.0.1:8080/ws";
 
     /** WebSocket-URL Go-сервера Graffiti. */
-    private String serverUrl = "ws://127.0.0.1:8080/ws";
+    private String serverUrl = DEFAULT_SERVER_URL;
 
     /** Автоматически подключаться к Go-серверу при входе на сетевой сервер. */
     private boolean autoConnect = true;
@@ -138,7 +140,7 @@ public final class GraffitiConfig {
      */
     public void normalize() {
         if (serverUrl == null || serverUrl.isBlank()) {
-            serverUrl = "ws://127.0.0.1:8080/ws";
+            serverUrl = DEFAULT_SERVER_URL;
         } else {
             serverUrl = serverUrl.trim();
         }
@@ -185,7 +187,10 @@ public final class GraffitiConfig {
         URI uri = URI.create(serverUrl);
         String scheme = uri.getScheme();
         if (!"ws".equalsIgnoreCase(scheme) && !"wss".equalsIgnoreCase(scheme)) {
-            throw new IllegalArgumentException("serverUrl must use ws:// or wss:// scheme");
+            throw new IllegalArgumentException(GraffitiText.tr("graffiti.config.invalid_scheme"));
+        }
+        if (uri.getHost() == null || uri.getHost().isBlank()) {
+            throw new IllegalArgumentException(GraffitiText.tr("graffiti.config.missing_host"));
         }
         return uri;
     }

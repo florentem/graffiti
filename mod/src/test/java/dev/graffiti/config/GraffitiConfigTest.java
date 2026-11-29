@@ -18,6 +18,7 @@ class GraffitiConfigTest {
         GraffitiConfig cfg = GraffitiConfig.loadOrCreate(cfgPath);
         assertTrue(Files.exists(cfgPath));
         assertEquals("ws://127.0.0.1:8080/ws", cfg.getServerUrl());
+        assertNotNull(cfg.parsedServerUri());
         assertTrue(cfg.isAnnounceXaeroChannels());
         assertEquals(64, cfg.getMaxFingerprintsPerMessage());
         assertEquals(32, cfg.getMaxRaycastDistance());
@@ -43,5 +44,13 @@ class GraffitiConfigTest {
         assertEquals(64, cfg.getMaxRaycastDistance());
         assertEquals(768, cfg.getMaxCanvasSize());
         assertTrue(cfg.isSelectionSquareByDefault());
+
+        Files.writeString(cfgPath, """
+                {
+                  "serverUrl": "wss://"
+                }
+                """);
+        cfg.reloadFromDisk(cfgPath);
+        assertThrows(IllegalArgumentException.class, cfg::parsedServerUri);
     }
 }

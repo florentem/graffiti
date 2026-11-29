@@ -519,10 +519,14 @@ public final class GraffitiDrawingScreen extends Screen {
         layerScrollOffset = Math.max(0, Math.min(maxOffset, layerScrollOffset));
 
         if (selectedPreviewTarget != null && findSelectedDrawing() == null) {
+            boolean wasDeleting = Objects.equals(pendingDeleteTarget, selectedPreviewTarget);
             selectedPreviewTarget = null;
             pendingDeleteTarget = null;
             worldStore.setPreviewTarget(null);
             dragTarget = UiDragTarget.NONE;
+            if (wasDeleting) {
+                setBanner(GraffitiText.tr("graffiti.drawing.banner.deleted"), 1800L);
+            }
         }
     }
 
@@ -576,7 +580,7 @@ public final class GraffitiDrawingScreen extends Screen {
                 selectNewLayer();
                 lastZoneRefreshVersion = -1L;
                 refreshZoneState();
-                setBanner(GraffitiText.tr("graffiti.drawing.banner.local_deleted", selected.seq()), 1800L);
+                setBanner(GraffitiText.tr("graffiti.drawing.banner.local_deleted"), 1800L);
             }
             return;
         }
@@ -937,9 +941,10 @@ public final class GraffitiDrawingScreen extends Screen {
         if (bannerText != null && System.currentTimeMillis() < bannerExpiresAtMs) {
             int bw = font.width(bannerText);
             int bx = Math.max(8, (width - bw) / 2);
-            gui.fill(bx - 7, 6, bx + bw + 7, 20, 0xDC121316);
-            drawBorder(gui, bx - 7, 6, bx + bw + 7, 20, 1, 0xFFF59E0B);
-            gui.text(font, bannerText, bx, 9, 0xFFFDE68A, true);
+            int by = avoidToggleOverlapY(bx - 7, bx + bw + 7, 6);
+            gui.fill(bx - 7, by, bx + bw + 7, by + 14, 0xDC121316);
+            drawBorder(gui, bx - 7, by, bx + bw + 7, by + 14, 1, 0xFFF59E0B);
+            gui.text(font, bannerText, bx, by + 3, 0xFFFDE68A, true);
             return;
         }
         ZoneDrawingMatcher.ZoneDrawingInfo selected = findSelectedDrawing();
@@ -951,16 +956,25 @@ public final class GraffitiDrawingScreen extends Screen {
                     selected.seq());
             int nw = font.width(note);
             int nx = Math.max(8, (width - nw) / 2);
-            gui.fill(nx - 6, 6, nx + nw + 6, 19, 0xCC121316);
-            drawBorder(gui, nx - 6, 6, nx + nw + 6, 19, 1, 0xFF4B5563);
-            gui.text(font, note, nx, 9, 0xFFE5E7EB, false);
+            int ny = avoidToggleOverlapY(nx - 6, nx + nw + 6, 6);
+            gui.fill(nx - 6, ny, nx + nw + 6, ny + 13, 0xCC121316);
+            drawBorder(gui, nx - 6, ny, nx + nw + 6, ny + 13, 1, 0xFF4B5563);
+            gui.text(font, note, nx, ny + 3, 0xFFE5E7EB, false);
         } else if (controller.getSyncUnavailableWarning().isPresent()) {
             String note = GraffitiText.tr("graffiti.drawing.banner.local_mode");
             int nw = font.width(note);
             int nx = Math.max(8, (width - nw) / 2);
-            gui.fill(nx - 6, 6, nx + nw + 6, 18, 0xAA141518);
-            gui.text(font, note, nx, 8, 0xFFC4C7CE, false);
+            int ny = avoidToggleOverlapY(nx - 6, nx + nw + 6, 6);
+            gui.fill(nx - 6, ny, nx + nw + 6, ny + 12, 0xAA141518);
+            gui.text(font, note, nx, ny + 2, 0xFFC4C7CE, false);
         }
+    }
+
+    private int avoidToggleOverlapY(int left, int right, int defaultY) {
+        if (right > panelsToggleRect.x() - 4 && left < panelsToggleRect.right() + 4) {
+            return panelsToggleRect.bottom() + 4;
+        }
+        return defaultY;
     }
 
     private static String displayAuthor(String rawAuthor) {
@@ -1180,7 +1194,7 @@ public final class GraffitiDrawingScreen extends Screen {
 
         boolean showTabs = controller.canManageLayers();
         int panelH = showTabs ? 246 : 238;
-        int panelTop = Math.max(22, (height - panelH) / 2);
+        int panelTop = height >= panelH + 28 ? Math.max(24, (height - panelH) / 2) : Math.max(2, (height - panelH) / 2);
         sidePanelRect = new Rect(px, panelTop, SIDE_PANEL_W, panelH);
 
         int toggleW = 86;
