@@ -1,0 +1,38 @@
+# Automatic HTTPS (ACME / Let's Encrypt + ZeroSSL) with background renewal for grfft.mooo.com.
+# Caddy handles HTTP->HTTPS redirects, WebSocket upgrades, and forwards client IPs cleanly.
+
+{$GRAFFITI_DOMAIN:grfft.mooo.com} {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	@ws_root {
+		path /
+		header_regexp Connection (?i)\bupgrade\b
+		header_regexp Upgrade (?i)^websocket$
+	}
+
+	handle /ws* {
+		reverse_proxy graffiti-server:8080 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle @ws_root {
+		reverse_proxy graffiti-server:8080 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle /healthz {
+		reverse_proxy graffiti-server:8080
+	}
+
+	handle {
+		respond "Graffiti sync server" 200
+	}
+}

@@ -8,6 +8,10 @@ services:
     stdin_open: true
     tty: true
     stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     environment:
       GRAFFITI_LISTEN_ADDR: "0.0.0.0:8080"
       GRAFFITI_DATA_DIR: "/data"
@@ -22,6 +26,11 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
 volumes:
   graffiti_data:

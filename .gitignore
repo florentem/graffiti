@@ -36,6 +36,7 @@ mirrors.json
 graffiti-client.json
 .env
 .env.*
+!.env.example
 *.pem
 *.key
 *.crt

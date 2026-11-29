@@ -1,0 +1,72 @@
+# Production deployment with Caddy 2 automatic HTTPS/WSS TLS (grfft.mooo.com).
+# Usage: docker compose -f docker-compose.prod.yml up -d --build
+services:
+  graffiti-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: graffiti-server
+    restart: unless-stopped
+    stdin_open: true
+    tty: true
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      GRAFFITI_LISTEN_ADDR: "0.0.0.0:8080"
+      GRAFFITI_DATA_DIR: "/data"
+      GRAFFITI_LOG_LEVEL: "${GRAFFITI_LOG_LEVEL:-info}"
+    expose:
+      - "8080"
+    volumes:
+      - graffiti_data:/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/graffiti-server", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - graffiti_net
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: graffiti-caddy
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      graffiti-server:
+        condition: service_healthy
+    environment:
+      GRAFFITI_DOMAIN: "${GRAFFITI_DOMAIN:-grfft.mooo.com}"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro,z
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - graffiti_net
+
+volumes:
+  graffiti_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  graffiti_net:

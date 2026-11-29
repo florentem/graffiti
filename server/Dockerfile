@@ -9,12 +9,13 @@ RUN go mod download
 
 COPY . .
 
-ARG TARGETARCH=amd64
-# Статический бинарник без CGO.
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
+ARG TARGETARCH
+# Build a static Go binary without CGO.
+RUN ARCH="${TARGETARCH:-$(go env GOARCH)}" && \
+    CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" \
     go build -trimpath -ldflags="-s -w" -o /out/graffiti-server ./cmd/graffiti-server
 
-# Подготавливаем каталог данных с правами непривилегированного пользователя (uid/gid 65532).
+# Prepare persistent data directory owned by distroless nonroot uid/gid 65532.
 RUN mkdir -p /data && chown 65532:65532 /data
 
 FROM gcr.io/distroless/static-debian12:nonroot

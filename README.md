@@ -25,11 +25,19 @@ go test ./...
 go build ./cmd/graffiti-server
 ```
 
-Docker Compose builds a non-root distroless image (`gcr.io/distroless/static-debian12:nonroot`) exposing port `8080` (`127.0.0.1:8080` by default) with persistent `/data` storage:
+Docker Compose defaults to localhost development (`127.0.0.1:8080`, `ws://127.0.0.1:8080/ws`):
 
 ```bash
 cd server
 docker compose up -d --build
+```
+
+For production deployment on `grfft.mooo.com` behind Caddy 2 with automatic HTTPS/WSS TLS and renewal (see [`server/DEPLOY.md`](server/DEPLOY.md)):
+
+```bash
+cd server
+cp .env.example .env
+docker compose -f docker-compose.prod.yml up -d --build
 ```
 
 ## Architecture
@@ -43,6 +51,6 @@ docker compose up -d --build
 
 ## Dev Reference
 
-- **Client**: Press `G` (`/graffiti select`) to freeze the camera and select/draw; admins can isolate and delete existing layers. Commands: `/graffiti context` (`/graffiti status`), `/graffiti selection [clear]`, `/graffiti reconnect`, `/graffiti reload`. Config: `.minecraft/config/graffiti-client.json` (`serverUrl` defaults to `ws://127.0.0.1:8080/ws`).
+- **Client**: Press `G` (`/graffiti select`) to freeze the camera and select/draw; admins can isolate and delete existing layers. Commands: `/graffiti` (`/graffiti status`), `/graffiti context`, `/graffiti selection [clear]`, `/graffiti reconnect`, `/graffiti reload`. Config: `.minecraft/config/graffiti-client.json` (`serverUrl` defaults to `ws://127.0.0.1:8080/ws`).
 - **Server CLI** (stdin or `graffiti-server ctl <cmd>` via `graffiti-ctl.sock`): `whitelist <add|remove|list>`, `admin <add|remove|list>`, `mirror <add|remove|list>`, `backend <list|rename|merge>`, `help`, `stop`.
 - **Server Config / Env**: Defaults to `./data` (`/data` in Docker) storing `config.json` (`config_version: 2`), `graffiti.db`, `whitelist.json`, `admins.json`, `mirrors.json`, and `graffiti-ctl.sock`. Env overrides: `GRAFFITI_LISTEN_ADDR`, `GRAFFITI_DATA_DIR`, `GRAFFITI_DB_PATH`, `GRAFFITI_WHITELIST_PATH`, `GRAFFITI_ADMINS_PATH`, `GRAFFITI_MIRRORS_PATH`, `GRAFFITI_CONTROL_SOCKET`, `GRAFFITI_LOG_LEVEL`, `GRAFFITI_TLS_ENABLED`, `GRAFFITI_TLS_CERT`, `GRAFFITI_TLS_KEY`.
