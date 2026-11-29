@@ -453,6 +453,263 @@ public final class SurfaceProjectionCanvas {
         }
     }
 
+    /** Итог заливки: что произошло, чтобы экран мог объяснить игроку. */
+    public enum FillResult {
+        FILLED,
+        /** Под курсором нет поверхности блока. */
+        NO_SURFACE,
+        /** Область уже этого цвета. */
+        NOTHING_TO_FILL,
+        /** Область больше лимита текселей одного рисунка. */
+        TOO_LARGE
+    }
+
+    /** Лимит одной заливки — как лимит текселей рисунка на сервере по умолчанию. */
+    static final int MAX_FILL_TEXELS = 65536;
+
+    private record FillNode(SurfaceKey key, int tx, int ty) {
+    }
+
+    /** Ребро текселя в мировых координатах (концы квантованы и упорядочены) — общий ключ для соседних граней. */
+    record EdgeKey(long a, long b) {
+    }
+
+    /**
+     * Заливка замкнутого контура текущего слоя (живого холста), начиная с текселя под точкой экрана.
+     *
+     * Область — связные тексели того же значения в текущем слое (пустые или того же цвета); чужие и
+     * сохранённые граффити не считаются границей. Соседи — 4 соседа внутри грани и тексели других граней
+     * с общим ребром в мире: так заливка перетекает на соседние блоки и через углы, но не уходит в воздух.
+     * Принимаются только тексели, видимые из камеры, непрозрачные в текстуре блока и с центром внутри
+     * рабочей рамки clip. Вся заливка — один шаг Undo.
+     */
+    public synchronized FillResult floodFill(
+            Minecraft client,
+            ClientLevel level,
+            FrozenCameraSnapshot snapshot,
+            FrozenCameraSnapshot.NormalizedWindow zoom,
+            FrozenCameraSnapshot.NormalizedWindow clip,
+            int guiWidth,
+            int guiHeight,
+            double screenX,
+            double screenY,
+            int mapArtArgb) {
+        if (client == null || level == null || snapshot == null || zoom == null || clip == null
+                || guiWidth <= 0 || guiHeight <= 0) {
+            return FillResult.NO_SURFACE;
+        }
+        if (!MapArtPalette.isAllowedArgb(mapArtArgb)) {
+            throw new IllegalArgumentException("Color is outside the survival map-art palette: " + ColorUtils.toHexRgb(mapArtArgb));
+        }
+        Vec3 dir = snapshot.screenRay(screenX / guiWidth, screenY / guiHeight, zoom);
+        ModelRaycaster.TexelHit hit = ModelRaycaster.raycastVisibleTexel(client, level, snapshot.position(), dir, maxRaycastDistance);
+        if (hit == null || hit.modelSurface() == null) {
+            return FillResult.NO_SURFACE;
+        }
+
+        BlockPos origin = hit.pos();
+        Map<SurfaceKey, MutableSurface> probes = new HashMap<>();
+        MutableSurface startSurface = probeSurface(probes, level, hit.pos(), hit.modelSurface());
+        int startTx = Math.max(0, Math.min(startSurface.width - 1, (int) Math.floor(hit.quadU() * startSurface.width)));
+        int startTy = Math.max(0, Math.min(startSurface.height - 1, (int) Math.floor(hit.quadV() * startSurface.height)));
+        int target = startSurface.pixels[startTy * startSurface.width + startTx];
+        if (target == mapArtArgb) {
+            return FillResult.NOTHING_TO_FILL;
+        }
+
+        FrozenCameraSnapshot.NormalizedWindow zb = clip.boundsOnScreen(zoom);
+        double cx1 = zb.left() * guiWidth;
+        double cy1 = zb.top() * guiHeight;
+        double cx2 = zb.right() * guiWidth;
+        double cy2 = zb.bottom() * guiHeight;
+
+        Map<EdgeKey, List<FillNode>> edgeIndex = new HashMap<>();
+        Set<Long> indexedBlocks = new HashSet<>();
+        Map<SurfaceKey, java.util.BitSet> visited = new HashMap<>();
+        List<FillNode> accepted = new ArrayList<>();
+        ArrayDeque<FillNode> queue = new ArrayDeque<>();
+        FillNode startNode = new FillNode(startSurface.key, startTx, startTy);
+        markVisited(visited, startNode, startSurface.width);
+        queue.add(startNode);
+
+        while (!queue.isEmpty()) {
+            FillNode n = queue.poll();
+            MutableSurface ms = probes.get(n.key());
+            if (ms.pixels[n.ty() * ms.width + n.tx()] != target) {
+                continue;
+            }
+            Vec3 center = texelWorldPoint(ms, (n.tx() + 0.5) / ms.width, (n.ty() + 0.5) / ms.height);
+            FrozenCameraSnapshot.ScreenPoint sp = snapshot.worldToScreen(center, zoom);
+            if (sp == null) {
+                continue;
+            }
+            double sx = sp.normX() * guiWidth;
+            double sy = sp.normY() * guiHeight;
+            if (sx < cx1 || sx >= cx2 || sy < cy1 || sy >= cy2) {
+                continue;
+            }
+            if (!isTexelVisibleAndOpaque(client, level, snapshot, ms, n.tx(), n.ty(), center)) {
+                continue;
+            }
+            accepted.add(n);
+            if (accepted.size() > MAX_FILL_TEXELS) {
+                return FillResult.TOO_LARGE;
+            }
+
+            int[][] inner = {{n.tx() - 1, n.ty()}, {n.tx() + 1, n.ty()}, {n.tx(), n.ty() - 1}, {n.tx(), n.ty() + 1}};
+            for (int[] c : inner) {
+                if (c[0] >= 0 && c[0] < ms.width && c[1] >= 0 && c[1] < ms.height) {
+                    FillNode next = new FillNode(n.key(), c[0], c[1]);
+                    if (markVisited(visited, next, ms.width)) {
+                        queue.add(next);
+                    }
+                }
+            }
+            for (int[] e : boundaryEdges(ms, n.tx(), n.ty())) {
+                Vec3 a = texelWorldPoint(ms, e[0] / (double) ms.width, e[1] / (double) ms.height);
+                Vec3 b = texelWorldPoint(ms, e[2] / (double) ms.width, e[3] / (double) ms.height);
+                indexBlocksAround(client, level, a.add(b).scale(0.5), origin, probes, edgeIndex, indexedBlocks);
+                List<FillNode> owners = edgeIndex.get(edgeKey(a, b, origin));
+                if (owners == null) {
+                    continue;
+                }
+                for (FillNode other : owners) {
+                    if (other.key().equals(n.key())) {
+                        continue;
+                    }
+                    if (markVisited(visited, other, probes.get(other.key()).width)) {
+                        queue.add(other);
+                    }
+                }
+            }
+        }
+
+        if (accepted.isEmpty()) {
+            return FillResult.NOTHING_TO_FILL;
+        }
+        boolean wasInStroke = strokeInProgress;
+        if (!wasInStroke) {
+            beginStroke(false);
+        }
+        for (FillNode n : accepted) {
+            MutableSurface ms = surfaces.computeIfAbsent(n.key(), k -> probes.get(k));
+            strokeBeforeSnapshots.computeIfAbsent(ms.key, k -> ms.pixels.clone());
+            ms.pixels[n.ty() * ms.width + n.tx()] = mapArtArgb;
+            ms.revision = REVISION_SEQ.incrementAndGet();
+        }
+        canvasVersion++;
+        if (!wasInStroke) {
+            endStroke();
+        }
+        return FillResult.FILLED;
+    }
+
+    /** Поверхность для заливки: уже начатая на холсте или временная (регистрируется, только если закрашена). */
+    private MutableSurface probeSurface(
+            Map<SurfaceKey, MutableSurface> probes, ClientLevel level, BlockPos pos, BakedModelCache.ModelSurface model) {
+        SurfaceKey key = SurfaceKey.of(pos, model.surfaceId());
+        MutableSurface existing = probes.get(key);
+        if (existing != null) {
+            return existing;
+        }
+        MutableSurface ms = surfaces.get(key);
+        if (ms == null) {
+            RayTriangleMath.SurfaceDims dims = RayTriangleMath.computeSurfaceResolution(
+                    model.p0(), model.p1(), model.p2(), model.p3(), texelsPerBlock, 1, 64);
+            ms = new MutableSurface(key, pos, model, dims.width(), dims.height(),
+                    computeBlockStateHash(level.getBlockState(pos)), REVISION_SEQ.incrementAndGet());
+        }
+        probes.put(key, ms);
+        return ms;
+    }
+
+    /** Индексирует граничные рёбра видимых поверхностей блоков, касающихся точки (до 8 блоков на углу). */
+    private void indexBlocksAround(
+            Minecraft client,
+            ClientLevel level,
+            Vec3 point,
+            BlockPos origin,
+            Map<SurfaceKey, MutableSurface> probes,
+            Map<EdgeKey, List<FillNode>> edgeIndex,
+            Set<Long> indexedBlocks) {
+        double eps = 1e-3;
+        for (int dx = -1; dx <= 1; dx += 2) {
+            for (int dy = -1; dy <= 1; dy += 2) {
+                for (int dz = -1; dz <= 1; dz += 2) {
+                    BlockPos bp = BlockPos.containing(point.x + dx * eps, point.y + dy * eps, point.z + dz * eps);
+                    if (!indexedBlocks.add(bp.asLong())) {
+                        continue;
+                    }
+                    BlockState state = level.getBlockState(bp);
+                    if (state.isAir()) {
+                        continue;
+                    }
+                    for (BakedModelCache.ModelSurface model : BakedModelCache.getVisibleModelSurfaces(client, level, bp, state)) {
+                        MutableSurface ms = probeSurface(probes, level, bp, model);
+                        for (int ty = 0; ty < ms.height; ty++) {
+                            for (int tx = 0; tx < ms.width; tx++) {
+                                for (int[] e : boundaryEdges(ms, tx, ty)) {
+                                    Vec3 a = texelWorldPoint(ms, e[0] / (double) ms.width, e[1] / (double) ms.height);
+                                    Vec3 b = texelWorldPoint(ms, e[2] / (double) ms.width, e[3] / (double) ms.height);
+                                    edgeIndex.computeIfAbsent(edgeKey(a, b, origin), k -> new ArrayList<>(2))
+                                            .add(new FillNode(ms.key, tx, ty));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Рёбра текселя на краю грани в узлах сетки (cx0, cy0, cx1, cy1); внутренние тексели рёбер не дают. */
+    private static List<int[]> boundaryEdges(MutableSurface ms, int tx, int ty) {
+        List<int[]> out = new ArrayList<>(2);
+        if (ty == 0) {
+            out.add(new int[]{tx, 0, tx + 1, 0});
+        }
+        if (ty == ms.height - 1) {
+            out.add(new int[]{tx, ms.height, tx + 1, ms.height});
+        }
+        if (tx == 0) {
+            out.add(new int[]{0, ty, 0, ty + 1});
+        }
+        if (tx == ms.width - 1) {
+            out.add(new int[]{ms.width, ty, ms.width, ty + 1});
+        }
+        return out;
+    }
+
+    private static Vec3 texelWorldPoint(MutableSurface ms, double u, double v) {
+        Vec3 local = RayTriangleMath.bilinearQuadPoint(
+                ms.modelSurface.p0(), ms.modelSurface.p1(), ms.modelSurface.p2(), ms.modelSurface.p3(), u, v);
+        return new Vec3(ms.pos.getX() + local.x, ms.pos.getY() + local.y, ms.pos.getZ() + local.z);
+    }
+
+    /** Ключ ребра: концы квантуются к 1/4096 блока относительно origin и упорядочиваются (направление неважно). */
+    static EdgeKey edgeKey(Vec3 a, Vec3 b, BlockPos origin) {
+        long pa = packQuantized(a, origin);
+        long pb = packQuantized(b, origin);
+        return pa <= pb ? new EdgeKey(pa, pb) : new EdgeKey(pb, pa);
+    }
+
+    private static long packQuantized(Vec3 p, BlockPos origin) {
+        long qx = Math.round((p.x - origin.getX()) * 4096.0) & 0x1FFFFFL;
+        long qy = Math.round((p.y - origin.getY()) * 4096.0) & 0x1FFFFFL;
+        long qz = Math.round((p.z - origin.getZ()) * 4096.0) & 0x1FFFFFL;
+        return (qx << 42) | (qy << 21) | qz;
+    }
+
+    private static boolean markVisited(Map<SurfaceKey, java.util.BitSet> visited, FillNode n, int width) {
+        java.util.BitSet bits = visited.computeIfAbsent(n.key(), k -> new java.util.BitSet());
+        int idx = n.ty() * width + n.tx();
+        if (bits.get(idx)) {
+            return false;
+        }
+        bits.set(idx);
+        return true;
+    }
+
     public synchronized boolean canUndo() {
         return !undoStack.isEmpty();
     }

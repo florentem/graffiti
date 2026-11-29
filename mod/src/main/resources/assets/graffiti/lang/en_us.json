@@ -270,5 +270,10 @@
   "graffiti.dialog.exit.title": "Leave graffiti mode?",
   "graffiti.dialog.exit.message": "Nothing to save — the camera will be unfrozen",
   "graffiti.dialog.exit.message_unsaved": "Unsaved drawing will be lost",
-  "graffiti.dialog.exit.confirm": "Leave"
+  "graffiti.dialog.exit.confirm": "Leave",
+
+  "graffiti.tool.fill": "Fill (5 / B)",
+  "graffiti.drawing.banner.fill_no_surface": "Nothing to fill here — aim at a block surface",
+  "graffiti.drawing.banner.fill_nothing": "This area already has this color",
+  "graffiti.drawing.banner.fill_too_large": "Area is too large to fill — close the outline or shrink the frame"
 }

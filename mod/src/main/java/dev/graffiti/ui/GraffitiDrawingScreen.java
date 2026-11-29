@@ -292,6 +292,11 @@ public final class GraffitiDrawingScreen extends Screen {
             return true;
         }
 
+        if (activeTool == BrushTool.FILL) {
+            applyFill(mx, my);
+            return true;
+        }
+
         boolean eraser = activeTool == BrushTool.ERASER;
         surfaceCanvas.beginStroke(eraser);
         dragTarget = event.hasShiftDown() ? UiDragTarget.CANVAS_LINE : UiDragTarget.CANVAS_STROKE;
@@ -579,6 +584,7 @@ public final class GraffitiDrawingScreen extends Screen {
             case InputConstants.KEY_2 -> selectTool(BrushTool.SQUARE_BRUSH);
             case InputConstants.KEY_3 -> selectTool(BrushTool.ERASER);
             case InputConstants.KEY_4, InputConstants.KEY_I -> selectTool(BrushTool.EYEDROPPER);
+            case InputConstants.KEY_5, InputConstants.KEY_B -> selectTool(BrushTool.FILL);
             default -> {
                 return super.keyPressed(event);
             }
@@ -800,6 +806,22 @@ public final class GraffitiDrawingScreen extends Screen {
             return;
         }
         setBanner(GraffitiText.tr("graffiti.drawing.banner.eyedropper_miss"), 1600L);
+    }
+
+    private void applyFill(double mx, double my) {
+        if (minecraft == null || minecraft.level == null) {
+            return;
+        }
+        SurfaceProjectionCanvas.FillResult result = surfaceCanvas.floodFill(
+                minecraft, minecraft.level, selection.cameraSnapshot(), view(), selection.window(),
+                width, height, mx, my, currentActiveArgb());
+        switch (result) {
+            case NO_SURFACE -> setBanner(GraffitiText.tr("graffiti.drawing.banner.fill_no_surface"), 1800L);
+            case NOTHING_TO_FILL -> setBanner(GraffitiText.tr("graffiti.drawing.banner.fill_nothing"), 1800L);
+            case TOO_LARGE -> setBanner(GraffitiText.tr("graffiti.drawing.banner.fill_too_large"), 2600L);
+            case FILLED -> {
+            }
+        }
     }
 
     private void applyPickedColor(int argb) {
@@ -1438,10 +1460,10 @@ public final class GraffitiDrawingScreen extends Screen {
             contentTopY = panelTop + 15;
         }
 
-        // Инструменты: 4 иконки в ряд.
-        int toolSize = 26;
+        // Инструменты: иконки в ряд по ширине палитры.
+        int toolSize = 21;
         int toolH = showTabs ? 21 : 22;
-        int toolGap = 4;
+        int toolGap = 3;
         int toolsTotalW = toolRects.length * toolSize + (toolRects.length - 1) * toolGap;
         int toolsStartX = px + (SIDE_PANEL_W - toolsTotalW) / 2;
         int curY = contentTopY;

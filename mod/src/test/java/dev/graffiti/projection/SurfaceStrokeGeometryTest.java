@@ -29,4 +29,19 @@ class SurfaceStrokeGeometryTest {
         double[] ry = {0, 10, 10, 0};
         assertTrue(SurfaceProjectionCanvas.segmentTouchesQuad(rx, ry, 5, 5, 5, 5, 0.1));
     }
+
+    @Test
+    void sharedWorldEdgeOfNeighbouringFacesGivesTheSameKeyInAnyDirection() {
+        net.minecraft.core.BlockPos origin = new net.minecraft.core.BlockPos(100, 64, -30);
+        // Правое ребро северной грани блока (100,64,-30) == левое ребро северной грани блока (101,64,-30).
+        net.minecraft.world.phys.Vec3 top = new net.minecraft.world.phys.Vec3(101, 64 + 0.25, -30);
+        net.minecraft.world.phys.Vec3 bottom = new net.minecraft.world.phys.Vec3(101, 64 + 0.1875, -30);
+        assertEquals(SurfaceProjectionCanvas.edgeKey(top, bottom, origin),
+                SurfaceProjectionCanvas.edgeKey(bottom, top, origin));
+        assertEquals(SurfaceProjectionCanvas.edgeKey(top, bottom, origin),
+                SurfaceProjectionCanvas.edgeKey(new net.minecraft.world.phys.Vec3(101, 64.25 + 1e-6, -30), bottom, origin),
+                "погрешность float в вершинах не рвёт соседство");
+        assertNotEquals(SurfaceProjectionCanvas.edgeKey(top, bottom, origin),
+                SurfaceProjectionCanvas.edgeKey(top, new net.minecraft.world.phys.Vec3(101, 64.25, -29.9375), origin));
+    }
 }

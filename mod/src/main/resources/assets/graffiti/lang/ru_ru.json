@@ -270,5 +270,10 @@
   "graffiti.dialog.exit.title": "Выйти из режима граффити?",
   "graffiti.dialog.exit.message": "Сохранять нечего — камера разморозится",
   "graffiti.dialog.exit.message_unsaved": "Несохранённый рисунок будет потерян",
-  "graffiti.dialog.exit.confirm": "Выйти"
+  "graffiti.dialog.exit.confirm": "Выйти",
+
+  "graffiti.tool.fill": "Заливка (5 / B)",
+  "graffiti.drawing.banner.fill_no_surface": "Здесь нечего заливать — наведите на поверхность блока",
+  "graffiti.drawing.banner.fill_nothing": "Эта область уже такого цвета",
+  "graffiti.drawing.banner.fill_too_large": "Слишком большая область — замкните контур или уменьшите рамку"
 }
