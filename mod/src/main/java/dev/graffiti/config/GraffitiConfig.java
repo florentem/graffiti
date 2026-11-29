@@ -24,7 +24,7 @@ public final class GraffitiConfig {
     private static final Logger LOGGER = LoggerFactory.getLogger("GraffitiConfig");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final String CONFIG_FILE_NAME = "graffiti-client.json";
-    public static final String DEFAULT_SERVER_URL = "ws://127.0.0.1:8080/ws";
+    public static final String DEFAULT_SERVER_URL = "wss://grfft.mooo.com:8443/ws";
 
     /** WebSocket-URL Go-сервера Graffiti. */
     private String serverUrl = DEFAULT_SERVER_URL;

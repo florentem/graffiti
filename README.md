@@ -51,6 +51,6 @@ docker compose -f docker-compose.prod.yml up -d --build
 
 ## Dev Reference
 
-- **Client**: Press `G` (`/graffiti select`) to freeze the camera and select/draw; admins can isolate and delete existing layers. Commands: `/graffiti` (`/graffiti status`), `/graffiti context`, `/graffiti selection [clear]`, `/graffiti reconnect`, `/graffiti reload`. Config: `.minecraft/config/graffiti-client.json` (`serverUrl` defaults to `ws://127.0.0.1:8080/ws`).
+- **Client**: Press `G` (`/graffiti select`) to freeze the camera and select/draw; admins can isolate and delete existing layers. Commands: `/graffiti` (`/graffiti status`), `/graffiti context`, `/graffiti selection [clear]`, `/graffiti reconnect`, `/graffiti reload`. Config: `.minecraft/config/graffiti-client.json` (`serverUrl` defaults to `wss://grfft.mooo.com:8443/ws`; use `ws://127.0.0.1:8080/ws` for local server tests).
 - **Server CLI** (stdin or `graffiti-server ctl <cmd>` via `graffiti-ctl.sock`): `whitelist <add|remove|list>`, `admin <add|remove|list>`, `mirror <add|remove|list>`, `backend <list|rename|merge>`, `help`, `stop`.
 - **Server Config / Env**: Defaults to `./data` (`/data` in Docker) storing `config.json` (`config_version: 2`), `graffiti.db`, `whitelist.json`, `admins.json`, `mirrors.json`, and `graffiti-ctl.sock`. Env overrides: `GRAFFITI_LISTEN_ADDR`, `GRAFFITI_DATA_DIR`, `GRAFFITI_DB_PATH`, `GRAFFITI_WHITELIST_PATH`, `GRAFFITI_ADMINS_PATH`, `GRAFFITI_MIRRORS_PATH`, `GRAFFITI_CONTROL_SOCKET`, `GRAFFITI_LOG_LEVEL`, `GRAFFITI_TLS_ENABLED`, `GRAFFITI_TLS_CERT`, `GRAFFITI_TLS_KEY`.

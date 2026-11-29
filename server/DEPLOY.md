@@ -45,7 +45,7 @@ docker compose -f docker-compose.prod.yml logs -f caddy graffiti-server
 Wait until Caddy logs `certificate obtained successfully` for `grfft.mooo.com`, then verify:
 
 ```bash
-curl -fsS https://grfft.mooo.com/healthz
+curl -fsS "https://grfft.mooo.com:${GRAFFITI_TLS_PORT:-443}/healthz"
 # Expected output: {"status":"ok"}
 ```
 
@@ -82,11 +82,13 @@ docker compose -f docker-compose.prod.yml exec graffiti-server graffiti-server c
 
 ## 4. Client Configuration
 
-Local builds currently default `serverUrl` in `.minecraft/config/graffiti-client.json` to `ws://127.0.0.1:8080/ws` for localhost testing.
+Release builds of the client mod default `serverUrl` in `.minecraft/config/graffiti-client.json` to:
 
-For players connecting to production, either:
-- set `"serverUrl": "wss://grfft.mooo.com/ws"` in `.minecraft/config/graffiti-client.json` (and run `/graffiti reload` + `/graffiti reconnect` in-game), or
-- change `GraffitiConfig.DEFAULT_SERVER_URL` to `"wss://grfft.mooo.com/ws"` before distributing the release mod JAR.
+```
+wss://grfft.mooo.com:8443/ws
+```
+
+(If Caddy is running on standard port `443`, use `wss://grfft.mooo.com/ws`; for local server tests without TLS, set `ws://127.0.0.1:8080/ws` and run `/graffiti reload` + `/graffiti reconnect`.)
 
 Players on the whitelist connect automatically with their licensed Minecraft (Mojang) session when joining a registered server mirror.
 

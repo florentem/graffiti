@@ -17,7 +17,7 @@ class GraffitiConfigTest {
         Path cfgPath = tempDir.resolve("graffiti-client.json");
         GraffitiConfig cfg = GraffitiConfig.loadOrCreate(cfgPath);
         assertTrue(Files.exists(cfgPath));
-        assertEquals("ws://127.0.0.1:8080/ws", cfg.getServerUrl());
+        assertEquals("wss://grfft.mooo.com:8443/ws", cfg.getServerUrl());
         assertNotNull(cfg.parsedServerUri());
         assertTrue(cfg.isAnnounceXaeroChannels());
         assertEquals(64, cfg.getMaxFingerprintsPerMessage());
