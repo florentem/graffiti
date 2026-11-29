@@ -213,6 +213,9 @@ public final class GraffitiDrawingScreen extends Screen {
         worldStore.setPreviewTarget(selectedPreviewTarget);
         refreshZoneState();
         recomputeLayout();
+        if (bannerText == null) {
+            setBanner(GraffitiText.tr("graffiti.drawing.banner.view_hint"), 4000L);
+        }
     }
 
     @Override
@@ -652,6 +655,7 @@ public final class GraffitiDrawingScreen extends Screen {
             case InputConstants.KEY_3 -> selectTool(BrushTool.ERASER);
             case InputConstants.KEY_4, InputConstants.KEY_I -> selectTool(BrushTool.EYEDROPPER);
             case InputConstants.KEY_5, InputConstants.KEY_B -> selectTool(BrushTool.FILL);
+            case InputConstants.KEY_0 -> setView(selection.window());
             default -> {
                 return super.keyPressed(event);
             }

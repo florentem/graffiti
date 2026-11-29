@@ -2,10 +2,10 @@
   "key.category.graffiti.main": "Graffiti",
   "key.graffiti.select": "Toggle Selection Mode",
 
-  "graffiti.tool.round_brush": "Round Brush",
-  "graffiti.tool.square_brush": "Square Brush",
-  "graffiti.tool.eraser": "Eraser",
-  "graffiti.tool.eyedropper": "Eyedropper",
+  "graffiti.tool.round_brush": "Round Brush (1)",
+  "graffiti.tool.square_brush": "Square Brush (2)",
+  "graffiti.tool.eraser": "Eraser (3)",
+  "graffiti.tool.eyedropper": "Eyedropper (4 / I, RMB, Alt+click)",
 
   "graffiti.tone.high": "Light",
   "graffiti.tone.normal": "Medium",
@@ -333,5 +333,7 @@
   "graffiti.chat.edit.unsupported": "This Graffiti server does not support editing yet — update the server",
   "graffiti.chat.edit.forbidden": "You can edit only your own drawings",
   "graffiti.chat.edit.not_found": "The drawing was deleted before the edit arrived",
-  "graffiti.chat.edit.unavailable": "Editing needs a connection to the Graffiti server"
+  "graffiti.chat.edit.unavailable": "Editing needs a connection to the Graffiti server",
+
+  "graffiti.drawing.banner.view_hint": "Ctrl+wheel — zoom · MMB — pan · 0 — reset view"
 }

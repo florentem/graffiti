@@ -2,10 +2,10 @@
   "key.category.graffiti.main": "Graffiti",
   "key.graffiti.select": "Режим граффити",
 
-  "graffiti.tool.round_brush": "Круглая кисть",
-  "graffiti.tool.square_brush": "Квадратная кисть",
-  "graffiti.tool.eraser": "Ластик",
-  "graffiti.tool.eyedropper": "Пипетка",
+  "graffiti.tool.round_brush": "Круглая кисть (1)",
+  "graffiti.tool.square_brush": "Квадратная кисть (2)",
+  "graffiti.tool.eraser": "Ластик (3)",
+  "graffiti.tool.eyedropper": "Пипетка (4 / I, ПКМ, Alt+клик)",
 
   "graffiti.tone.high": "Светлый",
   "graffiti.tone.normal": "Средний",
@@ -333,5 +333,7 @@
   "graffiti.chat.edit.unsupported": "Этот сервер Graffiti пока не поддерживает правку — обновите сервер",
   "graffiti.chat.edit.forbidden": "Изменять можно только свои рисунки",
   "graffiti.chat.edit.not_found": "Рисунок удалили раньше, чем дошла правка",
-  "graffiti.chat.edit.unavailable": "Для правки нужно соединение с сервером Graffiti"
+  "graffiti.chat.edit.unavailable": "Для правки нужно соединение с сервером Graffiti",
+
+  "graffiti.drawing.banner.view_hint": "Ctrl+колесо — зум · СКМ — сдвиг · 0 — сбросить вид"
 }

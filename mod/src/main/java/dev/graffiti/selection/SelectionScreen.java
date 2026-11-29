@@ -319,6 +319,13 @@ public final class SelectionScreen extends Screen {
             subLine = GraffitiText.tr("graffiti.selection.hint.ready");
         }
 
+        // На узком экране длинная подсказка обрезается, а не уезжает за край.
+        if (font.width(subLine) > width - 16) {
+            while (subLine.length() > 1 && font.width(subLine + "…") > width - 16) {
+                subLine = subLine.substring(0, subLine.length() - 1);
+            }
+            subLine = subLine + "…";
+        }
         int sw = font.width(subLine);
         int sx = Math.max(8, (width - sw) / 2);
         gui.fill(sx - 6, 21, sx + sw + 6, 33, 0xB8111214);
