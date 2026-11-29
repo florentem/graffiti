@@ -396,6 +396,22 @@ public final class GraffitiDrawingScreen extends Screen {
                     }
                     surfaceCanvas.endStroke();
                 } else if (dragTarget == UiDragTarget.CANVAS_STROKE) {
+                    // Последнее событие перетаскивания могло не дойти до точки отпускания — дорисовываем хвост.
+                    double cx = clampToZoomX(event.x());
+                    double cy = clampToZoomY(event.y());
+                    if (minecraft != null && minecraft.level != null
+                            && (Math.abs(cx - lastMouseX) >= 0.25 || Math.abs(cy - lastMouseY) >= 0.25)) {
+                        surfaceCanvas.applyScreenBrushStroke(
+                                minecraft,
+                                minecraft.level,
+                                selection.cameraSnapshot(),
+                                selection.window(),
+                                lastMouseX, lastMouseY, cx, cy,
+                                width, height,
+                                brushRadiusGuiPx,
+                                activeShape,
+                                currentActiveArgb());
+                    }
                     surfaceCanvas.endStroke();
                 }
             }

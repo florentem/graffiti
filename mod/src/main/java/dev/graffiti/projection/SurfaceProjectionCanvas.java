@@ -137,6 +137,11 @@ public final class SurfaceProjectionCanvas {
         return cacheKey != null && cacheKey.startsWith(LIVE_KEY_PREFIX);
     }
 
+    /** Шаг плотного прохода по центральной линии мазка, GUI-пиксели. */
+    private static final double CENTERLINE_STEP_PX = 0.5;
+    /** Радиус кисти, ниже которого тексель проверяется целиком, а не только по центру. */
+    private static final float THIN_BRUSH_RADIUS_PX = 3.0f;
+
     private static final AtomicLong REVISION_SEQ = new AtomicLong(1L);
     private static final int BLOCK_HASH_CACHE_MAX = 4096;
     private static final Map<BlockState, Long> BLOCK_HASH_CACHE = new ConcurrentHashMap<>();
@@ -287,48 +292,51 @@ public final class SurfaceProjectionCanvas {
             return;
         }
 
-        // 1. Находим задетые поверхности моделей. Для длинных отрезков (Shift-линия) идём вдоль полосы отрезка вместо всего AABB.
+        // 1. Находим задетые поверхности моделей.
         Map<SurfaceKey, HitSurfaceCandidate> candidates = new LinkedHashMap<>();
         double step = Math.max(0.9, Math.min(2.0, effRadius * 0.28));
         double segDx = mx1 - mx0;
         double segDy = my1 - my0;
         double segLen = Math.hypot(segDx, segDy);
 
-        if (segLen <= 16.0) {
-            for (double sy = minScreenY; sy <= maxScreenY; sy += step) {
-                for (double sx = minScreenX; sx <= maxScreenX; sx += step) {
+        // Плотный проход по центральной линии: тонкая кисть не теряет тексели между узлами сетки.
+        int centerSteps = Math.max(1, (int) Math.ceil(segLen / CENTERLINE_STEP_PX));
+        for (int i = 0; i <= centerSteps; i++) {
+            double t = i / (double) centerSteps;
+            double cx = mx0 + segDx * t;
+            double cy = my0 + segDy * t;
+            if (cx >= zx1 && cx < zx2 && cy >= zy1 && cy < zy2) {
+                collectRayHit(client, level, snapshot, zoom, cx, cy, guiWidth, guiHeight, candidates);
+            }
+        }
+
+        // Полоса кисти: сетка выровнена по кратным step (а не по краю окна), поэтому одна ячейка —
+        // всегда одна и та же точка, и посещённой она становится только после попадания в форму кисти.
+        double ux = segLen > 1e-9 ? segDx / segLen : 0.0;
+        double uy = segLen > 1e-9 ? segDy / segLen : 0.0;
+        double pad = effRadius + 1.0;
+        Set<Long> sampledCells = new HashSet<>();
+        for (double dAlong = 0.0; dAlong <= segLen + step * 0.5; dAlong += step) {
+            double tAlong = Math.min(segLen, dAlong);
+            double cx = mx0 + ux * tAlong;
+            double cy = my0 + uy * tAlong;
+            long iyMin = (long) Math.ceil(Math.max(minScreenY, cy - pad) / step);
+            long iyMax = (long) Math.floor(Math.min(maxScreenY, cy + pad) / step);
+            long ixMin = (long) Math.ceil(Math.max(minScreenX, cx - pad) / step);
+            long ixMax = (long) Math.floor(Math.min(maxScreenX, cx + pad) / step);
+            for (long iy = iyMin; iy <= iyMax; iy++) {
+                double sy = iy * step;
+                for (long ix = ixMin; ix <= ixMax; ix++) {
+                    long cell = (ix << 32) | (iy & 0xFFFFFFFFL);
+                    if (sampledCells.contains(cell)) {
+                        continue;
+                    }
+                    double sx = ix * step;
                     if (!hitsScreenBrushSegment(sx, sy, mx0, my0, mx1, my1, effRadius, shape)) {
                         continue;
                     }
+                    sampledCells.add(cell);
                     collectRayHit(client, level, snapshot, zoom, sx, sy, guiWidth, guiHeight, candidates);
-                }
-            }
-        } else {
-            double ux = segDx / segLen;
-            double uy = segDy / segLen;
-            double pad = effRadius + 1.0;
-            Set<Long> sampledCells = new HashSet<>();
-            for (double dAlong = 0.0; dAlong <= segLen + step * 0.5; dAlong += step) {
-                double tAlong = Math.min(segLen, dAlong);
-                double cx = mx0 + ux * tAlong;
-                double cy = my0 + uy * tAlong;
-                double bMinX = Math.max(zx1, cx - pad);
-                double bMaxX = Math.min(zx2 - 0.01, cx + pad);
-                double bMinY = Math.max(zy1, cy - pad);
-                double bMaxY = Math.min(zy2 - 0.01, cy + pad);
-                for (double sy = bMinY; sy <= bMaxY; sy += step) {
-                    int iy = (int) Math.floor(sy / step);
-                    for (double sx = bMinX; sx <= bMaxX; sx += step) {
-                        int ix = (int) Math.floor(sx / step);
-                        long cell = (((long) ix) << 32) | (iy & 0xFFFFFFFFL);
-                        if (!sampledCells.add(cell)) {
-                            continue;
-                        }
-                        if (!hitsScreenBrushSegment(sx, sy, mx0, my0, mx1, my1, effRadius, shape)) {
-                            continue;
-                        }
-                        collectRayHit(client, level, snapshot, zoom, sx, sy, guiWidth, guiHeight, candidates);
-                    }
                 }
             }
         }
@@ -383,6 +391,12 @@ public final class SurfaceProjectionCanvas {
             Vector3fc p2 = ms.modelSurface.p2();
             Vector3fc p3 = ms.modelSurface.p3();
 
+            // Для тонкой кисти тексель может быть крупнее неё: тогда проверяем пересечение мазка с экранным
+            // четырёхугольником текселя, а не только попадание его центра.
+            double[][] cornerScreen = effRadius < THIN_BRUSH_RADIUS_PX
+                    ? projectTexelCorners(ms, snapshot, zoom, guiWidth, guiHeight)
+                    : null;
+
             for (int ty = 0; ty < ms.height; ty++) {
                 double qV = (ty + 0.5) / ms.height;
                 for (int tx = 0; tx < ms.width; tx++) {
@@ -403,9 +417,10 @@ public final class SurfaceProjectionCanvas {
                         if (sp != null) {
                             double sxGui = sp.normX() * guiWidth;
                             double syGui = sp.normY() * guiHeight;
-                            if (sxGui >= zx1 && sxGui < zx2 && syGui >= zy1 && syGui < zy2
-                                    && hitsScreenBrushSegment(sxGui, syGui, mx0, my0, mx1, my1, effRadius, shape)) {
-                                screenHit = true;
+                            if (sxGui >= zx1 && sxGui < zx2 && syGui >= zy1 && syGui < zy2) {
+                                screenHit = hitsScreenBrushSegment(sxGui, syGui, mx0, my0, mx1, my1, effRadius, shape)
+                                        || (cornerScreen != null && texelQuadTouchesSegment(
+                                                cornerScreen, ms.width, tx, ty, mx0, my0, mx1, my1, effRadius));
                             }
                         }
                     }
@@ -662,6 +677,114 @@ public final class SurfaceProjectionCanvas {
         int tx = Math.max(0, Math.min(dims.width() - 1, (int) Math.floor(hit.quadU() * dims.width())));
         int ty = Math.max(0, Math.min(dims.height() - 1, (int) Math.floor(hit.quadV() * dims.height())));
         cand.directTexels().add((ty << 16) | (tx & 0xFFFF));
+    }
+
+    /**
+     * Экранные координаты узлов сетки текселей поверхности: [0] — x, [1] — y, индекс (ty * (w + 1) + tx).
+     * NaN — узел позади камеры.
+     */
+    private static double[][] projectTexelCorners(
+            MutableSurface ms,
+            FrozenCameraSnapshot snapshot,
+            FrozenCameraSnapshot.NormalizedWindow zoom,
+            int guiWidth,
+            int guiHeight) {
+        int cols = ms.width + 1;
+        int rows = ms.height + 1;
+        double[] xs = new double[cols * rows];
+        double[] ys = new double[cols * rows];
+        Vector3fc p0 = ms.modelSurface.p0();
+        Vector3fc p1 = ms.modelSurface.p1();
+        Vector3fc p2 = ms.modelSurface.p2();
+        Vector3fc p3 = ms.modelSurface.p3();
+        for (int cy = 0; cy < rows; cy++) {
+            for (int cx = 0; cx < cols; cx++) {
+                Vec3 local = RayTriangleMath.bilinearQuadPoint(p0, p1, p2, p3, cx / (double) ms.width, cy / (double) ms.height);
+                FrozenCameraSnapshot.ScreenPoint sp = snapshot.worldToScreen(new Vec3(
+                        ms.pos.getX() + local.x, ms.pos.getY() + local.y, ms.pos.getZ() + local.z), zoom);
+                int i = cy * cols + cx;
+                xs[i] = sp != null ? sp.normX() * guiWidth : Double.NaN;
+                ys[i] = sp != null ? sp.normY() * guiHeight : Double.NaN;
+            }
+        }
+        return new double[][]{xs, ys};
+    }
+
+    private static boolean texelQuadTouchesSegment(
+            double[][] corners, int surfaceWidth, int tx, int ty,
+            double x0, double y0, double x1, double y1, double radius) {
+        int cols = surfaceWidth + 1;
+        int[] idx = {ty * cols + tx, ty * cols + tx + 1, (ty + 1) * cols + tx + 1, (ty + 1) * cols + tx};
+        double[] qx = new double[4];
+        double[] qy = new double[4];
+        for (int i = 0; i < 4; i++) {
+            qx[i] = corners[0][idx[i]];
+            qy[i] = corners[1][idx[i]];
+            if (Double.isNaN(qx[i])) {
+                return false;
+            }
+        }
+        return segmentTouchesQuad(qx, qy, x0, y0, x1, y1, radius);
+    }
+
+    /** Касается ли мазок (отрезок с радиусом) выпуклого четырёхугольника на экране. */
+    static boolean segmentTouchesQuad(double[] qx, double[] qy, double x0, double y0, double x1, double y1, double radius) {
+        if (pointInConvexQuad(qx, qy, x0, y0) || pointInConvexQuad(qx, qy, x1, y1)) {
+            return true;
+        }
+        double r2 = radius * radius;
+        for (int i = 0; i < 4; i++) {
+            int j = (i + 1) & 3;
+            if (segmentSegmentDistSq(x0, y0, x1, y1, qx[i], qy[i], qx[j], qy[j]) <= r2) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean pointInConvexQuad(double[] qx, double[] qy, double px, double py) {
+        boolean pos = false;
+        boolean neg = false;
+        for (int i = 0; i < 4; i++) {
+            int j = (i + 1) & 3;
+            double cross = (qx[j] - qx[i]) * (py - qy[i]) - (qy[j] - qy[i]) * (px - qx[i]);
+            pos |= cross > 0;
+            neg |= cross < 0;
+        }
+        return !(pos && neg);
+    }
+
+    private static double segmentSegmentDistSq(
+            double ax, double ay, double bx, double by, double cx, double cy, double dx, double dy) {
+        if (segmentsIntersect(ax, ay, bx, by, cx, cy, dx, dy)) {
+            return 0.0;
+        }
+        return Math.min(
+                Math.min(pointSegmentDistSq(ax, ay, cx, cy, dx, dy), pointSegmentDistSq(bx, by, cx, cy, dx, dy)),
+                Math.min(pointSegmentDistSq(cx, cy, ax, ay, bx, by), pointSegmentDistSq(dx, dy, ax, ay, bx, by)));
+    }
+
+    private static boolean segmentsIntersect(
+            double ax, double ay, double bx, double by, double cx, double cy, double dx, double dy) {
+        double d1 = cross(cx, cy, dx, dy, ax, ay);
+        double d2 = cross(cx, cy, dx, dy, bx, by);
+        double d3 = cross(ax, ay, bx, by, cx, cy);
+        double d4 = cross(ax, ay, bx, by, dx, dy);
+        return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+    }
+
+    private static double cross(double ax, double ay, double bx, double by, double px, double py) {
+        return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    }
+
+    private static double pointSegmentDistSq(double px, double py, double ax, double ay, double bx, double by) {
+        double vx = bx - ax;
+        double vy = by - ay;
+        double len2 = vx * vx + vy * vy;
+        double t = len2 > 1e-12 ? Math.max(0.0, Math.min(1.0, ((px - ax) * vx + (py - ay) * vy) / len2)) : 0.0;
+        double ex = ax + vx * t - px;
+        double ey = ay + vy * t - py;
+        return ex * ex + ey * ey;
     }
 
     private boolean surfaceOverlapsScreenBox(
