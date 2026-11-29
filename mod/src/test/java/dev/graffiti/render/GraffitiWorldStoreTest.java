@@ -130,7 +130,62 @@ class GraffitiWorldStoreTest {
     }
 
     @Test
-    void repeatedSnapshotKeepsKnownServerLayersSoTexturesAreNotReuploaded() {
+    void cachesRenderSnapshotUntilStateChangesAndPrunesAckedPendingOnSnapshotBatch() {
+        GraffitiWorldStore store = new GraffitiWorldStore();
+        byte[] qv = RayTriangleMath.packQuadVerts(
+                new Vector3f(1, 1, 0),
+                new Vector3f(1, 0, 0),
+                new Vector3f(0, 0, 0),
+                new Vector3f(0, 1, 0));
+        int[] px = new int[16 * 16];
+        px[0] = MapArtPalette.argb(4, MapArtPalette.Tone.HIGH);
+
+        GraffitiLayerData localLayer = GraffitiLayerData.fromQuadVerts48(
+                "live", 0L, 0L, "", new BlockPos(5, 64, 5), 2, 2, qv, 16, 16, 123L, px, 1L);
+
+        store.addPendingUpload(21, List.of(localLayer));
+        GraffitiWorldStore.RenderSnapshot snap1 = store.getRenderSnapshot();
+        GraffitiWorldStore.RenderSnapshot snap2 = store.getRenderSnapshot();
+        assertEquals(snap1.snapshotVersion(), snap2.snapshotVersion());
+        assertSame(snap1.layers(), snap2.layers());
+
+        // When SnapshotBatch arrives containing acked seq=9, pending upload must be pruned without duplicate layers.
+        store.markUploadAcked(21, 9L);
+        store.applySnapshotBatch(new GraffitiProtocol.SnapshotBatch(0, 1, List.of(
+                new GraffitiProtocol.WireLayer(
+                        77L, 9L, UUID.randomUUID(), "Alex", 1000L,
+                        5, 64, 5, 2, 2, qv, 1, 16, 16, 123L, px))));
+
+        GraffitiWorldStore.RenderSnapshot snap3 = store.getRenderSnapshot();
+        assertTrue(snap3.snapshotVersion() > snap1.snapshotVersion());
+        assertEquals(1, snap3.layers().size());
+        assertEquals(77L, snap3.layers().get(0).data().drawingId());
+    }
+
+    @Test
+    void removeServerDrawingAlsoPrunesAckedPendingUploadBeforeUpdatePush() {
+        GraffitiWorldStore store = new GraffitiWorldStore();
+        byte[] qv = RayTriangleMath.packQuadVerts(
+                new Vector3f(1, 1, 0),
+                new Vector3f(1, 0, 0),
+                new Vector3f(0, 0, 0),
+                new Vector3f(0, 1, 0));
+        int[] px = new int[16 * 16];
+        px[0] = MapArtPalette.argb(4, MapArtPalette.Tone.HIGH);
+
+        GraffitiLayerData localLayer = GraffitiLayerData.fromQuadVerts48(
+                "live", 0L, 0L, "", new BlockPos(2, 64, 2), 1, 2, qv, 16, 16, 123L, px, 1L);
+
+        store.addPendingUpload(31, List.of(localLayer));
+        assertEquals(1, store.getRenderSnapshot().layers().size());
+
+        store.markUploadAcked(31, 88L, 12L);
+        store.removeServerDrawing(88L);
+        assertEquals(0, store.getRenderSnapshot().layers().size());
+    }
+
+    @Test
+    void repeatedSnapshotKeepsKnownServerLayersAndStableSnapshotVersion() {
         GraffitiWorldStore store = new GraffitiWorldStore();
         byte[] qv = RayTriangleMath.packQuadVerts(
                 new Vector3f(1, 1, 0),
@@ -145,8 +200,16 @@ class GraffitiWorldStoreTest {
                 56L, 8L, UUID.randomUUID(), "Steve", 2000L, 6, 64, 5, 2, 2, qv, 1, 16, 16, 123L, px);
 
         store.applySnapshotBatch(new GraffitiProtocol.SnapshotBatch(0, 1, List.of(a)));
-        GraffitiLayerData first = store.collectRenderableLayers().get(0).data();
+        GraffitiWorldStore.RenderSnapshot snap1 = store.getRenderSnapshot();
+        GraffitiLayerData first = snap1.layers().get(0).data();
 
+        // Identical repeat snapshot must not churn snapshotVersion or recreate layer revision.
+        store.applySnapshotBatch(new GraffitiProtocol.SnapshotBatch(0, 1, List.of(a)));
+        GraffitiWorldStore.RenderSnapshot snapSame = store.getRenderSnapshot();
+        assertEquals(snap1.snapshotVersion(), snapSame.snapshotVersion());
+        assertSame(first, snapSame.layers().get(0).data());
+
+        // Adding another layer keeps existing layer object & revision unchanged.
         store.applySnapshotBatch(new GraffitiProtocol.SnapshotBatch(0, 1, List.of(a, b)));
         List<GraffitiWorldStore.RenderableLayer> after = store.collectRenderableLayers();
         assertEquals(2, after.size());
@@ -154,7 +217,7 @@ class GraffitiWorldStoreTest {
         assertEquals(first.revision(), after.get(0).data().revision());
         assertEquals(56L, after.get(1).data().drawingId());
 
-        // Слой, которого нет в новом снимке, уходит.
+        // Layer absent from new snapshot is removed cleanly.
         store.applySnapshotBatch(new GraffitiProtocol.SnapshotBatch(0, 1, List.of(b)));
         assertEquals(1, store.collectRenderableLayers().size());
         assertEquals(56L, store.collectRenderableLayers().get(0).data().drawingId());

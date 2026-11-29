@@ -9,10 +9,13 @@ import net.minecraft.core.BlockPos;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 
 /**
  * Хранилище активных 3D-слоёв граффити для отрисовки в мире и синхронизации с сервером:
@@ -23,6 +26,9 @@ import java.util.Map;
  */
 public final class GraffitiWorldStore {
     public record RenderableLayer(GraffitiLayerData data, int stackIndex) {
+    }
+
+    public record RenderSnapshot(long snapshotVersion, List<RenderableLayer> layers) {
     }
 
     public record PreviewTarget(boolean local, long drawingId) {
@@ -42,7 +48,7 @@ public final class GraffitiWorldStore {
     private PreviewTarget previewTarget;
     private final List<GraffitiLayerData> localStandaloneDrawings = new ArrayList<>();
 
-    private record PendingUpload(int requestId, long ackedSeq, List<GraffitiLayerData> layers) {
+    private record PendingUpload(int requestId, long ackedDrawingId, long ackedSeq, List<GraffitiLayerData> layers) {
     }
 
     private final List<PendingUpload> pendingUploads = new ArrayList<>();
@@ -53,19 +59,38 @@ public final class GraffitiWorldStore {
     private long offlineDrawingSeq = 1L;
     private long serverRevisionSeq = 1L;
     private long storeVersion = 1L;
+    private long renderVersion = 1L;
+    private long staticStateVersion = 1L;
+
+    private long cachedStaticStateVersion = -1L;
+    private List<RenderableLayer> cachedStaticLayers = List.of();
+    private Map<SurfaceKey, Integer> cachedStaticSurfaceCounts = Map.of();
+
+    private long cachedRenderVersion = -1L;
+    private SurfaceProjectionCanvas cachedLiveCanvasRef = null;
+    private long cachedLiveCanvasVersion = -1L;
+    private long snapshotSequence = 0L;
+    private RenderSnapshot cachedSnapshot = new RenderSnapshot(0L, List.of());
 
     public synchronized void setActiveLiveCanvas(SurfaceProjectionCanvas canvas) {
-        this.activeLiveCanvas = canvas;
+        if (this.activeLiveCanvas != canvas) {
+            this.activeLiveCanvas = canvas;
+            this.renderVersion++;
+        }
     }
 
     public synchronized void clearActiveLiveCanvasIfSame(SurfaceProjectionCanvas canvas) {
         if (this.activeLiveCanvas == canvas) {
             this.activeLiveCanvas = null;
+            this.renderVersion++;
         }
     }
 
     public synchronized void setPreviewTarget(PreviewTarget target) {
-        this.previewTarget = target;
+        if (!Objects.equals(this.previewTarget, target)) {
+            this.previewTarget = target;
+            this.renderVersion++;
+        }
     }
 
     public synchronized PreviewTarget getPreviewTarget() {
@@ -108,6 +133,8 @@ public final class GraffitiWorldStore {
                     rev));
         }
         storeVersion++;
+        renderVersion++;
+        staticStateVersion++;
     }
 
     public synchronized boolean removeLocalStandaloneDrawing(long drawingId) {
@@ -117,17 +144,24 @@ public final class GraffitiWorldStore {
         }
         if (removed) {
             storeVersion++;
+            renderVersion++;
+            staticStateVersion++;
         }
         return removed;
     }
 
     public synchronized boolean removeServerDrawing(long drawingId) {
         boolean removed = serverLayers.removeIf(l -> l.drawingId() == drawingId);
+        boolean prunedPending = pendingUploads.removeIf(p -> p.ackedDrawingId() == drawingId);
         if (previewTarget != null && !previewTarget.local() && previewTarget.drawingId() == drawingId) {
             previewTarget = null;
         }
-        if (removed) {
-            storeVersion++;
+        if (removed || prunedPending) {
+            if (removed) {
+                storeVersion++;
+            }
+            renderVersion++;
+            staticStateVersion++;
         }
         return removed;
     }
@@ -158,14 +192,20 @@ public final class GraffitiWorldStore {
                     l.pixelsArgb(),
                     rev));
         }
-        pendingUploads.add(new PendingUpload(requestId, -1L, tagged));
+        pendingUploads.add(new PendingUpload(requestId, -1L, -1L, tagged));
+        renderVersion++;
+        staticStateVersion++;
     }
 
     public synchronized void markUploadAcked(int requestId, long seq) {
+        markUploadAcked(requestId, -1L, seq);
+    }
+
+    public synchronized void markUploadAcked(int requestId, long drawingId, long seq) {
         for (int i = 0; i < pendingUploads.size(); i++) {
             PendingUpload p = pendingUploads.get(i);
             if (p.requestId() == requestId) {
-                pendingUploads.set(i, new PendingUpload(p.requestId(), seq, p.layers()));
+                pendingUploads.set(i, new PendingUpload(p.requestId(), drawingId, seq, p.layers()));
                 return;
             }
         }
@@ -175,7 +215,10 @@ public final class GraffitiWorldStore {
         if (requestId <= 0) {
             return;
         }
-        pendingUploads.removeIf(p -> p.requestId() == requestId);
+        if (pendingUploads.removeIf(p -> p.requestId() == requestId)) {
+            renderVersion++;
+            staticStateVersion++;
+        }
     }
 
     public synchronized void applySnapshotBatch(GraffitiProtocol.SnapshotBatch batch) {
@@ -191,8 +234,7 @@ public final class GraffitiWorldStore {
             expectedSnapshotBatches = batch.batchTotal();
         }
 
-        // Серверный слой с тем же ключом неизменяем (рисунки только создаются и удаляются целиком),
-        // поэтому известный экземпляр переиспользуется: та же ревизия — нет перезаливки атласа и пересборки склеек.
+        // Reuse known immutable server layer objects so chunk-border snapshot refreshes keep revisions and atlas uploads intact.
         Map<String, GraffitiLayerData> known = new HashMap<>(serverLayers.size() * 2);
         for (GraffitiLayerData existing : serverLayers) {
             known.put(existing.cacheKey(), existing);
@@ -206,6 +248,7 @@ public final class GraffitiWorldStore {
 
         if (incomingSnapshotBatches.size() >= expectedSnapshotBatches) {
             Map<String, GraffitiLayerData> dedup = new LinkedHashMap<>();
+            Set<Long> receivedSeqs = new HashSet<>();
             for (int b = 0; b < expectedSnapshotBatches; b++) {
                 List<GraffitiLayerData> part = incomingSnapshotBatches.get(b);
                 if (part == null) {
@@ -213,13 +256,33 @@ public final class GraffitiWorldStore {
                 }
                 for (GraffitiLayerData item : part) {
                     dedup.put(item.cacheKey(), item);
+                    receivedSeqs.add(item.seq());
                 }
             }
+            List<GraffitiLayerData> nextServerLayers = new ArrayList<>(dedup.values());
+            nextServerLayers.sort(Comparator.comparingLong(GraffitiLayerData::seq));
+
+            boolean contentChanged = nextServerLayers.size() != serverLayers.size();
+            if (!contentChanged) {
+                for (int i = 0; i < nextServerLayers.size(); i++) {
+                    if (nextServerLayers.get(i) != serverLayers.get(i)) {
+                        contentChanged = true;
+                        break;
+                    }
+                }
+            }
+
             serverLayers.clear();
-            serverLayers.addAll(dedup.values());
-            serverLayers.sort(Comparator.comparingLong(GraffitiLayerData::seq));
+            serverLayers.addAll(nextServerLayers);
             incomingSnapshotBatches.clear();
-            storeVersion++;
+            boolean prunedPending = !pendingUploads.isEmpty()
+                    && !receivedSeqs.isEmpty()
+                    && pendingUploads.removeIf(p -> p.ackedSeq() >= 0 && receivedSeqs.contains(p.ackedSeq()));
+            if (contentChanged || prunedPending) {
+                storeVersion++;
+                renderVersion++;
+                staticStateVersion++;
+            }
         }
     }
 
@@ -242,12 +305,15 @@ public final class GraffitiWorldStore {
                 added = true;
             }
         }
-        serverLayers.sort(Comparator.comparingLong(GraffitiLayerData::seq));
         if (added) {
+            serverLayers.sort(Comparator.comparingLong(GraffitiLayerData::seq));
             storeVersion++;
+            renderVersion++;
+            staticStateVersion++;
         }
 
         // Удаляем временные pending-слои, чей seq уже пришёл от сервера в UpdatePush.
+        boolean prunedPending = false;
         Iterator<PendingUpload> it = pendingUploads.iterator();
         while (it.hasNext()) {
             PendingUpload p = it.next();
@@ -255,10 +321,15 @@ public final class GraffitiWorldStore {
                 for (GraffitiProtocol.WireLayer wl : pushed) {
                     if (wl.seq() == p.ackedSeq()) {
                         it.remove();
+                        prunedPending = true;
                         break;
                     }
                 }
             }
+        }
+        if (prunedPending) {
+            renderVersion++;
+            staticStateVersion++;
         }
     }
 
@@ -271,6 +342,8 @@ public final class GraffitiWorldStore {
             previewTarget = null;
         }
         storeVersion++;
+        renderVersion++;
+        staticStateVersion++;
     }
 
     public synchronized void clearAll() {
@@ -316,10 +389,35 @@ public final class GraffitiWorldStore {
     }
 
     /**
+     * Returns a versioned cached list of renderable layers ordered by stack depth.
+     * Rebuilds only when store state or the active live canvas actually changed.
+     */
+    public synchronized RenderSnapshot getRenderSnapshot() {
+        long liveVer = activeLiveCanvas != null ? activeLiveCanvas.getCanvasVersion() : -1L;
+        if (cachedRenderVersion == renderVersion
+                && cachedLiveCanvasRef == activeLiveCanvas
+                && cachedLiveCanvasVersion == liveVer) {
+            return cachedSnapshot;
+        }
+
+        List<RenderableLayer> built = buildRenderableLayers();
+        cachedRenderVersion = renderVersion;
+        cachedLiveCanvasRef = activeLiveCanvas;
+        cachedLiveCanvasVersion = liveVer;
+        snapshotSequence++;
+        cachedSnapshot = new RenderSnapshot(snapshotSequence, built);
+        return cachedSnapshot;
+    }
+
+    /**
      * Собирает упорядоченный по глубине стека список слоёв для отрисовки в мире.
      * Если выбран сохранённый слой для предпросмотра, отображаются только его поверхности (остальные скрываются).
      */
     public synchronized List<RenderableLayer> collectRenderableLayers() {
+        return getRenderSnapshot().layers();
+    }
+
+    private List<RenderableLayer> buildRenderableLayers() {
         if (previewTarget != null) {
             List<GraffitiLayerData> source = previewTarget.local() ? localStandaloneDrawings : serverLayers;
             List<RenderableLayer> isolated = new ArrayList<>();
@@ -328,33 +426,68 @@ public final class GraffitiWorldStore {
                     isolated.add(new RenderableLayer(d, 0));
                 }
             }
-            return isolated;
+            return List.copyOf(isolated);
         }
 
-        List<GraffitiLayerData> combined = new ArrayList<>(
-                serverLayers.size() + pendingUploads.size() * 4 + localStandaloneDrawings.size() + 32);
-        combined.addAll(serverLayers);
+        ensureStaticCacheUpToDate();
+
+        List<GraffitiLayerData> liveLayers = activeLiveCanvas != null
+                ? activeLiveCanvas.exportPaintedLayers()
+                : List.of();
+        if (liveLayers.isEmpty()) {
+            return cachedStaticLayers;
+        }
+
+        List<RenderableLayer> out = new ArrayList<>(cachedStaticLayers.size() + liveLayers.size());
+        out.addAll(cachedStaticLayers);
+        Map<SurfaceKey, Integer> liveExtraCounts = new HashMap<>(liveLayers.size());
+        for (GraffitiLayerData d : liveLayers) {
+            SurfaceKey key = SurfaceKey.of(d.blockPos(), d.surfaceId());
+            int baseCount = cachedStaticSurfaceCounts.getOrDefault(key, 0);
+            int extra = liveExtraCounts.getOrDefault(key, 0);
+            int clampedStack = Math.min(MAX_LAYERS_PER_SURFACE - 1, baseCount + extra);
+            liveExtraCounts.put(key, extra + 1);
+            out.add(new RenderableLayer(d, clampedStack));
+        }
+        return List.copyOf(out);
+    }
+
+    private void ensureStaticCacheUpToDate() {
+        if (cachedStaticStateVersion == staticStateVersion) {
+            return;
+        }
+        int totalCap = serverLayers.size() + pendingUploads.size() * 4 + localStandaloneDrawings.size();
+        if (totalCap == 0) {
+            cachedStaticLayers = List.of();
+            cachedStaticSurfaceCounts = Map.of();
+            cachedStaticStateVersion = staticStateVersion;
+            return;
+        }
+        List<GraffitiLayerData> staticData = new ArrayList<>(totalCap);
+        staticData.addAll(serverLayers);
         for (PendingUpload pu : pendingUploads) {
-            combined.addAll(pu.layers());
+            staticData.addAll(pu.layers());
         }
-        combined.addAll(localStandaloneDrawings);
-        if (activeLiveCanvas != null) {
-            combined.addAll(activeLiveCanvas.exportPaintedLayers());
-        }
-        if (combined.isEmpty()) {
-            return List.of();
+        staticData.addAll(localStandaloneDrawings);
+        if (staticData.isEmpty()) {
+            cachedStaticLayers = List.of();
+            cachedStaticSurfaceCounts = Map.of();
+            cachedStaticStateVersion = staticStateVersion;
+            return;
         }
 
-        Map<SurfaceKey, Integer> perSurfaceCount = new HashMap<>();
-        List<RenderableLayer> out = new ArrayList<>(combined.size());
-        for (GraffitiLayerData d : combined) {
+        Map<SurfaceKey, Integer> perSurfaceCount = new HashMap<>(staticData.size());
+        List<RenderableLayer> out = new ArrayList<>(staticData.size());
+        for (GraffitiLayerData d : staticData) {
             SurfaceKey key = SurfaceKey.of(d.blockPos(), d.surfaceId());
             int stackIdx = perSurfaceCount.getOrDefault(key, 0);
             int clampedStack = Math.min(MAX_LAYERS_PER_SURFACE - 1, stackIdx);
             perSurfaceCount.put(key, stackIdx + 1);
             out.add(new RenderableLayer(d, clampedStack));
         }
-        return out;
+        cachedStaticLayers = List.copyOf(out);
+        cachedStaticSurfaceCounts = perSurfaceCount;
+        cachedStaticStateVersion = staticStateVersion;
     }
 
     private static String serverCacheKey(GraffitiProtocol.WireLayer wl) {

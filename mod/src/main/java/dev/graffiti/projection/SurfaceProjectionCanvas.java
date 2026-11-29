@@ -27,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -64,6 +65,8 @@ public final class SurfaceProjectionCanvas {
         final byte[] visibilityCache;
         final Vec3 normal;
         long revision;
+        private GraffitiLayerData cachedImmutableLayer;
+        private long cachedImmutableRevision = -1L;
 
         MutableSurface(
                 SurfaceKey key,
@@ -97,7 +100,10 @@ public final class SurfaceProjectionCanvas {
         }
 
         GraffitiLayerData toImmutableLayerData() {
-            return new GraffitiLayerData(
+            if (cachedImmutableLayer != null && cachedImmutableRevision == revision) {
+                return cachedImmutableLayer;
+            }
+            GraffitiLayerData built = new GraffitiLayerData(
                     LIVE_KEY_PREFIX + key.packedPos() + ":" + surfaceId,
                     0L,
                     0L,
@@ -115,16 +121,25 @@ public final class SurfaceProjectionCanvas {
                     blockHash,
                     pixels,
                     revision);
+            cachedImmutableLayer = built;
+            cachedImmutableRevision = revision;
+            return built;
         }
     }
 
     private record SurfaceUndoEntry(MutableSurface surface, int[] snapshotPixels) {
     }
 
-    /** Префикс cacheKey слоёв живого черновика: рендерер рисует их отдельно поверх склейки. */
+    /** Prefix for live-draft layer cache keys so the renderer keeps them unmerged above composites. */
     public static final String LIVE_KEY_PREFIX = "live:";
 
+    public static boolean isLiveLayerKey(String cacheKey) {
+        return cacheKey != null && cacheKey.startsWith(LIVE_KEY_PREFIX);
+    }
+
     private static final AtomicLong REVISION_SEQ = new AtomicLong(1L);
+    private static final int BLOCK_HASH_CACHE_MAX = 4096;
+    private static final Map<BlockState, Long> BLOCK_HASH_CACHE = new ConcurrentHashMap<>();
 
     static long allocateRevision() {
         return REVISION_SEQ.incrementAndGet();
@@ -141,18 +156,22 @@ public final class SurfaceProjectionCanvas {
     private boolean activeStrokeIsEraser = false;
     private final Map<SurfaceKey, int[]> strokeBeforeSnapshots = new HashMap<>();
 
+    private volatile long canvasVersion = 1L;
+    private long cachedExportVersion = -1L;
+    private List<GraffitiLayerData> cachedExportedLayers = List.of();
+
     public SurfaceProjectionCanvas(int texelsPerBlock, double maxRaycastDistance) {
         this.texelsPerBlock = Math.max(1, Math.min(64, texelsPerBlock));
         this.maxRaycastDistance = Math.max(4.0, maxRaycastDistance);
     }
 
-    public void beginStroke(boolean isEraser) {
+    public synchronized void beginStroke(boolean isEraser) {
         strokeInProgress = true;
         activeStrokeIsEraser = isEraser;
         strokeBeforeSnapshots.clear();
     }
 
-    public void endStroke() {
+    public synchronized void endStroke() {
         if (!strokeInProgress) {
             return;
         }
@@ -178,20 +197,23 @@ public final class SurfaceProjectionCanvas {
         for (SurfaceKey k : emptyToRemove) {
             surfaces.remove(k);
         }
+        if (!emptyToRemove.isEmpty()) {
+            canvasVersion++;
+        }
         if (!undoEntries.isEmpty()) {
             pushUndoBatch(undoEntries);
         }
         strokeBeforeSnapshots.clear();
     }
 
-    public void resetActiveStrokePreview() {
+    public synchronized void resetActiveStrokePreview() {
         if (!strokeInProgress || strokeBeforeSnapshots.isEmpty()) {
             return;
         }
         restoreStrokeFromSnapshots();
     }
 
-    public void cancelActiveStroke() {
+    public synchronized void cancelActiveStroke() {
         if (!strokeInProgress) {
             return;
         }
@@ -201,15 +223,23 @@ public final class SurfaceProjectionCanvas {
     }
 
     private void restoreStrokeFromSnapshots() {
+        boolean anyChanged = false;
         for (Map.Entry<SurfaceKey, int[]> entry : strokeBeforeSnapshots.entrySet()) {
             MutableSurface ms = surfaces.get(entry.getKey());
             if (ms != null) {
-                System.arraycopy(entry.getValue(), 0, ms.pixels, 0, ms.pixels.length);
-                ms.revision = REVISION_SEQ.incrementAndGet();
+                if (!Arrays.equals(ms.pixels, entry.getValue())) {
+                    System.arraycopy(entry.getValue(), 0, ms.pixels, 0, ms.pixels.length);
+                    ms.revision = REVISION_SEQ.incrementAndGet();
+                    anyChanged = true;
+                }
                 if (!ms.hasPaintedPixels()) {
                     surfaces.remove(entry.getKey());
+                    anyChanged = true;
                 }
             }
+        }
+        if (anyChanged) {
+            canvasVersion++;
         }
     }
 
@@ -217,7 +247,7 @@ public final class SurfaceProjectionCanvas {
      * Проецирует мазок кисти (или ластика) из экранных координат GUI в реальном времени
      * непосредственно на видимые 3D-квады моделей блоков.
      */
-    public void applyScreenBrushStroke(
+    public synchronized void applyScreenBrushStroke(
             Minecraft client,
             ClientLevel level,
             FrozenCameraSnapshot snapshot,
@@ -400,6 +430,7 @@ public final class SurfaceProjectionCanvas {
 
             if (modified) {
                 ms.revision = REVISION_SEQ.incrementAndGet();
+                canvasVersion++;
             }
         }
     }
@@ -408,7 +439,7 @@ public final class SurfaceProjectionCanvas {
      * Проверяет попадание луча в уже нарисованное 3D-граффити на поверхности (для Пипетки).
      * Возвращает null, если по лучу ещё ничего не нарисовано на холсте.
      */
-    public Integer samplePaintedColorAlongRay(
+    public synchronized Integer samplePaintedColorAlongRay(
             Minecraft client,
             ClientLevel level,
             Vec3 origin,
@@ -428,15 +459,15 @@ public final class SurfaceProjectionCanvas {
         return (argb >>> 24) == 255 ? argb : null;
     }
 
-    public boolean canUndo() {
+    public synchronized boolean canUndo() {
         return !undoStack.isEmpty();
     }
 
-    public boolean canRedo() {
+    public synchronized boolean canRedo() {
         return !redoStack.isEmpty();
     }
 
-    public boolean undo() {
+    public synchronized boolean undo() {
         if (undoStack.isEmpty()) {
             return false;
         }
@@ -454,10 +485,11 @@ public final class SurfaceProjectionCanvas {
             }
         }
         redoStack.push(redoEntries);
+        canvasVersion++;
         return true;
     }
 
-    public boolean redo() {
+    public synchronized boolean redo() {
         if (redoStack.isEmpty()) {
             return false;
         }
@@ -475,10 +507,11 @@ public final class SurfaceProjectionCanvas {
             }
         }
         undoStack.push(undoEntries);
+        canvasVersion++;
         return true;
     }
 
-    public void clear() {
+    public synchronized void clear() {
         if (surfaces.isEmpty()) {
             return;
         }
@@ -494,9 +527,10 @@ public final class SurfaceProjectionCanvas {
         if (!undoEntries.isEmpty()) {
             pushUndoBatch(undoEntries);
         }
+        canvasVersion++;
     }
 
-    public boolean hasPaintedPixels() {
+    public synchronized boolean hasPaintedPixels() {
         for (MutableSurface ms : surfaces.values()) {
             if (ms.hasPaintedPixels()) {
                 return true;
@@ -505,7 +539,7 @@ public final class SurfaceProjectionCanvas {
         return false;
     }
 
-    public int countPaintedTexels() {
+    public synchronized int countPaintedTexels() {
         int total = 0;
         for (MutableSurface ms : surfaces.values()) {
             for (int p : ms.pixels) {
@@ -517,7 +551,7 @@ public final class SurfaceProjectionCanvas {
         return total;
     }
 
-    public int surfaceCount() {
+    public synchronized int surfaceCount() {
         int cnt = 0;
         for (MutableSurface ms : surfaces.values()) {
             if (ms.hasPaintedPixels()) {
@@ -527,22 +561,42 @@ public final class SurfaceProjectionCanvas {
         return cnt;
     }
 
+    public long getCanvasVersion() {
+        return canvasVersion;
+    }
+
     /**
      * Возвращает все непустые 3D-слои для немедленного рендера в мире и отправки на Go-сервер.
      */
-    public List<GraffitiLayerData> exportPaintedLayers() {
+    public synchronized List<GraffitiLayerData> exportPaintedLayers() {
+        long ver = canvasVersion;
+        if (cachedExportVersion == ver && cachedExportedLayers != null) {
+            return cachedExportedLayers;
+        }
+        if (surfaces.isEmpty()) {
+            cachedExportedLayers = List.of();
+            cachedExportVersion = ver;
+            return cachedExportedLayers;
+        }
         List<GraffitiLayerData> out = new ArrayList<>(surfaces.size());
         for (MutableSurface ms : surfaces.values()) {
             if (ms.hasPaintedPixels()) {
                 out.add(ms.toImmutableLayerData());
             }
         }
-        return out;
+        List<GraffitiLayerData> immutable = List.copyOf(out);
+        cachedExportedLayers = immutable;
+        cachedExportVersion = ver;
+        return immutable;
     }
 
     public static long computeBlockStateHash(BlockState state) {
         if (state == null) {
             return 0L;
+        }
+        Long cached = BLOCK_HASH_CACHE.get(state);
+        if (cached != null) {
+            return cached;
         }
         long h = 0xcbf29ce484222325L;
         String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
@@ -550,7 +604,12 @@ public final class SurfaceProjectionCanvas {
         if (!state.getProperties().isEmpty()) {
             h = fnv1aString(h, state.toString());
         }
-        return h == 0L ? 1L : h;
+        long result = h == 0L ? 1L : h;
+        if (BLOCK_HASH_CACHE.size() >= BLOCK_HASH_CACHE_MAX) {
+            BLOCK_HASH_CACHE.clear();
+        }
+        BLOCK_HASH_CACHE.put(state, result);
+        return result;
     }
 
     public static boolean hitsScreenBrushSegment(

@@ -8,6 +8,7 @@
     "CameraFreezeMixin",
     "ClientPacketListenerMixin",
     "CustomPacketPayloadSnifferMixin",
+    "FrustumAccessor",
     "GameRendererFreezeMixin",
     "HudFreezeMixin",
     "ProjectionZoomMixin",
