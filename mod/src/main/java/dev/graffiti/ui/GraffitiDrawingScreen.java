@@ -58,7 +58,8 @@ public final class GraffitiDrawingScreen extends Screen {
         TEMPLATES
     }
 
-    private static final int SIDE_PANEL_W = 132;
+    // Шире палитры (117): три вкладки «Кисти / Слои (N) / Шаблоны» должны помещаться с подписями.
+    private static final int SIDE_PANEL_W = 148;
     private static final int SWATCH_COLS = 9;
     private static final int SWATCH_ROWS = 7;
     private static final int LAYER_ROW_H = 17;
@@ -1334,14 +1335,11 @@ public final class GraffitiDrawingScreen extends Screen {
                     Optional.empty(), mx, my);
         }
 
-        renderTabButton(gui, tabBrushesRect, GraffitiText.tr("graffiti.drawing.tab.brushes"),
-                activeTab == PanelTab.BRUSHES, mx, my);
+        renderTabButton(gui, tabBrushesRect, tabBrushesLabel(), activeTab == PanelTab.BRUSHES, mx, my);
         if (controller.canManageLayers()) {
-            renderTabButton(gui, tabLayersRect, GraffitiText.tr("graffiti.drawing.tab.layers", zoneDrawingsDesc.size()),
-                    activeTab == PanelTab.LAYERS, mx, my);
+            renderTabButton(gui, tabLayersRect, tabLayersLabel(), activeTab == PanelTab.LAYERS, mx, my);
         }
-        renderTabButton(gui, tabTemplatesRect, GraffitiText.tr("graffiti.drawing.tab.templates"),
-                activeTab == PanelTab.TEMPLATES, mx, my);
+        renderTabButton(gui, tabTemplatesRect, tabTemplatesLabel(), activeTab == PanelTab.TEMPLATES, mx, my);
         gui.fill(sidePanelRect.x() + 7, tabBrushesRect.bottom() + 2, sidePanelRect.right() - 7, tabBrushesRect.bottom() + 3, 0xFF282B31);
 
         if (activeTab == PanelTab.LAYERS && controller.canManageLayers()) {
@@ -1366,7 +1364,48 @@ public final class GraffitiDrawingScreen extends Screen {
         int textColor = selected ? 0xFFF9FAFB : 0xFFA1A6B3;
         gui.fill(r.x(), r.y(), r.right(), r.bottom(), bg);
         drawBorder(gui, r.x(), r.y(), r.right(), r.bottom(), 1, border);
-        gui.centeredText(font, label, r.x() + r.w() / 2, r.y() + 4, textColor);
+        // Подпись никогда не выходит за кнопку: если не влезает — обрезается многоточием.
+        gui.centeredText(font, ellipsize(label, r.w() - 4), r.x() + r.w() / 2, r.y() + 4, textColor);
+    }
+
+    private String tabBrushesLabel() {
+        return GraffitiText.tr("graffiti.drawing.tab.brushes");
+    }
+
+    private String tabLayersLabel() {
+        return GraffitiText.tr("graffiti.drawing.tab.layers", zoneDrawingsDesc.size());
+    }
+
+    private String tabTemplatesLabel() {
+        return GraffitiText.tr("graffiti.drawing.tab.templates");
+    }
+
+    /**
+     * Ширины вкладок, в сумме ровно avail: лишнее место делится поровну, а при нехватке вкладки
+     * ужимаются пропорционально подписям (не меньше 16 px), чтобы ни одна не наезжала на соседнюю.
+     */
+    static int[] fitTabWidths(int[] natural, int avail) {
+        int n = natural.length;
+        int sum = 0;
+        for (int v : natural) {
+            sum += v;
+        }
+        int[] out = new int[n];
+        if (sum <= avail) {
+            int extra = avail - sum;
+            for (int i = 0; i < n; i++) {
+                out[i] = natural[i] + extra / n + (i < extra % n ? 1 : 0);
+            }
+            return out;
+        }
+        int used = 0;
+        for (int i = 0; i < n; i++) {
+            out[i] = Math.max(16, (int) Math.floor(natural[i] * (double) avail / sum));
+            used += out[i];
+        }
+        // Остаток округления — последней вкладке, но без выхода за avail.
+        out[n - 1] = Math.max(16, out[n - 1] + (avail - used));
+        return out;
     }
 
     private void renderBrushesTab(GuiGraphicsExtractor gui, int mx, int my) {
@@ -1926,19 +1965,25 @@ public final class GraffitiDrawingScreen extends Screen {
 
         int contentTopY;
         if (showTabs) {
-            String brushesLabel = GraffitiText.tr("graffiti.drawing.tab.brushes");
-            String templatesLabel = GraffitiText.tr("graffiti.drawing.tab.templates");
-            int bw = font.width(brushesLabel) + 8;
-            int tw = font.width(templatesLabel) + 8;
-            tabBrushesRect = new Rect(innerX, panelTop + 13, bw, 15);
-            if (controller.canManageLayers()) {
-                int lw = Math.max(20, innerW - bw - tw - 6);
-                tabLayersRect = new Rect(innerX + bw + 3, panelTop + 13, lw, 15);
-                tabTemplatesRect = new Rect(tabLayersRect.right() + 3, panelTop + 13, innerX + innerW - tabLayersRect.right() - 3, 15);
-            } else {
-                tabLayersRect = Rect.EMPTY;
-                tabTemplatesRect = new Rect(innerX + bw + 3, panelTop + 13, innerW - bw - 3, 15);
+            boolean layers = controller.canManageLayers();
+            String[] labels = layers
+                    ? new String[]{tabBrushesLabel(), tabLayersLabel(), tabTemplatesLabel()}
+                    : new String[]{tabBrushesLabel(), tabTemplatesLabel()};
+            int[] natural = new int[labels.length];
+            for (int i = 0; i < labels.length; i++) {
+                natural[i] = font.width(labels[i]) + 8;
             }
+            int gap = 3;
+            int[] w = fitTabWidths(natural, innerW - gap * (labels.length - 1));
+            Rect[] rects = new Rect[labels.length];
+            int x = innerX;
+            for (int i = 0; i < labels.length; i++) {
+                rects[i] = new Rect(x, panelTop + 13, w[i], 15);
+                x += w[i] + gap;
+            }
+            tabBrushesRect = rects[0];
+            tabLayersRect = layers ? rects[1] : Rect.EMPTY;
+            tabTemplatesRect = rects[labels.length - 1];
             contentTopY = panelTop + 32;
         } else {
             tabBrushesRect = new Rect(0, 0, 0, 0);
