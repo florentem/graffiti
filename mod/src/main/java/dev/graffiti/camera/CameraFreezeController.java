@@ -5,6 +5,8 @@ import dev.graffiti.mixin.CameraAccessor;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.Projection;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.phys.Vec3;
 
 /**
@@ -21,6 +23,18 @@ public final class CameraFreezeController {
 
     public static boolean isFrozen() {
         return frozen && snapshot != null;
+    }
+
+    /**
+     * Скрывает моделей игроков в 3D-мире (включая от третьего лица),
+     * пока активен режим выделения или рисования граффити.
+     */
+    public static boolean shouldHideWorldEntity(Entity entity) {
+        return shouldHideWorldPlayer(isFrozen(), entity instanceof Player);
+    }
+
+    static boolean shouldHideWorldPlayer(boolean frozenState, boolean isPlayerEntity) {
+        return frozenState && isPlayerEntity;
     }
 
     public static FrozenCameraSnapshot getSnapshot() {
@@ -63,11 +77,15 @@ public final class CameraFreezeController {
                 right,
                 aspect);
 
+        freezeSnapshot(captured);
+        return captured;
+    }
+
+    static void freezeSnapshot(FrozenCameraSnapshot captured) {
         snapshot = captured;
         activeZoom = null;
-        frozen = true;
+        frozen = captured != null;
         zoomVersion++;
-        return captured;
     }
 
     public static void setZoomWindow(FrozenCameraSnapshot.NormalizedWindow window) {
