@@ -366,6 +366,12 @@ func TestEndToEndAuthContextSyncAndRevoke(t *testing.T) {
 		t.Fatalf("Steve ожидал Snapshot, получил %d", f.Type)
 	}
 
+	// Регрессия: повторный WorldContext того же мира (например, позже пришёл ID мира от Xaero)
+	// не должен снимать подписку — иначе новые рисунки к Steve не приходят до перезахода.
+	if again := sendWorldCtx(steveConn, "play.pepeland.net:25565", "minecraft:overworld", 999); again != bSteve {
+		t.Fatalf("повторный WorldContext сменил бэкенд: %d -> %d", bSteve, again)
+	}
+
 	// Alex рисует граффити, Steve получает UpdatePush!
 	tex := makeZlibLayer()
 	qv := storage.MakeUnitFaceQuadVerts(2)

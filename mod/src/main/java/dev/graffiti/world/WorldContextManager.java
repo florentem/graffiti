@@ -1216,8 +1216,10 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             lastServerErrorCode = 0;
             lastServerErrorRawMessage = "";
             explicitReconnectPending = false;
+            // Каждый ContextAck — повод переподписаться: старый сервер сбрасывает подписку на любой WorldContext,
+            // и без новой Subscribe рисунки других игроков (и подтверждение своих) не приходили до перезахода.
+            lastSubscribedCenter = null;
             if (prev == null || prev.backendId() != ack.backendId() || !Objects.equals(prev.dimId(), ack.dimId())) {
-                lastSubscribedCenter = null;
                 worldStore.clearServerAndPending();
                 triggerRenderResetHooks();
                 LOGGER.info("Context resolved: server='{}' (#{}), backend='{}' (#{}), dim='{}', method={}",

@@ -460,6 +460,7 @@ func (c *Client) handleWorldContext(ctx context.Context, frame protocol.Frame) {
 	}
 
 	c.mu.Lock()
+	prev := c.world
 	c.world = worldCtxState{
 		active:         true,
 		serverID:       res.ServerID,
@@ -470,7 +471,11 @@ func (c *Client) handleWorldContext(ctx context.Context, frame protocol.Frame) {
 		dimensionID:    res.DimensionID,
 		biomeZoomSeed:  msg.BiomeZoomSeed,
 	}
-	c.sub = chunkSub{}
+	// Повторный WorldContext того же мира (клиент уточнил ID мира и т.п.) подписку не сбрасывает:
+	// клиент на такой ContextAck не переподписывается, и без подписки рассылки до него бы не доходили.
+	if !prev.active || prev.serverID != res.ServerID || prev.backendID != res.BackendID || prev.dimensionID != res.DimensionID {
+		c.sub = chunkSub{}
+	}
 	c.mu.Unlock()
 
 	c.hub.log.Debug("WorldContext set",
