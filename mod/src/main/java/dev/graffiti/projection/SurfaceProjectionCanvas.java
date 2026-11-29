@@ -453,6 +453,69 @@ public final class SurfaceProjectionCanvas {
         }
     }
 
+    // Слои редактируемого рисунка, которые не удалось развернуть в холст (поверхность сейчас не видна,
+    // блок другой и т.п.): при сохранении правки они уходят без изменений, а не теряются.
+    private List<GraffitiLayerData> preservedEditLayers = List.of();
+
+    /**
+     * Загружает слои существующего рисунка в холст для редактирования (без шага Undo — это исходное состояние).
+     * Возвращает число загруженных поверхностей.
+     */
+    public synchronized int loadForEditing(Minecraft client, ClientLevel level, List<GraffitiLayerData> layers) {
+        surfaces.clear();
+        undoStack.clear();
+        redoStack.clear();
+        strokeBeforeSnapshots.clear();
+        strokeInProgress = false;
+        List<GraffitiLayerData> preserved = new ArrayList<>();
+        int loaded = 0;
+        for (GraffitiLayerData d : layers) {
+            BakedModelCache.ModelSurface model = null;
+            if (client != null && level != null) {
+                BlockState state = level.getBlockState(d.blockPos());
+                if (d.blockHash() == 0L || computeBlockStateHash(state) == d.blockHash()) {
+                    for (BakedModelCache.ModelSurface m : BakedModelCache.getVisibleModelSurfaces(client, level, d.blockPos(), state)) {
+                        if (m.surfaceId() == d.surfaceId()) {
+                            model = m;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (model == null) {
+                preserved.add(d);
+                continue;
+            }
+            SurfaceKey key = SurfaceKey.of(d.blockPos(), d.surfaceId());
+            MutableSurface ms = new MutableSurface(key, d.blockPos(), model, d.width(), d.height(), d.blockHash(),
+                    REVISION_SEQ.incrementAndGet());
+            System.arraycopy(d.pixelsArgb(), 0, ms.pixels, 0, Math.min(ms.pixels.length, d.pixelsArgb().length));
+            surfaces.put(key, ms);
+            loaded++;
+        }
+        preservedEditLayers = List.copyOf(preserved);
+        canvasVersion++;
+        return loaded;
+    }
+
+    /** Полный набор слоёв правки: всё, что на холсте, плюс нетронутые слои, которые не попали в холст. */
+    public synchronized List<GraffitiLayerData> exportForEdit() {
+        List<GraffitiLayerData> out = new ArrayList<>(exportPaintedLayers());
+        out.addAll(preservedEditLayers);
+        return out;
+    }
+
+    /** Сбрасывает холст без шага Undo (выход из режима правки). */
+    public synchronized void resetAll() {
+        surfaces.clear();
+        undoStack.clear();
+        redoStack.clear();
+        strokeBeforeSnapshots.clear();
+        strokeInProgress = false;
+        preservedEditLayers = List.of();
+        canvasVersion++;
+    }
+
     /** Префикс ключей превью вставки шаблона (тоже «живые», рисуются поверх). */
     private static final String PREVIEW_KEY_PREFIX = LIVE_KEY_PREFIX + "preview:";
     /** Сколько лучей максимум на поиск поверхностей под шаблоном за один пересчёт. */

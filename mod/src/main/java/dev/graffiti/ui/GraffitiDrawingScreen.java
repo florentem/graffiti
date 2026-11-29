@@ -169,6 +169,11 @@ public final class GraffitiDrawingScreen extends Screen {
     private Rect layerListRect = new Rect(0, 0, 0, 0);
     private Rect layerInfoRect = new Rect(0, 0, 0, 0);
     private Rect deleteLayerBtnRect = new Rect(0, 0, 0, 0);
+    private Rect editLayerBtnRect = Rect.EMPTY;
+
+    // Редактирование своего существующего рисунка (вместо нового слоя).
+    private GraffitiWorldStore.PreviewTarget editingTarget;
+    private long editingSeq;
     private int layerHeaderY;
 
     private Rect confirmBtnRect = new Rect(0, 0, 0, 0);
@@ -255,7 +260,8 @@ public final class GraffitiDrawingScreen extends Screen {
             return List.of();
         }
         submittedOrSaved = true;
-        return surfaceCanvas.exportPaintedLayers();
+        // При правке сохраняем полную копию (с нетронутыми слоями вне холста), чтобы работа не пропала.
+        return editingTarget != null ? surfaceCanvas.exportForEdit() : surfaceCanvas.exportPaintedLayers();
     }
 
     @Override
@@ -662,6 +668,10 @@ public final class GraffitiDrawingScreen extends Screen {
 
     @Override
     public void removed() {
+        if (editingTarget != null && !submittedOrSaved) {
+            // Вышли без сохранения правки — прежняя версия рисунка снова видна.
+            worldStore.setHiddenTarget(null);
+        }
         updateSystemCursorVisibility(false);
         worldStore.setPreviewTarget(null);
         worldStore.clearActiveLiveCanvasIfSame(surfaceCanvas);
@@ -824,6 +834,80 @@ public final class GraffitiDrawingScreen extends Screen {
             pendingDeleteTarget = null;
             setBanner(GraffitiText.tr("graffiti.drawing.banner.delete_send_failed"), 2200L);
         }
+    }
+
+    private boolean isOwnDrawing(ZoneDrawingMatcher.ZoneDrawingInfo info) {
+        // Админ тоже правит только свои рисунки: чужие ему доступны лишь для удаления.
+        return worldStore.isDrawingOwnedBy(info.previewTarget(),
+                controller.getAuthenticatedPlayerUuid(), controller.getAuthenticatedPlayerName());
+    }
+
+    private void startEditing(ZoneDrawingMatcher.ZoneDrawingInfo info) {
+        if (!isOwnDrawing(info)) {
+            setBanner(GraffitiText.tr("graffiti.drawing.layers.edit_own_only"), 2400L);
+            return;
+        }
+        if (surfaceCanvas.hasPaintedPixels()) {
+            setBanner(GraffitiText.tr("graffiti.drawing.banner.edit_draft_exists"), 2600L);
+            return;
+        }
+        List<GraffitiLayerData> layers = worldStore.getDrawingLayers(info.previewTarget());
+        if (layers.isEmpty() || minecraft == null || minecraft.level == null) {
+            return;
+        }
+        if (placingTemplate != null) {
+            cancelPlacement();
+        }
+        selectedPreviewTarget = null;
+        pendingDeleteTarget = null;
+        worldStore.setPreviewTarget(null);
+        surfaceCanvas.loadForEditing(minecraft, minecraft.level, layers);
+        worldStore.setHiddenTarget(info.previewTarget());
+        editingTarget = info.previewTarget();
+        editingSeq = info.seq();
+        activeTab = PanelTab.BRUSHES;
+        setBanner(GraffitiText.tr("graffiti.drawing.banner.edit_started"), 2600L);
+    }
+
+    private void requestCancelEditing() {
+        dialog = new ConfirmDialog(
+                GraffitiText.tr("graffiti.dialog.cancel_edit.title"),
+                GraffitiText.tr("graffiti.dialog.cancel_edit.message"),
+                GraffitiText.tr("graffiti.dialog.cancel_edit.confirm"),
+                this::stopEditing);
+    }
+
+    private void stopEditing() {
+        surfaceCanvas.resetAll();
+        worldStore.setHiddenTarget(null);
+        editingTarget = null;
+    }
+
+    private void submitEditing() {
+        GraffitiWorldStore.PreviewTarget target = editingTarget;
+        List<GraffitiLayerData> layers = surfaceCanvas.exportForEdit();
+        if (layers.isEmpty()) {
+            // Стёрто целиком — пустой рисунок не сохраняем, а предлагаем удалить.
+            dialog = new ConfirmDialog(
+                    GraffitiText.tr("graffiti.dialog.erased.title"),
+                    GraffitiText.tr("graffiti.dialog.erased.message"),
+                    GraffitiText.tr("graffiti.drawing.btn.delete"),
+                    () -> {
+                        submittedOrSaved = true;
+                        if (!controller.deleteDrawing(target.local(), target.drawingId())) {
+                            worldStore.setHiddenTarget(null);
+                        }
+                        controller.closeAndUnfreeze(minecraft);
+                    });
+            return;
+        }
+        submittedOrSaved = true;
+        if (!controller.submitEdit(minecraft, target, layers)) {
+            submittedOrSaved = false;
+            setBanner(GraffitiText.tr("graffiti.drawing.banner.edit_send_failed"), 2600L);
+            return;
+        }
+        controller.closeAndUnfreeze(minecraft);
     }
 
     private void selectTool(BrushTool tool) {
@@ -1169,6 +1253,10 @@ public final class GraffitiDrawingScreen extends Screen {
             setBanner(GraffitiText.tr("graffiti.drawing.banner.select_new_before_save"), 2200L);
             return;
         }
+        if (editingTarget != null) {
+            submitEditing();
+            return;
+        }
         List<GraffitiLayerData> layers = surfaceCanvas.exportPaintedLayers();
         if (layers.isEmpty()) {
             setBanner(GraffitiText.tr("graffiti.drawing.banner.draw_before_save"), 2500L);
@@ -1261,7 +1349,7 @@ public final class GraffitiDrawingScreen extends Screen {
         }
 
         // Общие действия внизу панели.
-        boolean canConfirm = !isReadOnlyPreview() && surfaceCanvas.hasPaintedPixels();
+        boolean canConfirm = !isReadOnlyPreview() && (surfaceCanvas.hasPaintedPixels() || editingTarget != null);
         renderActionButton(gui, confirmBtnRect, GraffitiText.tr("graffiti.drawing.btn.confirm"), mx, my, canConfirm, 0xFF15803D, 0xFF22C55E);
         renderActionButton(gui, reframeBtnRect, GraffitiText.tr("graffiti.drawing.btn.reframe"), mx, my, true, 0xFF1E2025, 0xFF454952);
         renderActionButton(gui, cancelBtnRect, GraffitiText.tr("graffiti.drawing.btn.cancel"), mx, my, true, 0xFF38191D, 0xFF991B1B);
@@ -1327,9 +1415,11 @@ public final class GraffitiDrawingScreen extends Screen {
         int newBorder = newSelected ? 0xFFF3F4F6 : (newHover ? 0xFF6B707C : 0xFF32353D);
         gui.fill(newLayerBtnRect.x(), newLayerBtnRect.y(), newLayerBtnRect.right(), newLayerBtnRect.bottom(), newBg);
         drawBorder(gui, newLayerBtnRect.x(), newLayerBtnRect.y(), newLayerBtnRect.right(), newLayerBtnRect.bottom(), 1, newBorder);
-        String newLabel = GraffitiText.tr(surfaceCanvas.hasPaintedPixels()
-                ? "graffiti.drawing.btn.new_layer_dirty"
-                : "graffiti.drawing.btn.new_layer");
+        String newLabel = GraffitiText.tr(editingTarget != null
+                ? "graffiti.drawing.btn.cancel_edit"
+                : (surfaceCanvas.hasPaintedPixels()
+                        ? "graffiti.drawing.btn.new_layer_dirty"
+                        : "graffiti.drawing.btn.new_layer"));
         gui.centeredText(font, newLabel, newLayerBtnRect.x() + newLayerBtnRect.w() / 2, newLayerBtnRect.y() + 5,
                 newSelected ? 0xFFF9FAFB : 0xFFD1D5DB);
 
@@ -1418,6 +1508,8 @@ public final class GraffitiDrawingScreen extends Screen {
                     layerInfoRect.x() + layerInfoRect.w() / 2, layerInfoRect.y() + 4, 0xFF6B7280);
             gui.centeredText(font, GraffitiText.tr("graffiti.drawing.layers.select_hint_bottom"),
                     layerInfoRect.x() + layerInfoRect.w() / 2, layerInfoRect.y() + 13, 0xFF6B7280);
+            renderActionButton(gui, editLayerBtnRect, GraffitiText.tr("graffiti.drawing.btn.edit"),
+                    mx, my, false, 0xFF1E2025, 0xFF454952);
             renderActionButton(gui, deleteLayerBtnRect, GraffitiText.tr("graffiti.drawing.btn.delete"),
                     mx, my, false, 0xFF2B1518, 0xFF4B252A);
         } else {
@@ -1432,6 +1524,13 @@ public final class GraffitiDrawingScreen extends Screen {
             gui.text(font, metaLine, layerInfoRect.x() + 4, layerInfoRect.y() + 14, 0xFF9CA3AF, false);
 
             boolean deleting = Objects.equals(pendingDeleteTarget, selected.previewTarget());
+            boolean ownDrawing = isOwnDrawing(selected);
+            renderActionButton(gui, editLayerBtnRect, GraffitiText.tr("graffiti.drawing.btn.edit"),
+                    mx, my, ownDrawing && !deleting, 0xFF1E2025, 0xFF60A5FA);
+            if (!ownDrawing && editLayerBtnRect.contains(mx, my)) {
+                gui.setTooltipForNextFrame(font, List.of(Component.translatable("graffiti.drawing.layers.edit_own_only")),
+                        Optional.empty(), mx, my);
+            }
             renderActionButton(
                     gui,
                     deleteLayerBtnRect,
@@ -1451,6 +1550,16 @@ public final class GraffitiDrawingScreen extends Screen {
             gui.fill(bx - 7, by, bx + bw + 7, by + 14, 0xDC121316);
             drawBorder(gui, bx - 7, by, bx + bw + 7, by + 14, 1, 0xFFF59E0B);
             gui.text(font, bannerText, bx, by + 3, 0xFFFDE68A, true);
+            return;
+        }
+        if (editingTarget != null) {
+            String note = GraffitiText.tr("graffiti.drawing.banner.editing", editingSeq);
+            int nw = font.width(note);
+            int nx = Math.max(8, (width - nw) / 2);
+            int ny = avoidToggleOverlapY(nx - 6, nx + nw + 6, 6);
+            gui.fill(nx - 6, ny, nx + nw + 6, ny + 13, 0xCC0B1A2E);
+            UiDraw.border(gui, nx - 6, ny, nx + nw + 6, ny + 13, 0xFF60A5FA);
+            gui.text(font, note, nx, ny + 3, 0xFFE5E7EB, false);
             return;
         }
         ZoneDrawingMatcher.ZoneDrawingInfo selected = findSelectedDrawing();
@@ -1689,7 +1798,18 @@ public final class GraffitiDrawingScreen extends Screen {
 
     private boolean handleLayersTabClick(double mx, double my) {
         if (newLayerBtnRect.contains(mx, my)) {
-            selectNewLayer();
+            if (editingTarget != null) {
+                requestCancelEditing();
+            } else {
+                selectNewLayer();
+            }
+            return true;
+        }
+        if (editLayerBtnRect.contains(mx, my)) {
+            ZoneDrawingMatcher.ZoneDrawingInfo selected = findSelectedDrawing();
+            if (selected != null) {
+                startEditing(selected);
+            }
             return true;
         }
         if (layerListRect.contains(mx, my) && !zoneDrawingsDesc.isEmpty()) {
@@ -1699,6 +1819,10 @@ public final class GraffitiDrawingScreen extends Screen {
                 int relIdx = (int) ((my - layerListRect.y()) / LAYER_ROW_H);
                 int listIdx = layerScrollOffset + relIdx;
                 if (relIdx >= 0 && relIdx < VISIBLE_LAYER_ROWS && listIdx >= 0 && listIdx < zoneDrawingsDesc.size()) {
+                    if (editingTarget != null) {
+                        setBanner(GraffitiText.tr("graffiti.drawing.banner.finish_edit_first"), 2400L);
+                        return true;
+                    }
                     selectExistingLayer(zoneDrawingsDesc.get(listIdx));
                     return true;
                 }
@@ -1855,7 +1979,9 @@ public final class GraffitiDrawingScreen extends Screen {
         layerListRect = new Rect(innerX, layerY, innerW, LAYER_ROW_H * VISIBLE_LAYER_ROWS);
         layerY += layerListRect.h() + 3;
         layerInfoRect = new Rect(innerX, layerY, innerW, 24);
-        deleteLayerBtnRect = new Rect(innerX, layerY + 26, innerW, 17);
+        int layerBtnW = (innerW - 3) / 2;
+        editLayerBtnRect = new Rect(innerX, layerY + 26, layerBtnW, 17);
+        deleteLayerBtnRect = new Rect(innerX + layerBtnW + 3, layerY + 26, innerW - layerBtnW - 3, 17);
 
         // Компоновка вкладки «Шаблоны».
         int tplY = contentTopY;
@@ -1945,9 +2071,11 @@ public final class GraffitiDrawingScreen extends Screen {
     }
 
     private void requestExit() {
-        String message = GraffitiText.tr(surfaceCanvas.hasPaintedPixels()
-                ? "graffiti.dialog.exit.message_unsaved"
-                : "graffiti.dialog.exit.message");
+        String message = GraffitiText.tr(editingTarget != null
+                ? "graffiti.dialog.exit.message_edit"
+                : (surfaceCanvas.hasPaintedPixels()
+                        ? "graffiti.dialog.exit.message_unsaved"
+                        : "graffiti.dialog.exit.message"));
         dialog = new ConfirmDialog(
                 GraffitiText.tr("graffiti.dialog.exit.title"),
                 message,

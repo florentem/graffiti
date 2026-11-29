@@ -305,4 +305,22 @@ class GraffitiProtocolTest {
         out.writeShort(b.length);
         out.write(b);
     }
+
+    @Test
+    void editFrameCarriesDrawingIdThenCreateLayersAndAckDecodes() throws Exception {
+        GraffitiProtocol.CreateLayer layer = new GraffitiProtocol.CreateLayer(
+                1, 64, -3, 2, 2, new byte[48], 16, 16, 99L, new byte[]{1, 2, 3});
+        byte[] frame = GraffitiProtocol.encodeEdit(9, 42L, List.of(layer));
+        GraffitiProtocol.Frame decoded = GraffitiProtocol.decodeFrame(frame);
+        assertEquals(GraffitiProtocol.MSG_EDIT, decoded.type());
+        assertEquals(9, decoded.requestId());
+        java.nio.ByteBuffer body = java.nio.ByteBuffer.wrap(decoded.payload());
+        assertEquals(42L, body.getLong());
+        assertEquals(1, Short.toUnsignedInt(body.getShort()));
+
+        java.nio.ByteBuffer ack = java.nio.ByteBuffer.allocate(16).putLong(42L).putLong(7L);
+        GraffitiProtocol.EditAck editAck = GraffitiProtocol.decodeEditAck(ack.array());
+        assertEquals(42L, editAck.drawingId());
+        assertEquals(7L, editAck.seq());
+    }
 }

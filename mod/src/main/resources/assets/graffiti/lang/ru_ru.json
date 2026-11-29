@@ -314,5 +314,24 @@
   "graffiti.drawing.banner.template_placing": "Вставка «%s»: тяните углы, Enter — применить, Esc — отмена",
   "graffiti.drawing.banner.template_applied": "Шаблон вставлен — можно дорисовать, Ctrl+Z отменит",
   "graffiti.drawing.banner.template_nothing": "Шаблон не попал ни на одну видимую поверхность в рамке",
-  "graffiti.drawing.banner.template_hint": "Тяните угол для перспективы или середину для сдвига; Shift+угол — масштаб"
+  "graffiti.drawing.banner.template_hint": "Тяните угол для перспективы или середину для сдвига; Shift+угол — масштаб",
+
+  "graffiti.drawing.btn.edit": "Изменить",
+  "graffiti.drawing.btn.cancel_edit": "Отменить правку",
+  "graffiti.drawing.layers.edit_own_only": "Изменять можно только свои рисунки",
+  "graffiti.drawing.banner.finish_edit_first": "Сначала сохраните (Enter) или отмените правку",
+  "graffiti.drawing.banner.editing": "Правка рисунка #%s — Enter сохраняет, старая версия скрыта",
+  "graffiti.drawing.banner.edit_started": "Правка: рисуйте, заливайте, стирайте или вставьте шаблон",
+  "graffiti.drawing.banner.edit_draft_exists": "Сохраните или очистите текущий черновик перед правкой рисунка",
+  "graffiti.drawing.banner.edit_send_failed": "Не удалось отправить правку — проверьте соединение",
+  "graffiti.dialog.cancel_edit.title": "Отменить правку?",
+  "graffiti.dialog.cancel_edit.message": "Изменения пропадут, рисунок останется прежним",
+  "graffiti.dialog.cancel_edit.confirm": "Отменить",
+  "graffiti.dialog.erased.title": "Рисунок стёрт полностью",
+  "graffiti.dialog.erased.message": "Пустой рисунок не сохранить — удалить его?",
+  "graffiti.dialog.exit.message_edit": "Правка не сохранится, рисунок останется прежним",
+  "graffiti.chat.edit.unsupported": "Этот сервер Graffiti пока не поддерживает правку — обновите сервер",
+  "graffiti.chat.edit.forbidden": "Изменять можно только свои рисунки",
+  "graffiti.chat.edit.not_found": "Рисунок удалили раньше, чем дошла правка",
+  "graffiti.chat.edit.unavailable": "Для правки нужно соединение с сервером Graffiti"
 }

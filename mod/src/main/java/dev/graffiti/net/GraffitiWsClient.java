@@ -63,6 +63,9 @@ public final class GraffitiWsClient {
         default void onCreateAck(int requestId, GraffitiProtocol.CreateAck ack) {
         }
 
+        default void onEditAck(int requestId, GraffitiProtocol.EditAck ack) {
+        }
+
         default void onSnapshot(GraffitiProtocol.SnapshotBatch batch) {
         }
 
@@ -713,6 +716,10 @@ public final class GraffitiWsClient {
                     }
                     listener.onCreateAck(frame.requestId(), ack);
                     maybeCompleteGracefulClose(gen, frame.requestId());
+                }
+                case GraffitiProtocol.MSG_EDIT_ACK -> {
+                    GraffitiProtocol.EditAck ack = GraffitiProtocol.decodeEditAck(frame.payload());
+                    listener.onEditAck(frame.requestId(), ack);
                 }
                 case GraffitiProtocol.MSG_SNAPSHOT -> {
                     GraffitiProtocol.SnapshotBatch batch = GraffitiProtocol.decodeSnapshot(frame.payload());

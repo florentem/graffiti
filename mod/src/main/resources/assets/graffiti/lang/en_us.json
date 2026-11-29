@@ -314,5 +314,24 @@
   "graffiti.drawing.banner.template_placing": "Placing \"%s\": drag corners, Enter — apply, Esc — cancel",
   "graffiti.drawing.banner.template_applied": "Template applied — you can paint over it, Ctrl+Z undoes it",
   "graffiti.drawing.banner.template_nothing": "Template covers no visible surface in the frame",
-  "graffiti.drawing.banner.template_hint": "Drag a corner for perspective or the inside to move; Shift+corner — scale"
+  "graffiti.drawing.banner.template_hint": "Drag a corner for perspective or the inside to move; Shift+corner — scale",
+
+  "graffiti.drawing.btn.edit": "Edit",
+  "graffiti.drawing.btn.cancel_edit": "Cancel editing",
+  "graffiti.drawing.layers.edit_own_only": "You can edit only your own drawings",
+  "graffiti.drawing.banner.finish_edit_first": "Save (Enter) or cancel the edit first",
+  "graffiti.drawing.banner.editing": "Editing drawing #%s — Enter saves, the old version is hidden",
+  "graffiti.drawing.banner.edit_started": "Editing: paint, fill, erase or place a template",
+  "graffiti.drawing.banner.edit_draft_exists": "Save or clear the current draft before editing another drawing",
+  "graffiti.drawing.banner.edit_send_failed": "Could not send the edit — check the connection",
+  "graffiti.dialog.cancel_edit.title": "Cancel editing?",
+  "graffiti.dialog.cancel_edit.message": "Changes are discarded, the drawing stays as it was",
+  "graffiti.dialog.cancel_edit.confirm": "Discard",
+  "graffiti.dialog.erased.title": "The drawing is fully erased",
+  "graffiti.dialog.erased.message": "An empty drawing cannot be saved — delete it?",
+  "graffiti.dialog.exit.message_edit": "The edit is not saved, the drawing stays as it was",
+  "graffiti.chat.edit.unsupported": "This Graffiti server does not support editing yet — update the server",
+  "graffiti.chat.edit.forbidden": "You can edit only your own drawings",
+  "graffiti.chat.edit.not_found": "The drawing was deleted before the edit arrived",
+  "graffiti.chat.edit.unavailable": "Editing needs a connection to the Graffiti server"
 }

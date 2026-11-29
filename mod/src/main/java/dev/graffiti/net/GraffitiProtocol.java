@@ -47,6 +47,9 @@ public final class GraffitiProtocol {
     public static final int MSG_WHITELIST_ACK = 20;
     public static final int MSG_MIRROR = 21;
     public static final int MSG_MIRROR_ACK = 22;
+    /** Правка своего рисунка (полный новый набор слоёв); версия заголовка не меняется. */
+    public static final int MSG_EDIT = 23;
+    public static final int MSG_EDIT_ACK = 24;
     public static final int MSG_ERROR = 255;
 
     public static final int ADMIN_ACTION_ADD = 0;
@@ -105,6 +108,9 @@ public final class GraffitiProtocol {
             quadVerts48 = Arrays.copyOf(quadVerts48, 48);
             compressedTexels = Arrays.copyOf(compressedTexels, compressedTexels.length);
         }
+    }
+
+    public record EditAck(long drawingId, long seq) {
     }
 
     public record CreateAck(long drawingId, long seq, long createdAtMs) {
@@ -264,23 +270,45 @@ public final class GraffitiProtocol {
         if (layers == null || layers.isEmpty() || layers.size() > 65535) {
             throw new IllegalArgumentException("Invalid layer count in Create: " + (layers == null ? 0 : layers.size()));
         }
-        return frame(MSG_CREATE, requestId, out -> {
-            out.writeShort(layers.size());
-            for (CreateLayer l : layers) {
-                out.writeInt(l.blockX());
-                out.writeInt(l.blockY());
-                out.writeInt(l.blockZ());
-                out.writeShort(l.surfaceId());
-                out.writeByte(l.face());
-                out.write(l.quadVerts48());
-                out.writeByte(TEXEL_FORMAT_RGBA8_BINARY_ALPHA);
-                out.writeShort(l.width());
-                out.writeShort(l.height());
-                out.writeLong(l.blockHash());
-                out.writeInt(l.compressedTexels().length);
-                out.write(l.compressedTexels());
-            }
+        return frame(MSG_CREATE, requestId, out -> writeCreateLayers(out, layers));
+    }
+
+    /** MsgEdit: id рисунка + слои в формате Create. */
+    public static byte[] encodeEdit(int requestId, long drawingId, List<CreateLayer> layers) {
+        if (layers == null || layers.isEmpty() || layers.size() > 65535) {
+            throw new IllegalArgumentException("Invalid layer count in Edit: " + (layers == null ? 0 : layers.size()));
+        }
+        return frame(MSG_EDIT, requestId, out -> {
+            out.writeLong(drawingId);
+            writeCreateLayers(out, layers);
         });
+    }
+
+    public static EditAck decodeEditAck(byte[] payload) throws IOException {
+        try (DataInputStream in = stream(payload)) {
+            long drawingId = in.readLong();
+            long seq = in.readLong();
+            ensureExhausted(in);
+            return new EditAck(drawingId, seq);
+        }
+    }
+
+    private static void writeCreateLayers(DataOutputStream out, List<CreateLayer> layers) throws IOException {
+        out.writeShort(layers.size());
+        for (CreateLayer l : layers) {
+            out.writeInt(l.blockX());
+            out.writeInt(l.blockY());
+            out.writeInt(l.blockZ());
+            out.writeShort(l.surfaceId());
+            out.writeByte(l.face());
+            out.write(l.quadVerts48());
+            out.writeByte(TEXEL_FORMAT_RGBA8_BINARY_ALPHA);
+            out.writeShort(l.width());
+            out.writeShort(l.height());
+            out.writeLong(l.blockHash());
+            out.writeInt(l.compressedTexels().length);
+            out.write(l.compressedTexels());
+        }
     }
 
     public static byte[] compressArgbToZlibRgba8BinaryAlpha(int[] pixelsArgb, int width, int height) {
