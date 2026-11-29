@@ -208,6 +208,8 @@
   "graffiti.cmd.why.diag.context_none": "not resolved",
   "graffiti.cmd.why.diag.mc_server": "MC addr: %s -> %s | Context: %s",
   "graffiti.cmd.why.diag.world_mod": "World: dim=%s, ext=%s, sub=%s | Mod v%s (proto v%s)",
+  "graffiti.cmd.why.copy_btn": "[Copy diagnostic report]",
+  "graffiti.cmd.why.copy_hover": "Click to copy diagnostics to clipboard",
 
   "graffiti.selection.title": "Graffiti — Area Selection",
   "graffiti.selection.btn.draw": "Draw (Enter)",
@@ -240,6 +242,7 @@
   "graffiti.drawing.size_label": "Size: %s px",
   "graffiti.drawing.layers.header": "Layers in zone:",
   "graffiti.drawing.layers.empty": "No drawings",
+  "graffiti.drawing.layers.empty_own": "None of your drawings",
   "graffiti.drawing.layers.select_hint_top": "Select a layer",
   "graffiti.drawing.layers.select_hint_bottom": "to preview",
   "graffiti.drawing.layers.tooltip.local": "Local layer %s/%s (#%s)",

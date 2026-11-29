@@ -116,6 +116,8 @@ public final class GraffitiDrawingScreen extends Screen {
     private boolean hasCustomPanelPos = false;
     private int customPanelX = 0;
     private int customPanelY = 0;
+    private double customPanelXRatio = -1.0;
+    private double customPanelYRatio = -1.0;
     private double panelDragOffsetX = 0.0;
     private double panelDragOffsetY = 0.0;
     private long lastDragHandleClickMs = 0L;
@@ -177,6 +179,11 @@ public final class GraffitiDrawingScreen extends Screen {
     @Override
     protected void init() {
         super.init();
+        if (config.hasCustomPanelPosition()) {
+            hasCustomPanelPos = true;
+            customPanelXRatio = config.getPanelPosX();
+            customPanelYRatio = config.getPanelPosY();
+        }
         updateSystemCursorVisibility(false);
         worldStore.setActiveLiveCanvas(surfaceCanvas);
         worldStore.setPreviewTarget(selectedPreviewTarget);
@@ -366,6 +373,7 @@ public final class GraffitiDrawingScreen extends Screen {
                 customPanelX = clampPanelX((int) Math.round(event.x() - panelDragOffsetX));
                 customPanelY = clampPanelY((int) Math.round(event.y() - panelDragOffsetY), sidePanelRect.h());
                 recomputeLayout();
+                config.updatePanelPosition(customPanelXRatio, customPanelYRatio);
                 dragTarget = UiDragTarget.NONE;
                 return true;
             }
@@ -926,7 +934,10 @@ public final class GraffitiDrawingScreen extends Screen {
         gui.fill(layerListRect.x(), layerListRect.y(), layerListRect.right(), layerListRect.bottom(), 0xFF0D0E11);
 
         if (zoneDrawingsDesc.isEmpty()) {
-            gui.centeredText(font, GraffitiText.tr("graffiti.drawing.layers.empty"),
+            String emptyKey = (controller.isOnlineSynced() && !controller.isOnlineAdmin())
+                    ? "graffiti.drawing.layers.empty_own"
+                    : "graffiti.drawing.layers.empty";
+            gui.centeredText(font, GraffitiText.tr(emptyKey),
                     layerListRect.x() + layerListRect.w() / 2,
                     layerListRect.y() + (layerListRect.h() - 8) / 2, 0xFF6B7280);
         } else {
@@ -1170,7 +1181,10 @@ public final class GraffitiDrawingScreen extends Screen {
             long now = System.currentTimeMillis();
             if (hasCustomPanelPos && now - lastDragHandleClickMs <= 350L) {
                 hasCustomPanelPos = false;
+                customPanelXRatio = -1.0;
+                customPanelYRatio = -1.0;
                 lastDragHandleClickMs = 0L;
+                config.clearPanelPosition();
                 recomputeLayout();
                 return true;
             }
@@ -1325,11 +1339,23 @@ public final class GraffitiDrawingScreen extends Screen {
         int panelH = showTabs ? 255 : 247;
         int defaultPanelTop = height >= panelH + 28 ? Math.max(24, (height - panelH) / 2) : Math.max(2, (height - panelH) / 2);
 
+        int maxPanelX = Math.max(2, width - SIDE_PANEL_W - 2);
+        int maxPanelY = Math.max(2, height - panelH - 2);
+        int spanX = Math.max(1, maxPanelX - 2);
+        int spanY = Math.max(1, maxPanelY - 2);
+
         int px;
         int panelTop;
         if (hasCustomPanelPos) {
-            px = clampPanelX(customPanelX);
-            panelTop = clampPanelY(customPanelY, panelH);
+            if (dragTarget == UiDragTarget.PANEL_MOVE || customPanelXRatio < 0.0 || customPanelYRatio < 0.0) {
+                px = clampPanelX(customPanelX);
+                panelTop = clampPanelY(customPanelY, panelH);
+                customPanelXRatio = Math.max(0.0, Math.min(1.0, (px - 2.0) / spanX));
+                customPanelYRatio = Math.max(0.0, Math.min(1.0, (panelTop - 2.0) / spanY));
+            } else {
+                px = clampPanelX(2 + (int) Math.round(customPanelXRatio * spanX));
+                panelTop = clampPanelY(2 + (int) Math.round(customPanelYRatio * spanY), panelH);
+            }
             customPanelX = px;
             customPanelY = panelTop;
         } else {

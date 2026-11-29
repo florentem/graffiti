@@ -74,6 +74,14 @@ public final class GraffitiConfig {
     /** Интервал keep-alive Ping, мс. */
     private int pingIntervalMs = 30000;
 
+    /** Нормализованная позиция панели инструментов по X ([0..1], -1 = авто). */
+    private double panelPosX = -1.0;
+
+    /** Нормализованная позиция панели инструментов по Y ([0..1], -1 = авто). */
+    private double panelPosY = -1.0;
+
+    private transient Path sourcePath;
+
     /**
      * Загружает конфигурацию из директории config Fabric или создаёт файл по умолчанию.
      */
@@ -96,6 +104,7 @@ public final class GraffitiConfig {
                 LOGGER.warn("Failed to read {}, using defaults: {}", path, e.getMessage());
             }
         }
+        cfg.sourcePath = path;
         cfg.normalize();
         cfg.save(path);
         return cfg;
@@ -133,6 +142,9 @@ public final class GraffitiConfig {
         this.alphaThreshold = loaded.alphaThreshold;
         this.connectTimeoutMs = loaded.connectTimeoutMs;
         this.pingIntervalMs = loaded.pingIntervalMs;
+        this.panelPosX = loaded.panelPosX;
+        this.panelPosY = loaded.panelPosY;
+        this.sourcePath = path;
     }
 
     /**
@@ -158,6 +170,12 @@ public final class GraffitiConfig {
         alphaThreshold = clamp(alphaThreshold, 1, 255);
         connectTimeoutMs = clamp(connectTimeoutMs, 1000, 30000);
         pingIntervalMs = clamp(pingIntervalMs, 5000, 120000);
+        panelPosX = normalizeRatio(panelPosX);
+        panelPosY = normalizeRatio(panelPosY);
+        if (panelPosX < 0.0 || panelPosY < 0.0) {
+            panelPosX = -1.0;
+            panelPosY = -1.0;
+        }
     }
 
     /**
@@ -197,6 +215,51 @@ public final class GraffitiConfig {
 
     private static int clamp(int value, int min, int max) {
         return Math.max(min, Math.min(max, value));
+    }
+
+    private static double normalizeRatio(double value) {
+        if (!Double.isFinite(value) || value < 0.0) {
+            return -1.0;
+        }
+        return Math.max(0.0, Math.min(1.0, value));
+    }
+
+    private void saveToSource() {
+        save(sourcePath != null ? sourcePath : defaultPath());
+    }
+
+    public boolean hasCustomPanelPosition() {
+        return panelPosX >= 0.0 && panelPosY >= 0.0;
+    }
+
+    public double getPanelPosX() {
+        return panelPosX;
+    }
+
+    public double getPanelPosY() {
+        return panelPosY;
+    }
+
+    public synchronized void updatePanelPosition(double xRatio, double yRatio) {
+        double nx = normalizeRatio(xRatio);
+        double ny = normalizeRatio(yRatio);
+        if (nx < 0.0 || ny < 0.0) {
+            this.panelPosX = -1.0;
+            this.panelPosY = -1.0;
+        } else {
+            this.panelPosX = nx;
+            this.panelPosY = ny;
+        }
+        saveToSource();
+    }
+
+    public synchronized void clearPanelPosition() {
+        if (this.panelPosX < 0.0 && this.panelPosY < 0.0) {
+            return;
+        }
+        this.panelPosX = -1.0;
+        this.panelPosY = -1.0;
+        saveToSource();
     }
 
     public String getServerUrl() {

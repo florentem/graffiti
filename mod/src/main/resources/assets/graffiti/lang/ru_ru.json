@@ -208,6 +208,8 @@
   "graffiti.cmd.why.diag.context_none": "не определён",
   "graffiti.cmd.why.diag.mc_server": "Адрес MC: %s -> %s | Контекст: %s",
   "graffiti.cmd.why.diag.world_mod": "Мир: dim=%s, ext=%s, sub=%s | Мод v%s (proto v%s)",
+  "graffiti.cmd.why.copy_btn": "[Скопировать отчёт]",
+  "graffiti.cmd.why.copy_hover": "Нажмите, чтобы скопировать диагностику в буфер обмена",
 
   "graffiti.selection.title": "Graffiti — Выбор области",
   "graffiti.selection.btn.draw": "Рисовать (Enter)",
@@ -240,6 +242,7 @@
   "graffiti.drawing.size_label": "Размер: %s px",
   "graffiti.drawing.layers.header": "Слои в зоне:",
   "graffiti.drawing.layers.empty": "Нет рисунков",
+  "graffiti.drawing.layers.empty_own": "Ваших рисунков нет",
   "graffiti.drawing.layers.select_hint_top": "Выберите слой",
   "graffiti.drawing.layers.select_hint_bottom": "для просмотра",
   "graffiti.drawing.layers.tooltip.local": "Локальный слой %s/%s (#%s)",

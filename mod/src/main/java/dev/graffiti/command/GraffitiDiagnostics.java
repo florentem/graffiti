@@ -51,6 +51,18 @@ public final class GraffitiDiagnostics {
             out.addAll(detailLines);
             return out;
         }
+
+        public String toClipboardText() {
+            StringBuilder sb = new StringBuilder();
+            List<Component> lines = allLines();
+            for (int i = 0; i < lines.size(); i++) {
+                if (i > 0) {
+                    sb.append('\n');
+                }
+                sb.append(lines.get(i).getString());
+            }
+            return sb.toString();
+        }
     }
 
     private GraffitiDiagnostics() {
@@ -282,7 +294,7 @@ public final class GraffitiDiagnostics {
         return new DiagnosisReport(code, ok, summaryLine, hintLine, List.copyOf(details));
     }
 
-    private static MutableComponent wsStateLabel(GraffitiWsClient.ConnectionState state) {
+    public static MutableComponent wsStateLabel(GraffitiWsClient.ConnectionState state) {
         String key = switch (state) {
             case DISCONNECTED -> "graffiti.ws.state.disconnected";
             case CONNECTING -> "graffiti.ws.state.connecting";
@@ -293,7 +305,7 @@ public final class GraffitiDiagnostics {
         return Component.translatable(key);
     }
 
-    private static ChatFormatting wsStateColor(GraffitiWsClient.ConnectionState state) {
+    public static ChatFormatting wsStateColor(GraffitiWsClient.ConnectionState state) {
         return switch (state) {
             case AUTHENTICATED -> ChatFormatting.GREEN;
             case ERROR -> ChatFormatting.RED;

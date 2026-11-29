@@ -52,5 +52,20 @@ class GraffitiConfigTest {
                 """);
         cfg.reloadFromDisk(cfgPath);
         assertThrows(IllegalArgumentException.class, cfg::parsedServerUri);
+        assertFalse(cfg.hasCustomPanelPosition());
+
+        cfg.updatePanelPosition(0.75, 0.25);
+        assertTrue(cfg.hasCustomPanelPosition());
+        assertEquals(0.75, cfg.getPanelPosX(), 1e-6);
+        assertEquals(0.25, cfg.getPanelPosY(), 1e-6);
+
+        GraffitiConfig reloadedPos = GraffitiConfig.loadOrCreate(cfgPath);
+        assertTrue(reloadedPos.hasCustomPanelPosition());
+        assertEquals(0.75, reloadedPos.getPanelPosX(), 1e-6);
+        assertEquals(0.25, reloadedPos.getPanelPosY(), 1e-6);
+
+        reloadedPos.clearPanelPosition();
+        assertFalse(reloadedPos.hasCustomPanelPosition());
+        assertEquals(-1.0, reloadedPos.getPanelPosX(), 1e-6);
     }
 }

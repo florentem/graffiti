@@ -17,7 +17,9 @@ import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.SharedSuggestionProvider;
+import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.HoverEvent;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -166,6 +168,14 @@ public final class GraffitiCommands {
         for (Component line : report.allLines()) {
             source.sendFeedback(line);
         }
+        String clipboardText = report.toClipboardText();
+        source.sendFeedback(Component.translatable("graffiti.cmd.why.copy_btn")
+                .withStyle(style -> style
+                        .withColor(ChatFormatting.AQUA)
+                        .withUnderlined(true)
+                        .withClickEvent(new ClickEvent.CopyToClipboard(clipboardText))
+                        .withHoverEvent(new HoverEvent.ShowText(
+                                Component.translatable("graffiti.cmd.why.copy_hover")))));
         return 1;
     }
 
@@ -187,7 +197,7 @@ public final class GraffitiCommands {
         }
 
         source.sendFeedback(kvComponent("graffiti.cmd.ctx.ws_state",
-                wsStateLabel(snap.wsState()).withStyle(wsStateColor(snap.wsState()))));
+                GraffitiDiagnostics.wsStateLabel(snap.wsState()).withStyle(GraffitiDiagnostics.wsStateColor(snap.wsState()))));
 
         GraffitiProtocol.ContextAck ack = snap.contextAck();
         if (ack != null) {
@@ -233,10 +243,10 @@ public final class GraffitiCommands {
 
         source.sendFeedback(kv("graffiti.cmd.ctx.server_url", config.getServerUrl(), ChatFormatting.WHITE));
         source.sendFeedback(kvComponent("graffiti.cmd.ctx.ws_state",
-                wsStateLabel(snap.wsState())
+                GraffitiDiagnostics.wsStateLabel(snap.wsState())
                         .append(" — ")
                         .append(Component.literal(snap.wsStatusMessage()))
-                        .withStyle(wsStateColor(snap.wsState()))));
+                        .withStyle(GraffitiDiagnostics.wsStateColor(snap.wsState()))));
         if (snap.wsState() == GraffitiWsClient.ConnectionState.AUTHENTICATED) {
             source.sendFeedback(kvComponent("graffiti.cmd.ctx.role",
                     Component.translatable(snap.isAdmin() ? "graffiti.cmd.ctx.role_admin" : "graffiti.cmd.ctx.role_player")
@@ -292,25 +302,6 @@ public final class GraffitiCommands {
                         config.getSubscribeRadiusChunks()))
                         .withStyle(ChatFormatting.GRAY)));
         return 1;
-    }
-
-    private static net.minecraft.network.chat.MutableComponent wsStateLabel(GraffitiWsClient.ConnectionState state) {
-        String key = switch (state) {
-            case DISCONNECTED -> "graffiti.ws.state.disconnected";
-            case CONNECTING -> "graffiti.ws.state.connecting";
-            case AUTHENTICATING -> "graffiti.ws.state.authenticating";
-            case AUTHENTICATED -> "graffiti.ws.state.authenticated";
-            case ERROR -> "graffiti.ws.state.error";
-        };
-        return Component.translatable(key);
-    }
-
-    private static ChatFormatting wsStateColor(GraffitiWsClient.ConnectionState state) {
-        return switch (state) {
-            case AUTHENTICATED -> ChatFormatting.GREEN;
-            case ERROR -> ChatFormatting.RED;
-            default -> ChatFormatting.YELLOW;
-        };
     }
 
     private static int showSelection(FabricClientCommandSource source, SelectionController controller) {

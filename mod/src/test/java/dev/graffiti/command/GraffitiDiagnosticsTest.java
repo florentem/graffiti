@@ -226,6 +226,7 @@ class GraffitiDiagnosticsTest {
         assertEquals(GraffitiDiagnostics.DiagnosisCode.ACCESS_OK, okPlayer.code());
         assertTrue(okPlayer.accessGranted());
         assertTrue(okPlayer.allLines().size() >= 6);
+        assertFalse(okPlayer.toClipboardText().isBlank());
     }
 
     private static boolean containsKey(Component c, String expectedKey) {

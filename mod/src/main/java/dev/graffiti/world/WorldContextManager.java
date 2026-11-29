@@ -639,6 +639,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             resetLevelState();
             return;
         }
+        pendingDisconnectFlushReqId = 0;
         activateLevel(client, level, activeConnection, false);
     }
 
