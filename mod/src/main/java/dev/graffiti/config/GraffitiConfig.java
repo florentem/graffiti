@@ -4,6 +4,8 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import dev.graffiti.canvas.MapArtPalette;
 import dev.graffiti.i18n.GraffitiText;
+import dev.graffiti.net.GraffitiE2E;
+import dev.graffiti.world.ServerAddressUtil;
 import net.fabricmc.loader.api.FabricLoader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -17,6 +19,9 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * Конфигурация клиентского мода Graffiti (сохраняется в config/graffiti-client.json).
@@ -26,11 +31,41 @@ public final class GraffitiConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final String CONFIG_FILE_NAME = "graffiti-client.json";
     public static final int SAVED_COLOR_SLOTS = 9;
+    public static final int CURRENT_CONFIG_VERSION = 2;
 
-    public static final String DEFAULT_SERVER_URL = "wss://grfft.mooo.com:8443/ws";
+    public static final String DEFAULT_RELAY_URL = "wss://grfft.mooo.com:8443";
+    private static final String LEGACY_DEFAULT_SERVER_URL = "wss://grfft.mooo.com:8443/ws";
 
-    /** WebSocket-URL Go-сервера Graffiti. */
-    private String serverUrl = DEFAULT_SERVER_URL;
+    public enum TargetKind {
+        UNCONFIGURED,
+        RELAY_ROOM,
+        DIRECT
+    }
+
+    public record ConnectionTarget(
+            TargetKind kind,
+            URI uri,
+            String roomCode,
+            String pinKey,
+            String displayTarget) {
+    }
+
+    private int configVersion = 0;
+
+    /** Базовый WebSocket-URL центрального релея Graffiti. */
+    private String relayUrl = DEFAULT_RELAY_URL;
+
+    /** Привязка нормализованного адреса MC-сервера -> 6-символьный код узла. */
+    private Map<String, String> serverCodes = new LinkedHashMap<>();
+
+    /** Опциональные прямые URL standalone-серверов по адресу MC-сервера (без релея). */
+    private Map<String, String> directUrls = new LinkedHashMap<>();
+
+    /** Закреплённые публичные ключи Ed25519 узлов (TOFU pinning): pinKey -> Base64(pubkey). */
+    private Map<String, String> pinnedNodeKeys = new LinkedHashMap<>();
+
+    /** Прямой URL для standalone-сервера (опционально; для тестов и локальной разработки). */
+    private String serverUrl = "";
 
     /** Автоматически подключаться к Go-серверу при входе на сетевой сервер. */
     private boolean autoConnect = true;
@@ -100,6 +135,7 @@ public final class GraffitiConfig {
      */
     public static GraffitiConfig loadOrCreate(Path path) {
         GraffitiConfig cfg = new GraffitiConfig();
+        cfg.configVersion = 0;
         if (Files.exists(path)) {
             try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
                 GraffitiConfig parsed = GSON.fromJson(reader, GraffitiConfig.class);
@@ -132,6 +168,11 @@ public final class GraffitiConfig {
      */
     public synchronized void reloadFromDisk(Path path) {
         GraffitiConfig loaded = loadOrCreate(path);
+        this.configVersion = loaded.configVersion;
+        this.relayUrl = loaded.relayUrl;
+        this.serverCodes = new LinkedHashMap<>(loaded.serverCodes);
+        this.directUrls = new LinkedHashMap<>(loaded.directUrls);
+        this.pinnedNodeKeys = new LinkedHashMap<>(loaded.pinnedNodeKeys);
         this.serverUrl = loaded.serverUrl;
         this.autoConnect = loaded.autoConnect;
         this.announceXaeroChannels = loaded.announceXaeroChannels;
@@ -157,12 +198,62 @@ public final class GraffitiConfig {
     /**
      * Приводит поля конфигурации к корректным диапазонам.
      */
-    public void normalize() {
-        if (serverUrl == null || serverUrl.isBlank()) {
-            serverUrl = DEFAULT_SERVER_URL;
+    public synchronized void normalize() {
+        if (relayUrl == null || relayUrl.isBlank()) {
+            relayUrl = DEFAULT_RELAY_URL;
+        } else {
+            relayUrl = trimTrailingSlashes(relayUrl.trim());
+        }
+        if (serverUrl == null) {
+            serverUrl = "";
         } else {
             serverUrl = serverUrl.trim();
         }
+        // Автомиграция с v<=1 конфига: сбрасываем устаревший дефолт grfft.mooo.com:8443/ws.
+        if (configVersion < CURRENT_CONFIG_VERSION && LEGACY_DEFAULT_SERVER_URL.equalsIgnoreCase(serverUrl)) {
+            serverUrl = "";
+        }
+        configVersion = CURRENT_CONFIG_VERSION;
+
+        Map<String, String> cleanCodes = new LinkedHashMap<>();
+        if (serverCodes != null) {
+            for (Map.Entry<String, String> e : serverCodes.entrySet()) {
+                String normAddr = ServerAddressUtil.normalizeForDisplay(e.getKey());
+                if (normAddr.isEmpty() || e.getValue() == null) {
+                    continue;
+                }
+                try {
+                    cleanCodes.put(normAddr, GraffitiE2E.normalizeRoomCode(e.getValue()));
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
+        }
+        serverCodes = cleanCodes;
+
+        Map<String, String> cleanDirect = new LinkedHashMap<>();
+        if (directUrls != null) {
+            for (Map.Entry<String, String> e : directUrls.entrySet()) {
+                String normAddr = ServerAddressUtil.normalizeForDisplay(e.getKey());
+                String val = e.getValue() == null ? "" : e.getValue().trim();
+                if (!normAddr.isEmpty() && !val.isEmpty()) {
+                    cleanDirect.put(normAddr, val);
+                }
+            }
+        }
+        directUrls = cleanDirect;
+
+        Map<String, String> cleanPinned = new LinkedHashMap<>();
+        if (pinnedNodeKeys != null) {
+            for (Map.Entry<String, String> e : pinnedNodeKeys.entrySet()) {
+                String k = e.getKey() == null ? "" : e.getKey().trim();
+                String v = e.getValue() == null ? "" : e.getValue().trim();
+                if (!k.isEmpty() && !v.isEmpty()) {
+                    cleanPinned.put(k, v);
+                }
+            }
+        }
+        pinnedNodeKeys = cleanPinned;
+
         if (selectionKey == null || selectionKey.isBlank()) {
             selectionKey = "key.keyboard.g";
         }
@@ -196,7 +287,7 @@ public final class GraffitiConfig {
     /**
      * Атомарно сохраняет текущую конфигурацию на диск.
      */
-    public void save(Path path) {
+    public synchronized void save(Path path) {
         try {
             Path parent = path.getParent();
             if (parent != null) {
@@ -216,8 +307,30 @@ public final class GraffitiConfig {
         }
     }
 
+    public URI parsedRelayUri() {
+        return parseWsUri(relayUrl);
+    }
+
     public URI parsedServerUri() {
-        URI uri = URI.create(serverUrl);
+        validateConfiguredUris();
+        if (!serverUrl.isEmpty()) {
+            return parseWsUri(serverUrl);
+        }
+        return parsedRelayUri();
+    }
+
+    public synchronized void validateConfiguredUris() {
+        parseWsUri(relayUrl);
+        if (!serverUrl.isEmpty()) {
+            parseWsUri(serverUrl);
+        }
+    }
+
+    private static URI parseWsUri(String raw) {
+        if (raw == null || raw.isBlank()) {
+            throw new IllegalArgumentException(GraffitiText.tr("graffiti.config.missing_host"));
+        }
+        URI uri = URI.create(raw.trim());
         String scheme = uri.getScheme();
         if (!"ws".equalsIgnoreCase(scheme) && !"wss".equalsIgnoreCase(scheme)) {
             throw new IllegalArgumentException(GraffitiText.tr("graffiti.config.invalid_scheme"));
@@ -226,6 +339,94 @@ public final class GraffitiConfig {
             throw new IllegalArgumentException(GraffitiText.tr("graffiti.config.missing_host"));
         }
         return uri;
+    }
+
+    private static String trimTrailingSlashes(String s) {
+        int end = s.length();
+        while (end > 0 && s.charAt(end - 1) == '/') {
+            end--;
+        }
+        return s.substring(0, end);
+    }
+
+    /** Разрешает целевой WebSocket-адрес для указанного нормализованного адреса MC-сервера. */
+    public synchronized ConnectionTarget resolveTarget(String rawOrNormalizedMcAddr) {
+        String normAddr = ServerAddressUtil.normalizeForDisplay(rawOrNormalizedMcAddr);
+        String direct = normAddr.isEmpty() ? null : directUrls.get(normAddr);
+        if (direct != null && !direct.isEmpty()) {
+            URI u = parseWsUri(direct);
+            return new ConnectionTarget(TargetKind.DIRECT, u, "", "direct:" + direct, direct);
+        }
+        String code = normAddr.isEmpty() ? null : serverCodes.get(normAddr);
+        if (code != null && !code.isEmpty()) {
+            URI base = parsedRelayUri();
+            String roomUriStr = trimTrailingSlashes(base.toString()) + "/ws/room/" + code;
+            URI roomUri = URI.create(roomUriStr);
+            return new ConnectionTarget(TargetKind.RELAY_ROOM, roomUri, code, "room:" + code,
+                    code + " (" + relayUrl + ")");
+        }
+        if (!serverUrl.isEmpty()) {
+            URI u = parseWsUri(serverUrl);
+            return new ConnectionTarget(TargetKind.DIRECT, u, "", "direct:" + serverUrl, serverUrl);
+        }
+        return new ConnectionTarget(TargetKind.UNCONFIGURED, null, "", "", relayUrl);
+    }
+
+    public synchronized String getRoomCodeForServer(String rawOrNormalizedMcAddr) {
+        String norm = ServerAddressUtil.normalizeForDisplay(rawOrNormalizedMcAddr);
+        return norm.isEmpty() ? null : serverCodes.get(norm);
+    }
+
+    public synchronized String setRoomCodeForServer(String rawOrNormalizedMcAddr, String rawCode) {
+        String normAddr = ServerAddressUtil.normalizeForDisplay(rawOrNormalizedMcAddr);
+        if (normAddr.isEmpty()) {
+            throw new IllegalArgumentException("Minecraft server address is unavailable");
+        }
+        String code = GraffitiE2E.normalizeRoomCode(rawCode);
+        serverCodes.put(normAddr, code);
+        saveToSource();
+        return code;
+    }
+
+    public synchronized boolean clearRoomCodeForServer(String rawOrNormalizedMcAddr) {
+        String normAddr = ServerAddressUtil.normalizeForDisplay(rawOrNormalizedMcAddr);
+        if (normAddr.isEmpty()) {
+            return false;
+        }
+        String removed = serverCodes.remove(normAddr);
+        if (removed != null) {
+            saveToSource();
+            return true;
+        }
+        return false;
+    }
+
+    public synchronized Map<String, String> getServerCodes() {
+        return Collections.unmodifiableMap(new LinkedHashMap<>(serverCodes));
+    }
+
+    public synchronized String getPinnedNodeKey(String pinKey) {
+        return pinKey == null ? null : pinnedNodeKeys.get(pinKey);
+    }
+
+    public synchronized void setPinnedNodeKey(String pinKey, String base64PubKey) {
+        if (pinKey == null || pinKey.isBlank() || base64PubKey == null || base64PubKey.isBlank()) {
+            return;
+        }
+        if (base64PubKey.equals(pinnedNodeKeys.get(pinKey))) {
+            return;
+        }
+        pinnedNodeKeys.put(pinKey, base64PubKey);
+        saveToSource();
+    }
+
+    public synchronized boolean clearPinnedNodeKey(String pinKey) {
+        if (pinKey == null || !pinnedNodeKeys.containsKey(pinKey)) {
+            return false;
+        }
+        pinnedNodeKeys.remove(pinKey);
+        saveToSource();
+        return true;
     }
 
     private static int clamp(int value, int min, int max) {
@@ -295,8 +496,12 @@ public final class GraffitiConfig {
         saveToSource();
     }
 
-    public String getServerUrl() {
-        return serverUrl;
+    public synchronized String getRelayUrl() {
+        return relayUrl;
+    }
+
+    public synchronized String getServerUrl() {
+        return !serverUrl.isEmpty() ? serverUrl : relayUrl;
     }
 
     public boolean isAutoConnect() {

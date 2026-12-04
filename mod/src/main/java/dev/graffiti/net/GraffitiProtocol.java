@@ -18,11 +18,11 @@ import java.util.zip.DeflaterOutputStream;
 import java.util.zip.Inflater;
 
 /**
- * Бинарный протокол обмена с Go-сервером Graffiti (v2, big-endian).
- * Формат заголовка: version(u16=2) | msgType(u8) | flags(u8=0) | requestId(u32).
+ * Бинарный протокол обмена с сервером Graffiti (v4, big-endian).
+ * Формат заголовка: version(u16=4) | msgType(u8) | flags(u8=0) | requestId(u32).
  */
 public final class GraffitiProtocol {
-    public static final int PROTOCOL_VERSION = 3;
+    public static final int PROTOCOL_VERSION = 4;
     public static final int HEADER_SIZE = 8;
 
     public static final int MSG_HELLO = 1;
@@ -56,7 +56,26 @@ public final class GraffitiProtocol {
     public static final int RESTORE_ACTION_LIST = 0;
     public static final int RESTORE_ACTION_BY_ID = 1;
     public static final int RESTORE_ACTION_LAST = 2;
+    /** Сквозное шифрование Клиент <-> Узел (X25519 + Ed25519 + AES-256-GCM). */
+    public static final int MSG_E2E_INIT = 27;
+    public static final int MSG_E2E_RESPONSE = 28;
+    public static final int MSG_ENCRYPTED = 29;
     public static final int MSG_ERROR = 255;
+
+    public static final int ERR_BAD_PROTOCOL = 1;
+    public static final int ERR_UNAUTHORIZED = 2;
+    public static final int ERR_NOT_WHITELISTED = 3;
+    public static final int ERR_UNKNOWN_SERVER = 4;
+    public static final int ERR_NO_WORLD_CONTEXT = 5;
+    public static final int ERR_RATE_LIMITED = 6;
+    public static final int ERR_LIMIT_EXCEEDED = 7;
+    public static final int ERR_INVALID_PAYLOAD = 8;
+    public static final int ERR_INTERNAL = 9;
+    public static final int ERR_FORBIDDEN = 10;
+    public static final int ERR_NOT_FOUND = 11;
+    public static final int ERR_UNKNOWN_ROOM_CODE = 12;
+    public static final int ERR_HOST_OFFLINE = 13;
+    public static final int ERR_NODE_BUSY = 14;
 
     public static final int ADMIN_ACTION_ADD = 0;
     public static final int ADMIN_ACTION_REMOVE = 1;
@@ -75,7 +94,13 @@ public final class GraffitiProtocol {
     public record ChunkFingerprint(int chunkX, int chunkZ, long hash) {
     }
 
-    public record AuthChallenge(String serverId, long expiresAtUnixMs) {
+    public record AuthChallenge(String serverId, long expiresAtUnixMs, String nodeName) {
+    }
+
+    public record E2EResponse(byte[] nodePubKey, byte[] serverEcdhPub, byte[] serverRandom, byte[] signature) {
+    }
+
+    public record EncryptedPayload(long seq, byte[] ciphertext) {
     }
 
     public record AuthAck(
@@ -207,6 +232,49 @@ public final class GraffitiProtocol {
             List<String> addresses,
             long affectedClients,
             List<MirrorServer> servers) {
+    }
+
+    public static byte[] encodeE2EInit(int requestId, byte[] clientEcdhPub32, byte[] clientRandom16, String roomCode) {
+        return frame(MSG_E2E_INIT, requestId, out -> {
+            out.write(clientEcdhPub32);
+            out.write(clientRandom16);
+            writeString(out, roomCode == null ? "" : roomCode);
+        });
+    }
+
+    public static E2EResponse decodeE2EResponse(byte[] payload) throws IOException {
+        try (DataInputStream in = stream(payload)) {
+            byte[] nodePub = in.readNBytes(GraffitiE2E.KEY_SIZE);
+            byte[] srvEcdh = in.readNBytes(GraffitiE2E.KEY_SIZE);
+            byte[] srvRnd = in.readNBytes(GraffitiE2E.RANDOM_SIZE);
+            byte[] sig = in.readNBytes(GraffitiE2E.SIGNATURE_SIZE);
+            if (nodePub.length != GraffitiE2E.KEY_SIZE
+                    || srvEcdh.length != GraffitiE2E.KEY_SIZE
+                    || srvRnd.length != GraffitiE2E.RANDOM_SIZE
+                    || sig.length != GraffitiE2E.SIGNATURE_SIZE) {
+                throw new EOFException("Truncated E2EResponse payload");
+            }
+            ensureExhausted(in);
+            return new E2EResponse(nodePub, srvEcdh, srvRnd, sig);
+        }
+    }
+
+    public static byte[] encodeEncrypted(int requestId, long seq, byte[] ciphertext) {
+        return frame(MSG_ENCRYPTED, requestId, out -> {
+            out.writeLong(seq);
+            out.write(ciphertext);
+        });
+    }
+
+    public static EncryptedPayload decodeEncrypted(byte[] payload) throws IOException {
+        if (payload.length < 8) {
+            throw new EOFException("Truncated MsgEncrypted payload");
+        }
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        long seq = buf.getLong();
+        byte[] ct = new byte[buf.remaining()];
+        buf.get(ct);
+        return new EncryptedPayload(seq, ct);
     }
 
     public static byte[] encodeHello(int requestId, String clientModVersion) {
@@ -469,8 +537,9 @@ public final class GraffitiProtocol {
         try (DataInputStream in = stream(payload)) {
             String serverId = readString(in);
             long expiresAt = in.readLong();
+            String nodeName = readString(in);
             ensureExhausted(in);
-            return new AuthChallenge(serverId, expiresAt);
+            return new AuthChallenge(serverId, expiresAt, nodeName);
         }
     }
 

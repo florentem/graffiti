@@ -8,6 +8,7 @@ import dev.graffiti.camera.FrozenCameraSnapshot;
 import dev.graffiti.canvas.CanvasDraft;
 import dev.graffiti.config.GraffitiConfig;
 import dev.graffiti.i18n.GraffitiText;
+import dev.graffiti.net.GraffitiE2E;
 import dev.graffiti.net.GraffitiProtocol;
 import dev.graffiti.net.GraffitiWsClient;
 import dev.graffiti.selection.ScreenSelection;
@@ -25,6 +26,7 @@ import net.minecraft.network.chat.HoverEvent;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -76,13 +78,25 @@ public final class GraffitiCommands {
                                                 .withStyle(ChatFormatting.AQUA));
                                         return 1;
                                     }))
+                            .then(ClientCommands.literal("code")
+                                    .executes(ctx -> showRoomCode(ctx.getSource(), config, worldContextManager))
+                                    .then(ClientCommands.literal("list")
+                                            .executes(ctx -> listRoomCodes(ctx.getSource(), config)))
+                                    .then(ClientCommands.literal("clear")
+                                            .executes(ctx -> clearRoomCode(ctx.getSource(), worldContextManager)))
+                                    .then(ClientCommands.literal("trust")
+                                            .executes(ctx -> trustRoomHostKey(ctx.getSource(), worldContextManager)))
+                                    .then(ClientCommands.argument("code", StringArgumentType.word())
+                                            .executes(ctx -> setRoomCode(ctx.getSource(), worldContextManager,
+                                                    StringArgumentType.getString(ctx, "code")))))
                             .then(ClientCommands.literal("reload")
                                     .executes(ctx -> {
                                         config.reloadFromDisk();
                                         try {
-                                            config.parsedServerUri();
+                                            config.validateConfiguredUris();
+                                            worldContextManager.onConfigReloaded(ctx.getSource().getClient());
                                             ctx.getSource().sendFeedback(Component.translatable(
-                                                    "graffiti.chat.config_reloaded", config.getServerUrl())
+                                                    "graffiti.chat.config_reloaded", config.getRelayUrl())
                                                     .withStyle(ChatFormatting.GREEN));
                                         } catch (IllegalArgumentException e) {
                                             ctx.getSource().sendFeedback(Component.translatable(
@@ -231,9 +245,103 @@ public final class GraffitiCommands {
                             : "graffiti.cmd.ctx.waiting_ctx_ack").withStyle(ChatFormatting.YELLOW)));
         }
 
-        source.sendFeedback(kv("graffiti.cmd.ctx.server_url", config.getServerUrl(), ChatFormatting.GRAY));
+        source.sendFeedback(kv("graffiti.cmd.ctx.server_url",
+                snap.roomCode().isBlank() ? config.getServerUrl() : config.getRelayUrl(), ChatFormatting.GRAY));
+        if (!snap.roomCode().isBlank()) {
+            String nodeDisplay = snap.connectedNodeName().isBlank()
+                    ? snap.roomCode()
+                    : snap.connectedNodeName() + " [" + snap.roomCode() + "]";
+            source.sendFeedback(kv("graffiti.cmd.ctx.room_node", nodeDisplay,
+                    snap.connectedNodeName().isBlank() ? ChatFormatting.YELLOW : ChatFormatting.GREEN));
+        }
         source.sendFeedback(Component.translatable("graffiti.cmd.status.hint",
                 selectionController.getSelectKeyDisplayName()).withStyle(ChatFormatting.GRAY));
+        return 1;
+    }
+
+    private static int showRoomCode(
+            FabricClientCommandSource source,
+            GraffitiConfig config,
+            WorldContextManager manager) {
+        WorldContextManager.DiagnosticSnapshot snap = manager.snapshot();
+        if (snap.normalizedAddress().isBlank()) {
+            return listRoomCodes(source, config);
+        }
+        String bound = config.getRoomCodeForServer(snap.normalizedAddress());
+        if (bound == null || bound.isBlank()) {
+            source.sendFeedback(Component.translatable("graffiti.cmd.code.none_for_server", snap.normalizedAddress())
+                    .withStyle(ChatFormatting.YELLOW));
+        } else {
+            String label = snap.connectedNodeName().isBlank()
+                    ? bound
+                    : snap.connectedNodeName() + " [" + bound + "]";
+            source.sendFeedback(Component.translatable("graffiti.cmd.code.current",
+                    snap.normalizedAddress(), label).withStyle(ChatFormatting.GREEN));
+        }
+        return 1;
+    }
+
+    private static int listRoomCodes(FabricClientCommandSource source, GraffitiConfig config) {
+        Map<String, String> all = config.getServerCodes();
+        source.sendFeedback(Component.translatable("graffiti.cmd.code.list_header", all.size())
+                .withStyle(ChatFormatting.AQUA));
+        if (all.isEmpty()) {
+            source.sendFeedback(Component.translatable("graffiti.cmd.code.list_empty")
+                    .withStyle(ChatFormatting.GRAY));
+            return 1;
+        }
+        for (Map.Entry<String, String> entry : all.entrySet()) {
+            source.sendFeedback(Component.literal(" - " + entry.getKey() + " -> ")
+                    .withStyle(ChatFormatting.GRAY)
+                    .append(Component.literal(entry.getValue()).withStyle(ChatFormatting.WHITE)));
+        }
+        return 1;
+    }
+
+    private static int setRoomCode(
+            FabricClientCommandSource source,
+            WorldContextManager manager,
+            String rawCode) {
+        try {
+            GraffitiE2E.normalizeRoomCode(rawCode);
+            String applied = manager.setRoomCodeForCurrentServer(source.getClient(), rawCode);
+            source.sendFeedback(Component.translatable("graffiti.cmd.code.bound",
+                    applied, manager.getCurrentNormalizedAddress()).withStyle(ChatFormatting.GREEN));
+        } catch (IllegalArgumentException e) {
+            source.sendFeedback(Component.translatable("graffiti.cmd.code.invalid", e.getMessage())
+                    .withStyle(ChatFormatting.RED));
+        } catch (IllegalStateException e) {
+            source.sendFeedback(Component.literal(e.getMessage()).withStyle(ChatFormatting.RED));
+        }
+        return 1;
+    }
+
+    private static int clearRoomCode(FabricClientCommandSource source, WorldContextManager manager) {
+        String addr = manager.getCurrentNormalizedAddress();
+        if (addr.isBlank()) {
+            source.sendFeedback(Component.translatable("graffiti.cmd.code.multiplayer_required")
+                    .withStyle(ChatFormatting.RED));
+            return 1;
+        }
+        if (manager.clearRoomCodeForCurrentServer(source.getClient())) {
+            source.sendFeedback(Component.translatable("graffiti.cmd.code.cleared", addr)
+                    .withStyle(ChatFormatting.YELLOW));
+        } else {
+            source.sendFeedback(Component.translatable("graffiti.cmd.code.none_for_server", addr)
+                    .withStyle(ChatFormatting.GRAY));
+        }
+        return 1;
+    }
+
+    private static int trustRoomHostKey(FabricClientCommandSource source, WorldContextManager manager) {
+        if (manager.getCurrentNormalizedAddress().isBlank()) {
+            source.sendFeedback(Component.translatable("graffiti.cmd.code.multiplayer_required")
+                    .withStyle(ChatFormatting.RED));
+            return 1;
+        }
+        manager.trustHostKeyForCurrentServer(source.getClient());
+        source.sendFeedback(Component.translatable("graffiti.cmd.code.trusted")
+                .withStyle(ChatFormatting.YELLOW));
         return 1;
     }
 
@@ -255,7 +363,18 @@ public final class GraffitiCommands {
             return 1;
         }
 
-        source.sendFeedback(kv("graffiti.cmd.ctx.server_url", config.getServerUrl(), ChatFormatting.WHITE));
+        source.sendFeedback(kv("graffiti.cmd.ctx.server_url",
+                snap.roomCode().isBlank() ? config.getServerUrl() : config.getRelayUrl(), ChatFormatting.WHITE));
+        if (!snap.roomCode().isBlank()) {
+            String nodeDisplay = snap.connectedNodeName().isBlank()
+                    ? snap.roomCode()
+                    : snap.connectedNodeName() + " [" + snap.roomCode() + "]";
+            source.sendFeedback(kv("graffiti.cmd.ctx.room_node", nodeDisplay,
+                    snap.connectedNodeName().isBlank() ? ChatFormatting.YELLOW : ChatFormatting.GREEN));
+        }
+        if (!snap.connectedNodeId().isBlank()) {
+            source.sendFeedback(kv("graffiti.cmd.ctx.e2e_node", snap.connectedNodeId() + " (E2E AES-256-GCM)", ChatFormatting.AQUA));
+        }
         source.sendFeedback(kvComponent("graffiti.cmd.ctx.ws_state",
                 GraffitiDiagnostics.wsStateLabel(snap.wsState())
                         .append(" — ")

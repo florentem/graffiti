@@ -17,15 +17,38 @@ class GraffitiConfigTest {
         Path cfgPath = tempDir.resolve("graffiti-client.json");
         GraffitiConfig cfg = GraffitiConfig.loadOrCreate(cfgPath);
         assertTrue(Files.exists(cfgPath));
-        assertEquals("wss://grfft.mooo.com:8443/ws", cfg.getServerUrl());
-        assertNotNull(cfg.parsedServerUri());
+        assertEquals("wss://grfft.mooo.com:8443", cfg.getRelayUrl());
+        assertNotNull(cfg.parsedRelayUri());
+        assertEquals(GraffitiConfig.TargetKind.UNCONFIGURED, cfg.resolveTarget("play.pepeland.net:25565").kind());
         assertTrue(cfg.isAnnounceXaeroChannels());
         assertEquals(64, cfg.getMaxFingerprintsPerMessage());
         assertEquals(32, cfg.getMaxRaycastDistance());
         assertEquals(384, cfg.getMaxCanvasSize());
 
+        // Legacy v0.4.1 default serverUrl migrates cleanly so users move to room codes.
         Files.writeString(cfgPath, """
                 {
+                  "serverUrl": "wss://grfft.mooo.com:8443/ws"
+                }
+                """);
+        cfg.reloadFromDisk(cfgPath);
+        assertEquals("wss://grfft.mooo.com:8443", cfg.getRelayUrl());
+        assertEquals(GraffitiConfig.TargetKind.UNCONFIGURED, cfg.resolveTarget("play.pepeland.net").kind());
+
+        // Binding room codes per MC server resolves to /ws/room/<CODE>.
+        assertEquals("K7M4P2", cfg.setRoomCodeForServer("Play.Pepeland.NET", "k7m4p2"));
+        GraffitiConfig.ConnectionTarget target = cfg.resolveTarget("play.pepeland.net:25565");
+        assertEquals(GraffitiConfig.TargetKind.RELAY_ROOM, target.kind());
+        assertEquals("K7M4P2", target.roomCode());
+        assertEquals("wss://grfft.mooo.com:8443/ws/room/K7M4P2", target.uri().toString());
+        assertEquals("room:K7M4P2", target.pinKey());
+
+        assertTrue(cfg.clearRoomCodeForServer("play.pepeland.net:25565"));
+        assertEquals(GraffitiConfig.TargetKind.UNCONFIGURED, cfg.resolveTarget("play.pepeland.net").kind());
+
+        Files.writeString(cfgPath, """
+                {
+                  "relayUrl": "  wss://relay.example.org/ ",
                   "serverUrl": "  wss://graffiti.example.org/ws ",
                   "maxFingerprintsPerMessage": 999,
                   "contextRateLimitMs": 10,
@@ -37,6 +60,7 @@ class GraffitiConfigTest {
                 """);
 
         cfg.reloadFromDisk(cfgPath);
+        assertEquals("wss://relay.example.org", cfg.getRelayUrl());
         assertEquals("wss://graffiti.example.org/ws", cfg.getServerUrl());
         assertEquals(64, cfg.getMaxFingerprintsPerMessage());
         assertEquals(100, cfg.getContextRateLimitMs());
@@ -47,6 +71,7 @@ class GraffitiConfigTest {
 
         Files.writeString(cfgPath, """
                 {
+                  "relayUrl": "wss://",
                   "serverUrl": "wss://"
                 }
                 """);
@@ -67,6 +92,11 @@ class GraffitiConfigTest {
         reloadedPos.clearPanelPosition();
         assertFalse(reloadedPos.hasCustomPanelPosition());
         assertEquals(-1.0, reloadedPos.getPanelPosX(), 1e-6);
+
+        cfg.setPinnedNodeKey("room:K7M4P2", "dGVzdC1wdWJrZXk=");
+        assertEquals("dGVzdC1wdWJrZXk=", GraffitiConfig.loadOrCreate(cfgPath).getPinnedNodeKey("room:K7M4P2"));
+        assertTrue(cfg.clearPinnedNodeKey("room:K7M4P2"));
+        assertNull(GraffitiConfig.loadOrCreate(cfgPath).getPinnedNodeKey("room:K7M4P2"));
     }
 
     @Test

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,57 +12,103 @@ import (
 )
 
 // CurrentConfigVersion задаёт актуальную версию формата config.json для автоматической миграции.
-const CurrentConfigVersion = 2
+const CurrentConfigVersion = 3
+
+// Режимы работы единого бинарника graffiti-server.
+const (
+	ModeNode       = "node"
+	ModeRelay      = "relay"
+	ModeStandalone = "standalone"
+)
+
+// DefaultRelayURL задаёт адрес центрального релея Graffiti по умолчанию.
+const DefaultRelayURL = "wss://grfft.mooo.com:8443"
+
+// NodeRegistration содержит анкету узла для первичной заявки и обновлений на релее.
+type NodeRegistration struct {
+	NodeName string `json:"node_name"`
+	Contact  string `json:"contact"`
+	Purpose  string `json:"purpose"`
+	Audience string `json:"audience"`
+}
 
 // Config содержит все настройки Go-сервера граффити.
 type Config struct {
-	ConfigVersion              int    `json:"config_version"`
-	ListenAddr                 string `json:"listen_addr"`
-	TLSEnabled                 bool   `json:"tls_enabled"`
-	TLSCertFile                string `json:"tls_cert_file"`
-	TLSKeyFile                 string `json:"tls_key_file"`
-	DataDir                    string `json:"data_dir"`
-	DBPath                     string `json:"db_path"`
-	WhitelistPath              string `json:"whitelist_path"`
-	AdminsPath                 string `json:"admins_path"`
-	MirrorsPath                string `json:"mirrors_path"`
-	ControlSocketPath          string `json:"control_socket_path"`
-	LogLevel                   string `json:"log_level"`
-	SessionTTLSeconds          int    `json:"session_ttl_seconds"`
-	SessionMaxAgeSeconds       int    `json:"session_max_age_seconds"`
-	AuthChallengeTTLSeconds    int    `json:"auth_challenge_ttl_seconds"`
-	MojangSessionBaseURL       string `json:"mojang_session_base_url"`
-	MojangAPIBaseURL           string `json:"mojang_api_base_url"`
-	MojangCacheTTLSeconds      int    `json:"mojang_cache_ttl_seconds"`
-	MaxMessageBytes            int64  `json:"max_message_bytes"`
-	MaxLayersPerDrawing        int    `json:"max_layers_per_drawing"`
-	MaxTexelsPerDrawing        int    `json:"max_texels_per_drawing"`
-	MaxDrawingsPerPlayer       int    `json:"max_drawings_per_player"`
-	MaxTexelsPerPlayer         int64  `json:"max_texels_per_player"`
-	MaxLayersPerFace           int    `json:"max_layers_per_face"`
-	MinTexelResolution         int    `json:"min_texel_resolution"`
-	MaxTexelResolution         int    `json:"max_texel_resolution"`
-	MaxSubscribeRadiusChunks   int    `json:"max_subscribe_radius_chunks"`
-	MaxSnapshotsPerMessage     int    `json:"max_snapshots_per_message"`
-	MaxFingerprintsPerMsg      int    `json:"max_fingerprints_per_msg"`
-	FingerprintMatchThreshold  int    `json:"fingerprint_match_threshold"`
-	FingerprintMismatchThreshold int  `json:"fingerprint_mismatch_threshold"`
-	WorldContextRatePerMin     int    `json:"world_context_rate_per_min"`
-	WorldContextBurst          int    `json:"world_context_burst"`
-	CreateRatePerMin           int    `json:"create_rate_per_min"`
-	CreateBurst                int    `json:"create_burst"`
-	FingerprintRatePerMin      int    `json:"fingerprint_rate_per_min"`
-	FingerprintBurst           int    `json:"fingerprint_burst"`
+	ConfigVersion                int              `json:"config_version"`
+	Mode                         string           `json:"mode"`
+	ListenAddr                   string           `json:"listen_addr"`
+	TLSEnabled                   bool             `json:"tls_enabled"`
+	TLSCertFile                  string           `json:"tls_cert_file"`
+	TLSKeyFile                   string           `json:"tls_key_file"`
+	DataDir                      string           `json:"data_dir"`
+	DBPath                       string           `json:"db_path"`
+	RelayDBPath                  string           `json:"relay_db_path"`
+	NodeKeyPath                  string           `json:"node_key_path"`
+	NodeStatePath                string           `json:"node_state_path"`
+	WhitelistPath                string           `json:"whitelist_path"`
+	AdminsPath                   string           `json:"admins_path"`
+	MirrorsPath                  string           `json:"mirrors_path"`
+	ControlSocketPath            string           `json:"control_socket_path"`
+	LogLevel                     string           `json:"log_level"`
+	RelayURL                     string           `json:"relay_url"`
+	Registration                 NodeRegistration `json:"registration"`
+	RelayDefaultMaxClients       int              `json:"relay_default_max_clients"`
+	RelayMaxPendingNodes         int              `json:"relay_max_pending_nodes"`
+	RelayMaxTotalClients         int              `json:"relay_max_total_clients"`
+	RelayMaxClientsPerIP         int              `json:"relay_max_clients_per_ip"`
+	RelaySubmitCooldownSeconds   int              `json:"relay_submit_cooldown_seconds"`
+	RelayPollIntervalSeconds     int              `json:"relay_poll_interval_seconds"`
+	RelayForwardRealIP           bool             `json:"relay_forward_real_ip"`
+	RconEnabled                  bool             `json:"rcon_enabled"`
+	RconListenAddr               string           `json:"rcon_listen_addr"`
+	RconPassword                 string           `json:"rcon_password"`
+	SessionTTLSeconds            int              `json:"session_ttl_seconds"`
+	SessionMaxAgeSeconds         int              `json:"session_max_age_seconds"`
+	AuthChallengeTTLSeconds      int              `json:"auth_challenge_ttl_seconds"`
+	MojangSessionBaseURL         string           `json:"mojang_session_base_url"`
+	MojangAPIBaseURL             string           `json:"mojang_api_base_url"`
+	MojangCacheTTLSeconds        int              `json:"mojang_cache_ttl_seconds"`
+	MaxMessageBytes              int64            `json:"max_message_bytes"`
+	MaxLayersPerDrawing          int              `json:"max_layers_per_drawing"`
+	MaxTexelsPerDrawing          int              `json:"max_texels_per_drawing"`
+	MaxDrawingsPerPlayer         int              `json:"max_drawings_per_player"`
+	MaxTexelsPerPlayer           int64            `json:"max_texels_per_player"`
+	MaxLayersPerFace             int              `json:"max_layers_per_face"`
+	MinTexelResolution           int              `json:"min_texel_resolution"`
+	MaxTexelResolution           int              `json:"max_texel_resolution"`
+	MaxSubscribeRadiusChunks     int              `json:"max_subscribe_radius_chunks"`
+	MaxSnapshotsPerMessage       int              `json:"max_snapshots_per_message"`
+	MaxFingerprintsPerMsg        int              `json:"max_fingerprints_per_msg"`
+	FingerprintMatchThreshold    int              `json:"fingerprint_match_threshold"`
+	FingerprintMismatchThreshold int              `json:"fingerprint_mismatch_threshold"`
+	WorldContextRatePerMin       int              `json:"world_context_rate_per_min"`
+	WorldContextBurst            int              `json:"world_context_burst"`
+	CreateRatePerMin             int              `json:"create_rate_per_min"`
+	CreateBurst                  int              `json:"create_burst"`
+	FingerprintRatePerMin        int              `json:"fingerprint_rate_per_min"`
+	FingerprintBurst             int              `json:"fingerprint_burst"`
 }
 
 // Default возвращает конфигурацию по умолчанию со щедрыми лимитами (см. README).
 func Default() Config {
 	return Config{
 		ConfigVersion:                CurrentConfigVersion,
-		ListenAddr:                   "0.0.0.0:8080",
+		Mode:                         ModeNode,
+		ListenAddr:                   "127.0.0.1:8080",
 		TLSEnabled:                   false,
 		DataDir:                      "./data",
 		LogLevel:                     "info",
+		RelayURL:                     DefaultRelayURL,
+		RelayDefaultMaxClients:       64,
+		RelayMaxPendingNodes:         100,
+		RelayMaxTotalClients:         512,
+		RelayMaxClientsPerIP:         16,
+		RelaySubmitCooldownSeconds:   300,
+		RelayPollIntervalSeconds:     30,
+		RelayForwardRealIP:           false,
+		RconEnabled:                  false,
+		RconListenAddr:               "127.0.0.1:25575",
+		RconPassword:                 "",
 		SessionTTLSeconds:            1800,
 		SessionMaxAgeSeconds:         43200,
 		AuthChallengeTTLSeconds:      30,
@@ -96,6 +143,8 @@ func LoadOrCreate(configPath string) (*Config, error) {
 	cfg := Default()
 	if envDataDir := strings.TrimSpace(os.Getenv("GRAFFITI_DATA_DIR")); envDataDir != "" {
 		cfg.DataDir = envDataDir
+	} else if configPath != "" {
+		cfg.DataDir = filepath.Dir(configPath)
 	}
 
 	if configPath == "" {
@@ -119,6 +168,7 @@ func LoadOrCreate(configPath string) (*Config, error) {
 			return nil, fmt.Errorf("write default %s: %w", configPath, err)
 		}
 	} else {
+		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 		cfg.ConfigVersion = 0
 		if err := json.Unmarshal(raw, &cfg); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", configPath, err)
@@ -142,15 +192,46 @@ func (c *Config) migrateIfNeeded() bool {
 	if c.ConfigVersion >= CurrentConfigVersion {
 		return false
 	}
-	// Миграция с legacy-конфига этапов 1–4: допускаем 3D-поднаборы текстур (напр. 4x16 забор) и частую загрузку чанков.
-	if c.MinTexelResolution > 1 {
-		c.MinTexelResolution = 1
+	if c.ConfigVersion < 2 {
+		// Миграция с legacy-конфига этапов 1–4: допускаем 3D-поднаборы текстур (напр. 4x16 забор) и частую загрузку чанков.
+		if c.MinTexelResolution > 1 {
+			c.MinTexelResolution = 1
+		}
+		if c.FingerprintRatePerMin < 120 {
+			c.FingerprintRatePerMin = 120
+		}
+		if c.FingerprintBurst < 24 {
+			c.FingerprintBurst = 24
+		}
 	}
-	if c.FingerprintRatePerMin < 120 {
-		c.FingerprintRatePerMin = 120
+	// Миграция к v3 (архитектура relay/node + RCON).
+	def := Default()
+	if strings.TrimSpace(c.Mode) == "" {
+		c.Mode = def.Mode
 	}
-	if c.FingerprintBurst < 24 {
-		c.FingerprintBurst = 24
+	if strings.TrimSpace(c.RelayURL) == "" {
+		c.RelayURL = def.RelayURL
+	}
+	if c.RelayDefaultMaxClients <= 0 {
+		c.RelayDefaultMaxClients = def.RelayDefaultMaxClients
+	}
+	if c.RelayMaxPendingNodes <= 0 {
+		c.RelayMaxPendingNodes = def.RelayMaxPendingNodes
+	}
+	if c.RelayMaxTotalClients <= 0 {
+		c.RelayMaxTotalClients = def.RelayMaxTotalClients
+	}
+	if c.RelayMaxClientsPerIP <= 0 {
+		c.RelayMaxClientsPerIP = def.RelayMaxClientsPerIP
+	}
+	if c.RelaySubmitCooldownSeconds < 0 {
+		c.RelaySubmitCooldownSeconds = def.RelaySubmitCooldownSeconds
+	}
+	if c.RelayPollIntervalSeconds <= 0 {
+		c.RelayPollIntervalSeconds = def.RelayPollIntervalSeconds
+	}
+	if strings.TrimSpace(c.RconListenAddr) == "" {
+		c.RconListenAddr = def.RconListenAddr
 	}
 	c.ConfigVersion = CurrentConfigVersion
 	return true
@@ -160,8 +241,25 @@ func (c *Config) fillDerivedPaths() {
 	if c.DataDir == "" {
 		c.DataDir = "./data"
 	}
+	c.Mode = strings.ToLower(strings.TrimSpace(c.Mode))
+	if c.Mode == "" {
+		c.Mode = ModeNode
+	}
+	c.RelayURL = strings.TrimRight(strings.TrimSpace(c.RelayURL), "/")
+	if c.RelayURL == "" {
+		c.RelayURL = DefaultRelayURL
+	}
 	if c.DBPath == "" {
 		c.DBPath = filepath.Join(c.DataDir, "graffiti.db")
+	}
+	if c.RelayDBPath == "" {
+		c.RelayDBPath = filepath.Join(c.DataDir, "relay.db")
+	}
+	if c.NodeKeyPath == "" {
+		c.NodeKeyPath = filepath.Join(c.DataDir, "node.key")
+	}
+	if c.NodeStatePath == "" {
+		c.NodeStatePath = filepath.Join(c.DataDir, "node_state.json")
 	}
 	if c.WhitelistPath == "" {
 		c.WhitelistPath = filepath.Join(c.DataDir, "whitelist.json")
@@ -175,9 +273,15 @@ func (c *Config) fillDerivedPaths() {
 	if c.ControlSocketPath == "" {
 		c.ControlSocketPath = filepath.Join(c.DataDir, "graffiti-ctl.sock")
 	}
+	if strings.TrimSpace(c.RconListenAddr) == "" {
+		c.RconListenAddr = "127.0.0.1:25575"
+	}
 }
 
 func (c *Config) applyEnv() {
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_MODE")); v != "" {
+		c.Mode = v
+	}
 	if v := strings.TrimSpace(os.Getenv("GRAFFITI_LISTEN_ADDR")); v != "" {
 		c.ListenAddr = v
 	}
@@ -186,6 +290,27 @@ func (c *Config) applyEnv() {
 	}
 	if v := strings.TrimSpace(os.Getenv("GRAFFITI_DB_PATH")); v != "" {
 		c.DBPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_RELAY_DB_PATH")); v != "" {
+		c.RelayDBPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_NODE_KEY_PATH")); v != "" {
+		c.NodeKeyPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_RELAY_URL")); v != "" {
+		c.RelayURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_NODE_NAME")); v != "" {
+		c.Registration.NodeName = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_NODE_CONTACT")); v != "" {
+		c.Registration.Contact = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_NODE_PURPOSE")); v != "" {
+		c.Registration.Purpose = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_NODE_AUDIENCE")); v != "" {
+		c.Registration.Audience = v
 	}
 	if v := strings.TrimSpace(os.Getenv("GRAFFITI_WHITELIST_PATH")); v != "" {
 		c.WhitelistPath = v
@@ -213,14 +338,45 @@ func (c *Config) applyEnv() {
 	if v := strings.TrimSpace(os.Getenv("GRAFFITI_TLS_KEY")); v != "" {
 		c.TLSKeyFile = v
 	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_RCON_ENABLED")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.RconEnabled = b
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_RCON_LISTEN_ADDR")); v != "" {
+		c.RconListenAddr = v
+	}
+	if v := os.Getenv("GRAFFITI_RCON_PASSWORD"); v != "" {
+		c.RconPassword = v
+	}
 }
 
 func (c *Config) validate() error {
+	switch c.Mode {
+	case ModeNode, ModeRelay, ModeStandalone:
+	default:
+		return fmt.Errorf("invalid mode %q (expected node, relay, or standalone)", c.Mode)
+	}
 	if c.ListenAddr == "" {
 		return errors.New("listen_addr cannot be empty")
 	}
 	if c.TLSEnabled && (c.TLSCertFile == "" || c.TLSKeyFile == "") {
 		return errors.New("tls_cert_file and tls_key_file must be set when tls_enabled=true")
+	}
+	if c.Mode == ModeNode {
+		lowerRelay := strings.ToLower(c.RelayURL)
+		if !strings.HasPrefix(lowerRelay, "ws://") && !strings.HasPrefix(lowerRelay, "wss://") {
+			return errors.New("relay_url must start with ws:// or wss://")
+		}
+	}
+	if c.RelayDefaultMaxClients <= 0 || c.RelayMaxPendingNodes <= 0 || c.RelayMaxTotalClients <= 0 || c.RelayMaxClientsPerIP <= 0 {
+		return errors.New("relay limits must be > 0")
+	}
+	if c.RelaySubmitCooldownSeconds < 0 || c.RelayPollIntervalSeconds <= 0 {
+		return errors.New("invalid relay cooldown or poll interval")
+	}
+	if c.RconEnabled && strings.TrimSpace(c.RconPassword) == "" {
+		return errors.New("rcon_password must be set when rcon_enabled=true")
 	}
 	if c.SessionTTLSeconds <= 0 || c.SessionMaxAgeSeconds < c.SessionTTLSeconds {
 		return errors.New("invalid session_ttl_seconds / session_max_age_seconds")

@@ -1,115 +1,116 @@
-# Production Deployment Guide (`grfft.mooo.com`)
+# Deployment & Self-Hosting Guide
 
-This guide deploys the Graffiti sync server behind Caddy 2 using [`docker-compose.prod.yml`](docker-compose.prod.yml) and [`Caddyfile`](Caddyfile) with automatic HTTPS/WSS (`wss://grfft.mooo.com/ws`) and automatic TLS certificate renewal.
+Graffiti uses a **Relay + Self-Hosted Node** architecture with end-to-end encryption (`X25519 + Ed25519 + AES-256-GCM`) between the Minecraft client mod and each host node.
 
-> For local testing without TLS (`ws://127.0.0.1:8080/ws`), keep using the default [`docker-compose.yml`](docker-compose.yml): `docker compose up -d --build`.
+The single `graffiti-server` binary supports three modes:
+- `--mode=node` *(default)*: self-hosted storage node that connects **outbound** to the relay (`wss://grfft.mooo.com:8443`), stores its own `graffiti.db`, `whitelist.json`, `admins.json`, `mirrors.json`, and verifies Mojang logins directly. No domain, static IP, or open firewall port required.
+- `--mode=relay`: central public relay behind Caddy 2 TLS. Manages node registration approvals, assigns random 6-character room codes, routes `/ws/room/<CODE>`, anonymizes player IPs with keyed HMAC before forwarding to nodes, and never decrypts client-to-node traffic.
+- `--mode=standalone`: direct single-server WebSocket mode (for local dev/tests).
 
-## 1. Prerequisites
+---
 
-- Linux VPS with public IPv4 (and optionally IPv6)
-- Docker Engine and Docker Compose v2 (`docker compose version`)
-- DNS record configured and propagated **before** starting the production stack:
-  - `A` record: `grfft.mooo.com` -> `<SERVER_PUBLIC_IPV4>`
-  - Verify propagation:
-    ```bash
-    dig +short A grfft.mooo.com
-    ```
-- Firewall open **only** for SSH and Caddy HTTP/HTTPS:
-  - Allow `80/tcp` (required for ACME HTTP-01 challenge and HTTP->HTTPS redirects)
-  - Allow `${GRAFFITI_TLS_PORT:-443}/tcp` (e.g. `443/tcp` or `8443/tcp` if `443` is already used by another service)
-  - Do **not** expose port `8080` publicly (`graffiti-server` listens only inside the private Docker network `graffiti_net`).
+## Option A: Self-Hosting a Graffiti Node (Home PC or VPS)
 
-Example with UFW:
+### 1. First Start & Application Form (`config.json`)
+Run `graffiti-server` directly on Windows/Linux/macOS without Docker (for example `graffiti-server.exe` in `C:\graffiti-node\`) **or** via `docker compose up -d` using [`docker-compose.yml`](docker-compose.yml).
+On first startup it generates `data/node.key` (Ed25519 identity) and `data/config.json` (in `--mode=node`, local HTTP binds `127.0.0.1:8080` only — no Windows Firewall prompt, and if `:8080` is busy on a desktop PC it still continues cleanly).
 
-```bash
-sudo ufw allow 80/tcp
-sudo ufw allow 8443/tcp # or 443/tcp if default
+Fill in the `registration` section of `data/config.json`:
+
+```json
+"registration": {
+  "node_name": "My Friends SMP",
+  "contact": "@my_telegram_or_discord",
+  "purpose": "Drawing graffiti with friends on survival server",
+  "audience": "10 friends playing on play.example.com"
+}
 ```
 
-## 2. Configure & Launch
+Once filled in, the node signs and submits the application to the relay and waits in `pending` state (polling via lightweight HTTP requests — no persistent WebSocket until approved).
+
+### 2. After Relay Approval
+When approved by the relay operator, the node logs your **6-character Room Code** (e.g. `K7M4P2`) and opens an outbound WSS tunnel.
+
+Configure your node whitelist, admins, and Minecraft server addresses using either the terminal stdin, `ctl`, or optional RCON:
+
+```bash
+# Terminal / docker exec commands:
+graffiti-server ctl whitelist add PlayerOne
+graffiti-server ctl admin add PlayerOne
+graffiti-server ctl mirror add --server "main" --ip play.example.com
+
+# Check relay registration status & room code:
+graffiti-server ctl relay status
+```
+
+To update `node_name`, `contact`, `purpose`, or `audience` after approval without disconnecting active players, edit `data/config.json` and explicitly run:
+
+```bash
+graffiti-server ctl relay resubmit
+# or start with --resubmit / run: graffiti-server resubmit
+```
+
+### 3. Optional RCON on Node
+Set in `config.json` (`rcon_enabled`, `rcon_listen_addr`, `rcon_password`) or environment variables:
+- `GRAFFITI_RCON_ENABLED=true`
+- `GRAFFITI_RCON_LISTEN_ADDR=127.0.0.1:25575`
+- `GRAFFITI_RCON_PASSWORD=strong-secret`
+
+---
+
+## Option B: Deploying the Central Relay + Primary Node (`grfft.mooo.com`)
+
+[`docker-compose.prod.yml`](docker-compose.prod.yml) runs `caddy`, `graffiti-relay` (`--mode=relay`), and `graffiti-node` (`--mode=node`) behind `80/tcp` and `${GRAFFITI_TLS_PORT:-443}/tcp`.
 
 ```bash
 cd server
 cp .env.example .env
-# Edit .env only if you want a custom domain or log level (default: GRAFFITI_DOMAIN=grfft.mooo.com)
 docker compose -f docker-compose.prod.yml up -d --build
 ```
 
-Check container health and TLS certificate issuance:
-
-```bash
-docker compose -f docker-compose.prod.yml ps
-docker compose -f docker-compose.prod.yml logs -f caddy graffiti-server
-```
-
-Wait until Caddy logs `certificate obtained successfully` for `grfft.mooo.com`, then verify:
+Verify health:
 
 ```bash
 curl -fsS "https://grfft.mooo.com:${GRAFFITI_TLS_PORT:-443}/healthz"
-# Expected output: {"status":"ok"}
+# Expected: {"status":"ok","mode":"relay"}
 ```
 
-### Automatic TLS Renewal
-
-Caddy stores ACME account keys and issued certificates in the named Docker volume `caddy_data` and renews certificates automatically in the background well before expiration. **Never delete `caddy_data`** with `docker compose -f docker-compose.prod.yml down -v`.
-
-## 3. Initial Server Administration (Required)
-
-The server uses a **fail-closed whitelist** and requires at least one registered Minecraft server mirror before clients can sync drawings. Run management commands against the running container via the Unix control socket:
+Manage node applications on the relay:
 
 ```bash
-# 1. Add whitelisted players (resolves Mojang UUID automatically)
-docker compose -f docker-compose.prod.yml exec graffiti-server graffiti-server ctl whitelist add PlayerOne
+# List new applications & approved-node update diffs:
+docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl node pending
 
-# 2. Grant admin privileges (allows deleting any graffiti in-game)
-docker compose -f docker-compose.prod.yml exec graffiti-server graffiti-server ctl admin add PlayerOne
+# Approve initial application (allocates random 6-char code) or approve pending update:
+docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl node approve <node_id_or_code>
 
-# 3. Register the Minecraft server address players connect to
-docker compose -f docker-compose.prod.yml exec graffiti-server graffiti-server ctl mirror add --server "Main SMP" --ip play.example.com
+# Reject application / update (approved nodes keep serving under previous approved data):
+docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl node reject <node_id_or_code> "reason"
+
+# View all nodes + live client counts:
+docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl node list
+
+# Inspect audit log & adjust limit (default 64 concurrent clients):
+docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl node info <node_id_or_code>
+docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl node set-limit <node_id_or_code> 96
+
+# Revoke or ban a node (disconnects tunnel immediately):
+docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl node revoke <node_id_or_code> "reason"
+docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl node ban <node_id_or_code> "reason"
 ```
 
-Useful management commands:
+---
 
-```bash
-docker compose -f docker-compose.prod.yml exec graffiti-server graffiti-server ctl help
-docker compose -f docker-compose.prod.yml exec graffiti-server graffiti-server ctl whitelist list
-docker compose -f docker-compose.prod.yml exec graffiti-server graffiti-server ctl admin list
-docker compose -f docker-compose.prod.yml exec graffiti-server graffiti-server ctl mirror list
-docker compose -f docker-compose.prod.yml exec graffiti-server graffiti-server ctl backend list
-# Merge split backend worlds if auto-detection ever creates two entries:
-# docker compose -f docker-compose.prod.yml exec graffiti-server graffiti-server ctl backend merge <source_id> <target_id>
+## Option C: Player Client Mod Usage
+
+Players only need their 6-character node room code while connected to a multiplayer Minecraft server:
+
+```text
+/graffiti code <CODE>       Bind room code to the current MC server & connect
+/graffiti code              Show bound node/code for current server
+/graffiti code list         Show all saved MC server -> code bindings
+/graffiti code clear        Unbind code for current server
+/graffiti code trust        Accept a newly changed host Ed25519 key (after TOFU warning)
 ```
 
-## 4. Client Configuration
-
-Release builds of the client mod default `serverUrl` in `.minecraft/config/graffiti-client.json` to:
-
-```
-wss://grfft.mooo.com:8443/ws
-```
-
-(If Caddy is running on standard port `443`, use `wss://grfft.mooo.com/ws`; for local server tests without TLS, set `ws://127.0.0.1:8080/ws` and run `/graffiti reload` + `/graffiti reconnect`.)
-
-Players on the whitelist connect automatically with their licensed Minecraft (Mojang) session when joining a registered server mirror.
-
-## 5. Backups & Upgrades
-
-Persistent state lives in the `graffiti_data` Docker volume (`/data/config.json`, `/data/graffiti.db`, `/data/whitelist.json`, `/data/admins.json`, `/data/mirrors.json`).
-
-Create a clean backup:
-
-```bash
-mkdir -p backups
-DATA_VOL="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' graffiti-server)"
-docker compose -f docker-compose.prod.yml stop graffiti-server
-docker run --rm -v "${DATA_VOL}:/data:ro" -v "$PWD/backups:/backup" alpine \
-  tar czf "/backup/graffiti-data-$(date -u +%Y%m%d-%H%M%S).tar.gz" -C /data .
-docker compose -f docker-compose.prod.yml start graffiti-server
-```
-
-Upgrade after pulling repository changes:
-
-```bash
-cd server
-docker compose -f docker-compose.prod.yml up -d --build
-```
+For local standalone server testing (`ws://127.0.0.1:8080/ws`), set `"serverUrl": "ws://127.0.0.1:8080/ws"` in `.minecraft/config/graffiti-client.json` and run `/graffiti reload`.

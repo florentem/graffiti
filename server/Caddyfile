@@ -22,23 +22,29 @@
 		header_regexp Upgrade (?i)^websocket$
 	}
 
+	handle /relay/* {
+		reverse_proxy graffiti-relay:8080 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
 	handle /ws* {
-		reverse_proxy graffiti-server:8080 {
+		reverse_proxy graffiti-relay:8080 {
 			header_up X-Real-IP {remote_host}
 		}
 	}
 
 	handle @ws_root {
-		reverse_proxy graffiti-server:8080 {
+		reverse_proxy graffiti-relay:8080 {
 			header_up X-Real-IP {remote_host}
 		}
 	}
 
 	handle /healthz {
-		reverse_proxy graffiti-server:8080
+		reverse_proxy graffiti-relay:8080
 	}
 
 	handle {
-		respond "Graffiti sync server" 200
+		respond "Graffiti relay server" 200
 	}
 }

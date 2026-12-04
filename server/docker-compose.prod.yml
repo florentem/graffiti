@@ -1,12 +1,12 @@
-# Production deployment with Caddy 2 automatic HTTPS/WSS TLS (grfft.mooo.com).
+# Production deployment: Caddy 2 (TLS) + Graffiti Relay + primary Pepeland Node.
 # Usage: docker compose -f docker-compose.prod.yml up -d --build
 services:
-  graffiti-server:
+  graffiti-relay:
     image: graffiti-server:prod
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: graffiti-server
+    container_name: graffiti-relay
     restart: unless-stopped
     stdin_open: true
     tty: true
@@ -16,11 +16,51 @@ services:
     cap_drop:
       - ALL
     environment:
+      GRAFFITI_MODE: "relay"
       GRAFFITI_LISTEN_ADDR: "0.0.0.0:8080"
       GRAFFITI_DATA_DIR: "/data"
       GRAFFITI_LOG_LEVEL: "${GRAFFITI_LOG_LEVEL:-info}"
     expose:
       - "8080"
+    volumes:
+      - relay_data:/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/graffiti-server", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - graffiti_net
+
+  graffiti-node:
+    image: graffiti-server:prod
+    container_name: graffiti-node
+    restart: unless-stopped
+    stdin_open: true
+    tty: true
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      graffiti-relay:
+        condition: service_healthy
+    environment:
+      GRAFFITI_MODE: "node"
+      GRAFFITI_LISTEN_ADDR: "127.0.0.1:8080"
+      GRAFFITI_DATA_DIR: "/data"
+      GRAFFITI_RELAY_URL: "ws://graffiti-relay:8080"
+      GRAFFITI_LOG_LEVEL: "${GRAFFITI_LOG_LEVEL:-info}"
+      GRAFFITI_RCON_ENABLED: "${GRAFFITI_RCON_ENABLED:-false}"
+      GRAFFITI_RCON_LISTEN_ADDR: "${GRAFFITI_RCON_LISTEN_ADDR:-127.0.0.1:25575}"
+      GRAFFITI_RCON_PASSWORD: "${GRAFFITI_RCON_PASSWORD:-}"
     volumes:
       - graffiti_data:/data
     healthcheck:
@@ -44,7 +84,7 @@ services:
     security_opt:
       - no-new-privileges:true
     depends_on:
-      graffiti-server:
+      graffiti-relay:
         condition: service_healthy
     environment:
       GRAFFITI_DOMAIN: "${GRAFFITI_DOMAIN:-grfft.mooo.com}"
@@ -65,6 +105,7 @@ services:
       - graffiti_net
 
 volumes:
+  relay_data:
   graffiti_data:
   caddy_data:
   caddy_config:

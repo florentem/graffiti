@@ -11,6 +11,7 @@ import (
 	"github.com/coder/websocket"
 
 	"graffiti-server/internal/auth"
+	"graffiti-server/internal/e2e"
 	"graffiti-server/internal/mojang"
 	"graffiti-server/internal/protocol"
 	"graffiti-server/internal/storage"
@@ -43,15 +44,16 @@ type worldCtxState struct {
 
 type outboundItem struct {
 	frame       []byte
+	rawPlain    bool
 	closeAfter  bool
 	closeCode   websocket.StatusCode
 	closeReason string
 }
 
-// Client представляет одно WebSocket-подключение игрока.
+// Client представляет одно WebSocket- или туннельное подключение игрока.
 type Client struct {
 	hub        *Hub
-	conn       *websocket.Conn
+	conn       FrameConn
 	remoteAddr string
 
 	sendCh    chan outboundItem
@@ -66,18 +68,20 @@ type Client struct {
 	whitelistRL   *tokenBucket
 	mirrorRL      *tokenBucket
 
-	mu             sync.RWMutex
-	helloDone      bool
-	authAttempts   int
-	challengeID    string
-	challengeExp   time.Time
-	authed         bool
-	uuidStr        string
-	uuidBytes      [16]byte
-	username       string
-	sessionToken   string
-	world          worldCtxState
-	sub            chunkSub
+	mu           sync.RWMutex
+	e2eDone      bool
+	e2eSess      *e2e.Session
+	helloDone    bool
+	authAttempts int
+	challengeID  string
+	challengeExp time.Time
+	authed       bool
+	uuidStr      string
+	uuidBytes    [16]byte
+	username     string
+	sessionToken string
+	world        worldCtxState
+	sub          chunkSub
 }
 
 const (
@@ -87,7 +91,7 @@ const (
 	mojangVerifyTimeout    = 15 * time.Second
 )
 
-func newClient(hub *Hub, conn *websocket.Conn, remoteAddr string) *Client {
+func newClient(hub *Hub, conn FrameConn, remoteAddr string) *Client {
 	return &Client{
 		hub:           hub,
 		conn:          conn,
@@ -129,8 +133,19 @@ func (c *Client) writeLoop(ctx context.Context) {
 			if !ok {
 				return
 			}
+			out := item.frame
+			if !item.rawPlain && len(out) > 0 {
+				if sess := c.getE2ESession(); sess != nil {
+					seq, ct, err := sess.Seal(out)
+					if err != nil {
+						c.closeWith(websocket.StatusInternalError, "e2e seal error")
+						return
+					}
+					out = protocol.EncodeEncrypted(0, seq, ct)
+				}
+			}
 			wCtx, wCancel := context.WithTimeout(ctx, 10*time.Second)
-			err := c.conn.Write(wCtx, websocket.MessageBinary, item.frame)
+			err := c.conn.WriteFrame(wCtx, out)
 			wCancel()
 			if err != nil {
 				c.closeWith(websocket.StatusInternalError, "write error")
@@ -163,29 +178,151 @@ func (c *Client) readLoop(ctx context.Context) {
 		} else {
 			readCtx, readCancel = context.WithDeadline(ctx, authDeadline)
 		}
-		msgType, data, err := c.conn.Read(readCtx)
+		data, err := c.conn.ReadFrame(readCtx)
 		readCancel()
 		if err != nil {
-			return
-		}
-		if msgType != websocket.MessageBinary {
-			c.sendErrorAndClose(0, protocol.ErrBadProtocol, "expected binary WebSocket frames",
-				websocket.StatusUnsupportedData, "binary only")
+			if errors.Is(err, errNonBinaryMessage) {
+				c.sendErrorAndCloseRaw(0, protocol.ErrBadProtocol, "expected binary WebSocket frames",
+					websocket.StatusUnsupportedData, "binary only")
+				waitFlushClose(ctx)
+			}
 			return
 		}
 		frame, err := protocol.DecodeFrame(data)
 		if err != nil {
+			if c.getE2ESession() == nil {
+				c.sendErrorAndCloseRaw(0, protocol.ErrBadProtocol, err.Error(),
+					websocket.StatusProtocolError, "malformed frame")
+				waitFlushClose(ctx)
+				return
+			}
 			c.sendError(0, protocol.ErrBadProtocol, err.Error())
 			continue
 		}
 		if frame.Version != protocol.ProtocolVersion {
-			c.sendErrorAndClose(frame.RequestID, protocol.ErrBadProtocol,
-				fmt.Sprintf("unsupported protocol version: %d (expected %d)", frame.Version, protocol.ProtocolVersion),
-				websocket.StatusProtocolError, "unsupported protocol version")
+			msg := fmt.Sprintf("unsupported protocol version: %d (expected %d)", frame.Version, protocol.ProtocolVersion)
+			if c.getE2ESession() == nil {
+				c.sendErrorAndCloseRaw(frame.RequestID, protocol.ErrBadProtocol, msg,
+					websocket.StatusProtocolError, "unsupported protocol version")
+			} else {
+				c.sendErrorAndClose(frame.RequestID, protocol.ErrBadProtocol, msg,
+					websocket.StatusProtocolError, "unsupported protocol version")
+			}
+			waitFlushClose(ctx)
 			return
 		}
-		c.handleFrame(ctx, frame)
+
+		sess := c.getE2ESession()
+		if sess == nil {
+			if frame.Type != protocol.MsgE2EInit {
+				c.sendErrorAndCloseRaw(frame.RequestID, protocol.ErrBadProtocol, "E2E handshake (E2EInit) required first",
+					websocket.StatusProtocolError, "e2e required")
+				waitFlushClose(ctx)
+				return
+			}
+			if !c.handleE2EInit(frame) {
+				waitFlushClose(ctx)
+				return
+			}
+			continue
+		}
+
+		// Защита от downgrade-атаки: после завершения E2E разрешены только зашифрованные кадры MsgEncrypted.
+		if frame.Type != protocol.MsgEncrypted {
+			c.sendErrorAndClose(frame.RequestID, protocol.ErrBadProtocol, "encrypted frame required after E2E handshake",
+				websocket.StatusPolicyViolation, "plaintext disallowed after e2e")
+			waitFlushClose(ctx)
+			return
+		}
+		enc, err := protocol.DecodeEncrypted(frame.Payload)
+		if err != nil {
+			c.closeWith(websocket.StatusPolicyViolation, "malformed encrypted frame")
+			return
+		}
+		plainBytes, err := sess.Open(enc.Seq, enc.Ciphertext)
+		if err != nil {
+			c.closeWith(websocket.StatusPolicyViolation, "E2E decryption failed")
+			return
+		}
+		innerFrame, err := protocol.DecodeFrame(plainBytes)
+		if err != nil {
+			c.sendError(0, protocol.ErrBadProtocol, err.Error())
+			continue
+		}
+		if innerFrame.Version != protocol.ProtocolVersion {
+			c.sendErrorAndClose(innerFrame.RequestID, protocol.ErrBadProtocol,
+				fmt.Sprintf("unsupported inner protocol version: %d (expected %d)", innerFrame.Version, protocol.ProtocolVersion),
+				websocket.StatusProtocolError, "unsupported protocol version")
+			waitFlushClose(ctx)
+			return
+		}
+		c.handleFrame(ctx, innerFrame)
 	}
+}
+
+func waitFlushClose(ctx context.Context) {
+	t := time.NewTimer(2 * time.Second)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
+func (c *Client) handleE2EInit(frame protocol.Frame) bool {
+	msg, err := protocol.DecodeE2EInit(frame.Payload)
+	if err != nil {
+		c.sendErrorAndCloseRaw(frame.RequestID, protocol.ErrBadProtocol, err.Error(),
+			websocket.StatusProtocolError, "invalid e2e init")
+		return false
+	}
+	expectedCode, _ := c.hub.NodeMetadata()
+	if expectedCode != "" {
+		normCode, err := e2e.NormalizeRoomCode(msg.RoomCode)
+		if err != nil || normCode != expectedCode {
+			c.sendErrorAndCloseRaw(frame.RequestID, protocol.ErrUnknownRoomCode, "room code mismatch",
+				websocket.StatusPolicyViolation, "room code mismatch")
+			return false
+		}
+		msg.RoomCode = normCode
+	} else if msg.RoomCode != "" {
+		c.sendErrorAndCloseRaw(frame.RequestID, protocol.ErrUnknownRoomCode, "direct server does not use room codes",
+			websocket.StatusPolicyViolation, "unexpected room code")
+		return false
+	}
+
+	sess, srvEcdhPub, srvRnd, sig, err := e2e.AcceptHandshake(
+		c.hub.Identity(),
+		msg.ClientEcdhPub[:],
+		msg.ClientRandom[:],
+		msg.RoomCode,
+	)
+	if err != nil {
+		c.sendErrorAndCloseRaw(frame.RequestID, protocol.ErrBadProtocol, err.Error(),
+			websocket.StatusProtocolError, "e2e handshake failed")
+		return false
+	}
+
+	var resp protocol.E2EResponseMsg
+	copy(resp.NodePubKey[:], c.hub.Identity().PubKey)
+	copy(resp.ServerEcdhPub[:], srvEcdhPub)
+	copy(resp.ServerRandom[:], srvRnd)
+	copy(resp.Signature[:], sig)
+
+	c.enqueueRaw(protocol.EncodeE2EResponse(frame.RequestID, resp))
+
+	c.mu.Lock()
+	c.e2eSess = sess
+	c.e2eDone = true
+	c.mu.Unlock()
+	return true
+}
+
+func (c *Client) getE2ESession() *e2e.Session {
+	c.mu.RLock()
+	sess := c.e2eSess
+	c.mu.RUnlock()
+	return sess
 }
 
 func (c *Client) handleFrame(ctx context.Context, frame protocol.Frame) {
@@ -275,6 +412,7 @@ func (c *Client) handleHello(frame protocol.Frame) {
 	c.enqueue(protocol.EncodeAuthChallenge(frame.RequestID, protocol.AuthChallengeMsg{
 		ServerID:           serverID,
 		ChallengeExpiresAt: exp.UnixMilli(),
+		NodeName:           c.hub.NodeDisplayName(),
 	}))
 }
 
@@ -1128,6 +1266,14 @@ func (c *Client) filterSubscribedLayers(
 	return matched
 }
 
+func (c *Client) enqueueRaw(frame []byte) {
+	select {
+	case c.sendCh <- outboundItem{frame: frame, rawPlain: true}:
+	default:
+		c.closeWith(websocket.StatusPolicyViolation, "slow consumer")
+	}
+}
+
 func (c *Client) enqueue(frame []byte) {
 	select {
 	case c.sendCh <- outboundItem{frame: frame}:
@@ -1144,6 +1290,20 @@ func (c *Client) sendErrorAndClose(reqID uint32, errCode uint16, msg string, wsC
 	select {
 	case c.sendCh <- outboundItem{
 		frame:       protocol.EncodeError(reqID, errCode, msg),
+		closeAfter:  true,
+		closeCode:   wsCode,
+		closeReason: wsReason,
+	}:
+	default:
+		c.closeWith(wsCode, wsReason)
+	}
+}
+
+func (c *Client) sendErrorAndCloseRaw(reqID uint32, errCode uint16, msg string, wsCode websocket.StatusCode, wsReason string) {
+	select {
+	case c.sendCh <- outboundItem{
+		frame:       protocol.EncodeError(reqID, errCode, msg),
+		rawPlain:    true,
 		closeAfter:  true,
 		closeCode:   wsCode,
 		closeReason: wsReason,

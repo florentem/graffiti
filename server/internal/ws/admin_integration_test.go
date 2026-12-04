@@ -48,7 +48,7 @@ func decodeErrorFrame(t *testing.T, f protocol.Frame) (uint16, string) {
 	return code, readStr(rd)
 }
 
-func sendWorldContext(t *testing.T, ctx context.Context, conn *websocket.Conn, reqID uint32, rawAddr string) protocol.Frame {
+func sendWorldContext(t *testing.T, ctx context.Context, conn *e2eTestConn, reqID uint32, rawAddr string) protocol.Frame {
 	t.Helper()
 	payload := encodeTestPayload(func(b *bytes.Buffer) {
 		writeStr(b, rawAddr)
@@ -75,6 +75,7 @@ func TestAdminWhitelistAndMirrorCommandsOverWebSocket(t *testing.T) {
 
 	dir := t.TempDir()
 	cfg := config.Default()
+	cfg.Mode = config.ModeStandalone
 	cfg.DataDir = dir
 	cfg.DBPath = filepath.Join(dir, "graffiti.db")
 	cfg.WhitelistPath = filepath.Join(dir, "whitelist.json")

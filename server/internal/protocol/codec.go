@@ -90,6 +90,14 @@ func (rd *reader) readI64() (int64, error) {
 	return v, nil
 }
 
+func (rd *reader) readU64() (uint64, error) {
+	var v uint64
+	if err := binary.Read(rd.r, binary.BigEndian, &v); err != nil {
+		return 0, ErrTruncated
+	}
+	return v, nil
+}
+
 func (rd *reader) readBytesN(n int) ([]byte, error) {
 	if n < 0 || n > rd.r.Len() {
 		return nil, ErrTruncated
@@ -123,6 +131,7 @@ type writer struct {
 func (wr *writer) writeU8(v uint8)   { wr.buf.WriteByte(v) }
 func (wr *writer) writeU16(v uint16) { _ = binary.Write(&wr.buf, binary.BigEndian, v) }
 func (wr *writer) writeU32(v uint32) { _ = binary.Write(&wr.buf, binary.BigEndian, v) }
+func (wr *writer) writeU64(v uint64) { _ = binary.Write(&wr.buf, binary.BigEndian, v) }
 func (wr *writer) writeI32(v int32)  { _ = binary.Write(&wr.buf, binary.BigEndian, v) }
 func (wr *writer) writeI64(v int64)  { _ = binary.Write(&wr.buf, binary.BigEndian, v) }
 
@@ -137,6 +146,63 @@ func (wr *writer) writeString(s string) {
 func (wr *writer) writeBytes32(b []byte) {
 	wr.writeU32(uint32(len(b)))
 	wr.buf.Write(b)
+}
+
+// DecodeE2EInit декодирует MsgE2EInit.
+func DecodeE2EInit(payload []byte) (E2EInitMsg, error) {
+	rd := newReader(payload)
+	ecdhB, err := rd.readBytesN(32)
+	if err != nil {
+		return E2EInitMsg{}, err
+	}
+	rndB, err := rd.readBytesN(16)
+	if err != nil {
+		return E2EInitMsg{}, err
+	}
+	code, err := rd.readString(32)
+	if err != nil {
+		return E2EInitMsg{}, err
+	}
+	if rd.remaining() != 0 {
+		return E2EInitMsg{}, errors.New("trailing bytes in E2EInit")
+	}
+	var msg E2EInitMsg
+	copy(msg.ClientEcdhPub[:], ecdhB)
+	copy(msg.ClientRandom[:], rndB)
+	msg.RoomCode = code
+	return msg, nil
+}
+
+// EncodeE2EResponse кодирует MsgE2EResponse.
+func EncodeE2EResponse(reqID uint32, msg E2EResponseMsg) []byte {
+	var wr writer
+	wr.buf.Write(msg.NodePubKey[:])
+	wr.buf.Write(msg.ServerEcdhPub[:])
+	wr.buf.Write(msg.ServerRandom[:])
+	wr.buf.Write(msg.Signature[:])
+	return EncodeFrame(MsgE2EResponse, reqID, wr.buf.Bytes())
+}
+
+// EncodeEncrypted кодирует MsgEncrypted (8-байтный seq + шифротекст).
+func EncodeEncrypted(reqID uint32, seq uint64, ciphertext []byte) []byte {
+	var wr writer
+	wr.writeU64(seq)
+	wr.buf.Write(ciphertext)
+	return EncodeFrame(MsgEncrypted, reqID, wr.buf.Bytes())
+}
+
+// DecodeEncrypted декодирует MsgEncrypted.
+func DecodeEncrypted(payload []byte) (EncryptedMsg, error) {
+	rd := newReader(payload)
+	seq, err := rd.readU64()
+	if err != nil {
+		return EncryptedMsg{}, err
+	}
+	ct, err := rd.readBytesN(rd.remaining())
+	if err != nil {
+		return EncryptedMsg{}, err
+	}
+	return EncryptedMsg{Seq: seq, Ciphertext: ct}, nil
 }
 
 // DecodeHello декодирует MsgHello.
@@ -157,6 +223,7 @@ func EncodeAuthChallenge(reqID uint32, msg AuthChallengeMsg) []byte {
 	var wr writer
 	wr.writeString(msg.ServerID)
 	wr.writeI64(msg.ChallengeExpiresAt)
+	wr.writeString(msg.NodeName)
 	return EncodeFrame(MsgAuthChallenge, reqID, wr.buf.Bytes())
 }
 

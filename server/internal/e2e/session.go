@@ -1,0 +1,313 @@
+package e2e
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"sync"
+)
+
+const (
+	E2EKeySize      = 32
+	E2ERandomSize   = 16
+	E2EIVPrefixSize = 4
+	GCMNonceSize    = 12
+	GCMTagSize      = 16
+
+	dirClientToNode byte = 1
+	dirNodeToClient byte = 2
+)
+
+var (
+	transcriptDomain = []byte("graffiti-e2e-v1\x00")
+	keyInfoDomain    = []byte("graffiti-e2e-v1-keys\x00")
+)
+
+// HandshakeTranscript собирает канонический бинарный транскрипт рукопожатия для подписи Ed25519.
+func HandshakeTranscript(nodePub, clientEcdhPub, clientRandom, serverEcdhPub, serverRandom []byte, roomCode string) []byte {
+	codeBytes := []byte(roomCode)
+	out := make([]byte, 0, len(transcriptDomain)+ed25519.PublicKeySize+E2EKeySize*2+E2ERandomSize*2+2+len(codeBytes))
+	out = append(out, transcriptDomain...)
+	out = append(out, nodePub...)
+	out = append(out, clientEcdhPub...)
+	out = append(out, clientRandom...)
+	out = append(out, serverEcdhPub...)
+	out = append(out, serverRandom...)
+	var lenBuf [2]byte
+	binary.BigEndian.PutUint16(lenBuf[:], uint16(len(codeBytes)))
+	out = append(out, lenBuf[:]...)
+	out = append(out, codeBytes...)
+	return out
+}
+
+func buildKeyInfo(nodePub, clientEcdhPub, serverEcdhPub []byte, roomCode string) []byte {
+	codeBytes := []byte(roomCode)
+	out := make([]byte, 0, len(keyInfoDomain)+ed25519.PublicKeySize+E2EKeySize*2+2+len(codeBytes))
+	out = append(out, keyInfoDomain...)
+	out = append(out, nodePub...)
+	out = append(out, clientEcdhPub...)
+	out = append(out, serverEcdhPub...)
+	var lenBuf [2]byte
+	binary.BigEndian.PutUint16(lenBuf[:], uint16(len(codeBytes)))
+	out = append(out, lenBuf[:]...)
+	out = append(out, codeBytes...)
+	return out
+}
+
+// hkdfSHA256 реализует RFC 5869 без внешних зависимостей.
+func hkdfSHA256(salt, ikm, info []byte, outLen int) []byte {
+	extract := hmac.New(sha256.New, salt)
+	extract.Write(ikm)
+	prk := extract.Sum(nil)
+
+	okm := make([]byte, 0, outLen)
+	var prev []byte
+	for counter := byte(1); len(okm) < outLen; counter++ {
+		exp := hmac.New(sha256.New, prk)
+		exp.Write(prev)
+		exp.Write(info)
+		exp.Write([]byte{counter})
+		prev = exp.Sum(nil)
+		okm = append(okm, prev...)
+	}
+	return okm[:outLen]
+}
+
+// Session выполняет шифрование/расшифровку кадров E2E-сессии поверх AES-256-GCM.
+type Session struct {
+	sendAEAD cipher.AEAD
+	recvAEAD cipher.AEAD
+	sendIV   [E2EIVPrefixSize]byte
+	recvIV   [E2EIVPrefixSize]byte
+	sendDir  byte
+	recvDir  byte
+
+	sendMu  sync.Mutex
+	sendSeq uint64
+
+	recvMu  sync.Mutex
+	recvSeq uint64
+}
+
+func newSessionFromSharedSecret(
+	isServer bool,
+	sharedSecret []byte,
+	nodePub, clientEcdhPub, clientRandom, serverEcdhPub, serverRandom []byte,
+	roomCode string,
+) (*Session, error) {
+	if isAllZero(sharedSecret) {
+		return nil, errors.New("invalid X25519 shared secret")
+	}
+	saltHash := sha256.New()
+	saltHash.Write(clientRandom)
+	saltHash.Write(serverRandom)
+	salt := saltHash.Sum(nil)
+
+	info := buildKeyInfo(nodePub, clientEcdhPub, serverEcdhPub, roomCode)
+	okm := hkdfSHA256(salt, sharedSecret, info, 72)
+
+	c2nKey := okm[0:32]
+	n2cKey := okm[32:64]
+	c2nIV := okm[64:68]
+	n2cIV := okm[68:72]
+
+	c2nBlock, err := aes.NewCipher(c2nKey)
+	if err != nil {
+		return nil, err
+	}
+	c2nAEAD, err := cipher.NewGCM(c2nBlock)
+	if err != nil {
+		return nil, err
+	}
+	n2cBlock, err := aes.NewCipher(n2cKey)
+	if err != nil {
+		return nil, err
+	}
+	n2cAEAD, err := cipher.NewGCM(n2cBlock)
+	if err != nil {
+		return nil, err
+	}
+
+	s := &Session{
+		sendSeq: 1,
+		recvSeq: 1,
+	}
+	if isServer {
+		s.sendAEAD = n2cAEAD
+		s.recvAEAD = c2nAEAD
+		copy(s.sendIV[:], n2cIV)
+		copy(s.recvIV[:], c2nIV)
+		s.sendDir = dirNodeToClient
+		s.recvDir = dirClientToNode
+	} else {
+		s.sendAEAD = c2nAEAD
+		s.recvAEAD = n2cAEAD
+		copy(s.sendIV[:], c2nIV)
+		copy(s.recvIV[:], n2cIV)
+		s.sendDir = dirClientToNode
+		s.recvDir = dirNodeToClient
+	}
+	return s, nil
+}
+
+// AcceptHandshake выполняет серверную сторону X25519 + Ed25519 рукопожатия E2E.
+func AcceptHandshake(id *Identity, clientEcdhPub, clientRandom []byte, roomCode string) (
+	sess *Session,
+	serverEcdhPub []byte,
+	serverRandom []byte,
+	sig []byte,
+	err error,
+) {
+	if id == nil {
+		return nil, nil, nil, nil, errors.New("missing node identity")
+	}
+	if len(clientEcdhPub) != E2EKeySize {
+		return nil, nil, nil, nil, fmt.Errorf("invalid client ECDH public key length: %d", len(clientEcdhPub))
+	}
+	if len(clientRandom) != E2ERandomSize {
+		return nil, nil, nil, nil, fmt.Errorf("invalid client random length: %d", len(clientRandom))
+	}
+
+	curve := ecdh.X25519()
+	peerPub, err := curve.NewPublicKey(clientEcdhPub)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("parse client X25519 public key: %w", err)
+	}
+	serverPriv, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("generate server X25519 key: %w", err)
+	}
+	shared, err := serverPriv.ECDH(peerPub)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("ECDH failed: %w", err)
+	}
+
+	serverRandom = make([]byte, E2ERandomSize)
+	if _, err := io.ReadFull(rand.Reader, serverRandom); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	serverEcdhPub = serverPriv.PublicKey().Bytes()
+
+	transcript := HandshakeTranscript(id.PubKey, clientEcdhPub, clientRandom, serverEcdhPub, serverRandom, roomCode)
+	sig = id.Sign(transcript)
+
+	sess, err = newSessionFromSharedSecret(true, shared, id.PubKey, clientEcdhPub, clientRandom, serverEcdhPub, serverRandom, roomCode)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	return sess, serverEcdhPub, serverRandom, sig, nil
+}
+
+// ClientInitiator хранит состояние клиентской части X25519 до получения ответа сервера.
+type ClientInitiator struct {
+	priv          *ecdh.PrivateKey
+	ClientEcdhPub []byte
+	ClientRandom  []byte
+	RoomCode      string
+}
+
+// NewClientInitiator генерирует одноразовый ключ X25519 и clientRandom для MsgE2EInit.
+func NewClientInitiator(roomCode string) (*ClientInitiator, error) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	rnd := make([]byte, E2ERandomSize)
+	if _, err := io.ReadFull(rand.Reader, rnd); err != nil {
+		return nil, err
+	}
+	return &ClientInitiator{
+		priv:          priv,
+		ClientEcdhPub: priv.PublicKey().Bytes(),
+		ClientRandom:  rnd,
+		RoomCode:      roomCode,
+	}, nil
+}
+
+// Complete проверяет подпись узла Ed25519 и завершает выработку E2E-сессии.
+func (ci *ClientInitiator) Complete(nodePub, serverEcdhPub, serverRandom, sig []byte) (*Session, error) {
+	if len(serverEcdhPub) != E2EKeySize || len(serverRandom) != E2ERandomSize {
+		return nil, errors.New("invalid server E2E parameters")
+	}
+	transcript := HandshakeTranscript(nodePub, ci.ClientEcdhPub, ci.ClientRandom, serverEcdhPub, serverRandom, ci.RoomCode)
+	if !VerifySignature(nodePub, transcript, sig) {
+		return nil, errors.New("invalid node Ed25519 signature on E2E handshake")
+	}
+	peerPub, err := ecdh.X25519().NewPublicKey(serverEcdhPub)
+	if err != nil {
+		return nil, fmt.Errorf("parse server X25519 key: %w", err)
+	}
+	shared, err := ci.priv.ECDH(peerPub)
+	if err != nil {
+		return nil, fmt.Errorf("client ECDH failed: %w", err)
+	}
+	return newSessionFromSharedSecret(false, shared, nodePub, ci.ClientEcdhPub, ci.ClientRandom, serverEcdhPub, serverRandom, ci.RoomCode)
+}
+
+// Seal шифрует полезную нагрузку с автоинкрементом seq.
+func (s *Session) Seal(plaintext []byte) (uint64, []byte, error) {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+
+	if s.sendSeq == 0 || s.sendSeq == math.MaxUint64 {
+		return 0, nil, errors.New("E2E send sequence exhausted")
+	}
+	seq := s.sendSeq
+	s.sendSeq++
+
+	var nonce [GCMNonceSize]byte
+	copy(nonce[0:4], s.sendIV[:])
+	binary.BigEndian.PutUint64(nonce[4:12], seq)
+
+	var aad [9]byte
+	aad[0] = s.sendDir
+	binary.BigEndian.PutUint64(aad[1:9], seq)
+
+	ct := s.sendAEAD.Seal(nil, nonce[:], plaintext, aad[:])
+	return seq, ct, nil
+}
+
+// Open проверяет строгую монотонность seq и расшифровывает сообщение.
+func (s *Session) Open(seq uint64, ciphertext []byte) ([]byte, error) {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+
+	if seq != s.recvSeq {
+		return nil, fmt.Errorf("unexpected E2E sequence: got %d, expected %d", seq, s.recvSeq)
+	}
+	if len(ciphertext) < GCMTagSize {
+		return nil, errors.New("truncated E2E ciphertext")
+	}
+
+	var nonce [GCMNonceSize]byte
+	copy(nonce[0:4], s.recvIV[:])
+	binary.BigEndian.PutUint64(nonce[4:12], seq)
+
+	var aad [9]byte
+	aad[0] = s.recvDir
+	binary.BigEndian.PutUint64(aad[1:9], seq)
+
+	pt, err := s.recvAEAD.Open(nil, nonce[:], ciphertext, aad[:])
+	if err != nil {
+		return nil, fmt.Errorf("E2E decrypt failed: %w", err)
+	}
+	s.recvSeq++
+	return pt, nil
+}
+
+func isAllZero(b []byte) bool {
+	var acc byte
+	for _, v := range b {
+		acc |= v
+	}
+	return acc == 0
+}

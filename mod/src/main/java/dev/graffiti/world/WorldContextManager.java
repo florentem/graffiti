@@ -74,7 +74,8 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         NO_SERVER_DATA,
         REALMS,
         LAN,
-        EMPTY_ADDRESS
+        EMPTY_ADDRESS,
+        NO_ROOM_CODE
     }
 
     /**
@@ -86,6 +87,9 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             String disabledReason,
             String rawAddress,
             String normalizedAddress,
+            String roomCode,
+            String connectedNodeName,
+            String connectedNodeId,
             GraffitiWsClient.ConnectionState wsState,
             GraffitiWsClient.FailureKind wsFailureKind,
             String wsStatusMessage,
@@ -142,6 +146,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
     private SyncDisabledKind syncDisabledKind = SyncDisabledKind.NOT_CONNECTED;
     private String disabledReason = GraffitiText.tr("graffiti.sync.not_connected");
     private String rawAddress = "";
+    private volatile GraffitiConfig.ConnectionTarget resolvedTarget;
 
     // Состояние активного уровня.
     private ClientLevel activeLevel;
@@ -542,9 +547,9 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             if (client.level != null && activeLevel != client.level) {
                 activateLevel(client, client.level, handler, true);
             }
-            if (!connectionAttemptedForCurrentMcServer) {
+            if (!connectionAttemptedForCurrentMcServer && resolvedTarget != null) {
                 connectionAttemptedForCurrentMcServer = true;
-                wsClient.connect(client);
+                wsClient.connect(client, resolvedTarget, false);
             }
             maybeQueryWorldInfo(client);
         });
@@ -566,6 +571,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             adminRole = false;
             disabledReason = GraffitiText.tr("graffiti.sync.disconnected");
             rawAddress = "";
+            resolvedTarget = null;
             String reason = GraffitiText.tr("graffiti.ws.disconnect.mc_left");
             if (flushReqId > 0) {
                 wsClient.flushAndDisconnect(reason, flushReqId, 2500L);
@@ -735,9 +741,10 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         }
 
         if (!connectionAttemptedForCurrentMcServer
+                && resolvedTarget != null
                 && wsClient.getState() == GraffitiWsClient.ConnectionState.DISCONNECTED) {
             connectionAttemptedForCurrentMcServer = true;
-            wsClient.connect(client);
+            wsClient.connect(client, resolvedTarget, false);
         }
 
         // При смене измерения/мира (включая Respawn между бэкендами) запрашиваем world_id повторно.
@@ -904,7 +911,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
      */
     public String requestReconnect(Minecraft client) {
         evaluateTarget(client, client.getConnection());
-        if (!syncEnabled) {
+        if (!syncEnabled || resolvedTarget == null) {
             return disabledReason;
         }
         if (client.level != null && activeLevel != client.level) {
@@ -916,17 +923,74 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         reconnectAttemptCount = 0;
         nextReconnectAtMs = 0L;
         connectionAttemptedForCurrentMcServer = true;
-        wsClient.connect(client, true);
+        wsClient.connect(client, resolvedTarget, true);
         if (activeLevel != null) {
             worldContextPending = true;
             worldContextReadyAtMs = System.currentTimeMillis();
         }
-        return GraffitiText.tr("graffiti.chat.reconnect_started", config.getServerUrl());
+        return GraffitiText.tr("graffiti.chat.reconnect_started", resolvedTarget.displayTarget());
+    }
+
+    /** Привязывает 6-символьный код узла к текущему сетевому MC-серверу и сразу подключается. */
+    public String setRoomCodeForCurrentServer(Minecraft client, String rawCode) {
+        evaluateTarget(client, client.getConnection());
+        if (rawAddress == null || rawAddress.isBlank()
+                || syncDisabledKind == SyncDisabledKind.SINGLEPLAYER
+                || syncDisabledKind == SyncDisabledKind.REALMS
+                || syncDisabledKind == SyncDisabledKind.LAN
+                || syncDisabledKind == SyncDisabledKind.NO_SERVER_DATA
+                || syncDisabledKind == SyncDisabledKind.NOT_CONNECTED
+                || syncDisabledKind == SyncDisabledKind.DISCONNECTED) {
+            throw new IllegalStateException(GraffitiText.tr("graffiti.cmd.code.multiplayer_required"));
+        }
+        String normAddr = ServerAddressUtil.normalizeForDisplay(rawAddress);
+        String code = config.setRoomCodeForServer(normAddr, rawCode);
+        requestReconnect(client);
+        return code;
+    }
+
+    /** Отвязывает код узла от текущего сетевого MC-сервера и отключает синхронизацию. */
+    public boolean clearRoomCodeForCurrentServer(Minecraft client) {
+        evaluateTarget(client, client.getConnection());
+        String normAddr = ServerAddressUtil.normalizeForDisplay(rawAddress);
+        if (normAddr.isEmpty()) {
+            return false;
+        }
+        boolean removed = config.clearRoomCodeForServer(normAddr);
+        wsClient.disconnect(GraffitiText.tr("graffiti.ws.disconnect.reconnect"));
+        connectionAttemptedForCurrentMcServer = false;
+        resetLevelState();
+        evaluateTarget(client, client.getConnection());
+        return removed;
+    }
+
+    /** Сбрасывает закреплённый ключ Ed25519 для текущего сервера/кода и переподключается (после смены ключа узла). */
+    public boolean trustHostKeyForCurrentServer(Minecraft client) {
+        evaluateTarget(client, client.getConnection());
+        if (resolvedTarget == null || resolvedTarget.pinKey().isEmpty()) {
+            return false;
+        }
+        boolean cleared = config.clearPinnedNodeKey(resolvedTarget.pinKey());
+        requestReconnect(client);
+        return cleared;
+    }
+
+    /** Переподключается после /graffiti reload с актуальными настройками релея и кодов. */
+    public void onConfigReloaded(Minecraft client) {
+        evaluateTarget(client, client.getConnection());
+        if (!syncEnabled || resolvedTarget == null) {
+            if (wsClient.getState() != GraffitiWsClient.ConnectionState.DISCONNECTED) {
+                wsClient.disconnect(disabledReason);
+            }
+            return;
+        }
+        requestReconnect(client);
     }
 
     private void maybeAutoReconnect(Minecraft client, long now) {
         if (!config.isAutoConnect()
                 || !connectionAttemptedForCurrentMcServer
+                || resolvedTarget == null
                 || !wsClient.isAutoReconnectEligible()) {
             return;
         }
@@ -944,8 +1008,9 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         }
         reconnectAttemptCount++;
         nextReconnectAtMs = 0L;
-        LOGGER.info("Attempting automatic reconnect to Graffiti server #{}", reconnectAttemptCount);
-        wsClient.connect(client);
+        LOGGER.info("Attempting automatic reconnect to Graffiti target #{} ({})",
+                reconnectAttemptCount, resolvedTarget.displayTarget());
+        wsClient.connect(client, resolvedTarget, false);
     }
 
     private void scheduleNextReconnect(long now) {
@@ -1011,13 +1076,28 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         }
         long now = System.currentTimeMillis();
         long reconnectDelayMs = nextReconnectAtMs > now ? (nextReconnectAtMs - now) : 0L;
+        String normAddr = ServerAddressUtil.normalizeForDisplay(rawAddress);
+        String roomCode = wsClient.getActiveRoomCode();
+        if (roomCode == null || roomCode.isBlank()) {
+            String configuredCode = config.getRoomCodeForServer(normAddr);
+            if (configuredCode != null) {
+                roomCode = configuredCode;
+            }
+        }
 
+        String nodeId = wsClient.getConnectedNodeId();
+        if (nodeId == null || nodeId.isBlank()) {
+            nodeId = wsClient.getMismatchNodeId();
+        }
         return new DiagnosticSnapshot(
                 syncEnabled,
                 syncDisabledKind,
                 disabledReason,
                 rawAddress,
-                ServerAddressUtil.normalizeForDisplay(rawAddress),
+                normAddr,
+                roomCode == null ? "" : roomCode,
+                wsClient.getConnectedNodeName(),
+                nodeId == null ? "" : nodeId,
                 wsClient.getState(),
                 wsClient.getFailureKind(),
                 wsClient.getLastStatusMessage(),
@@ -1089,13 +1169,35 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             syncDisabledKind = SyncDisabledKind.EMPTY_ADDRESS;
             disabledReason = GraffitiText.tr("graffiti.sync.empty_address");
             rawAddress = "";
+            resolvedTarget = null;
+            return;
+        }
+
+        String raw = data.ip.trim();
+        String norm = ServerAddressUtil.normalizeForDisplay(raw);
+        try {
+            GraffitiConfig.ConnectionTarget target = config.resolveTarget(norm);
+            resolvedTarget = target;
+            if (target.kind() == GraffitiConfig.TargetKind.UNCONFIGURED) {
+                syncEnabled = false;
+                syncDisabledKind = SyncDisabledKind.NO_ROOM_CODE;
+                disabledReason = GraffitiText.tr("graffiti.sync.no_room_code");
+                rawAddress = raw;
+                return;
+            }
+        } catch (IllegalArgumentException e) {
+            syncEnabled = false;
+            syncDisabledKind = SyncDisabledKind.NONE;
+            disabledReason = e.getMessage();
+            rawAddress = raw;
+            resolvedTarget = null;
             return;
         }
 
         syncEnabled = true;
         syncDisabledKind = SyncDisabledKind.NONE;
         disabledReason = "";
-        rawAddress = data.ip.trim();
+        rawAddress = raw;
     }
 
     private void maybeQueryWorldInfo(Minecraft client) {
@@ -1287,7 +1389,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                 return;
             }
 
-            if ((code == 2 || code == 3) && !explicitReconnectPending) {
+            if ((code == 2 || code == 3 || code == 12 || code == 13 || code == 14) && !explicitReconnectPending) {
                 if (shownAuthErrorForCurrentMcServer) {
                     return;
                 }
@@ -1348,6 +1450,9 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                 }
                 yield Component.translatable("graffiti.chat.error.not_found");
             }
+            case 12 -> Component.translatable("graffiti.chat.error.unknown_room_code");
+            case 13 -> Component.translatable("graffiti.chat.error.host_offline");
+            case 14 -> Component.translatable("graffiti.chat.error.node_busy");
             default -> Component.translatable("graffiti.chat.error.generic", msg);
         };
     }

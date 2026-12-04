@@ -31,6 +31,9 @@ class GraffitiDiagnosticsTest {
                 "",
                 "play.example.org",
                 "play.example.org:25565",
+                "K7M4P2",
+                "Example Node",
+                "112233445566778899aabbcc",
                 GraffitiWsClient.ConnectionState.AUTHENTICATED,
                 GraffitiWsClient.FailureKind.NONE,
                 "Connected as Alex",
@@ -83,6 +86,9 @@ class GraffitiDiagnosticsTest {
                 disabledKind == WorldContextManager.SyncDisabledKind.NONE ? "" : disabledKind.name(),
                 b.rawAddress(),
                 b.normalizedAddress(),
+                b.roomCode(),
+                b.connectedNodeName(),
+                b.connectedNodeId(),
                 wsState,
                 failureKind,
                 "status-detail",
@@ -141,6 +147,10 @@ class GraffitiDiagnosticsTest {
                 GraffitiDiagnostics.analyze(withState(WorldContextManager.SyncDisabledKind.LAN,
                         GraffitiWsClient.ConnectionState.DISCONNECTED, GraffitiWsClient.FailureKind.NONE,
                         null, 0, "", true, true, false, false, false, 0), cfg, "G").code());
+        assertEquals(GraffitiDiagnostics.DiagnosisCode.NO_ROOM_CODE,
+                GraffitiDiagnostics.analyze(withState(WorldContextManager.SyncDisabledKind.NO_ROOM_CODE,
+                        GraffitiWsClient.ConnectionState.DISCONNECTED, GraffitiWsClient.FailureKind.NONE,
+                        null, 0, "", true, true, false, false, false, 0), cfg, "G").code());
         assertEquals(GraffitiDiagnostics.DiagnosisCode.SYNC_DISABLED_NO_SERVER,
                 GraffitiDiagnostics.analyze(withState(WorldContextManager.SyncDisabledKind.DISCONNECTED,
                         GraffitiWsClient.ConnectionState.DISCONNECTED, GraffitiWsClient.FailureKind.NONE,
@@ -180,6 +190,26 @@ class GraffitiDiagnosticsTest {
                 GraffitiDiagnostics.analyze(withState(WorldContextManager.SyncDisabledKind.NONE,
                         GraffitiWsClient.ConnectionState.DISCONNECTED, GraffitiWsClient.FailureKind.AUTO_CONNECT_DISABLED,
                         null, 0, "", true, false, false, false, false, 0), cfg, "G").code());
+
+        assertEquals(GraffitiDiagnostics.DiagnosisCode.HOST_KEY_MISMATCH,
+                GraffitiDiagnostics.analyze(withState(WorldContextManager.SyncDisabledKind.NONE,
+                        GraffitiWsClient.ConnectionState.ERROR, GraffitiWsClient.FailureKind.HOST_KEY_MISMATCH,
+                        null, 0, "", true, true, false, false, false, 0), cfg, "G").code());
+
+        assertEquals(GraffitiDiagnostics.DiagnosisCode.UNKNOWN_ROOM_CODE,
+                GraffitiDiagnostics.analyze(withState(WorldContextManager.SyncDisabledKind.NONE,
+                        GraffitiWsClient.ConnectionState.ERROR, GraffitiWsClient.FailureKind.UNKNOWN_ROOM_CODE,
+                        null, 12, "unknown code", true, true, false, false, false, 0), cfg, "G").code());
+
+        assertEquals(GraffitiDiagnostics.DiagnosisCode.HOST_OFFLINE,
+                GraffitiDiagnostics.analyze(withState(WorldContextManager.SyncDisabledKind.NONE,
+                        GraffitiWsClient.ConnectionState.ERROR, GraffitiWsClient.FailureKind.HOST_OFFLINE,
+                        null, 13, "host offline", true, true, false, false, false, 0), cfg, "G").code());
+
+        assertEquals(GraffitiDiagnostics.DiagnosisCode.NODE_BUSY,
+                GraffitiDiagnostics.analyze(withState(WorldContextManager.SyncDisabledKind.NONE,
+                        GraffitiWsClient.ConnectionState.ERROR, GraffitiWsClient.FailureKind.NODE_BUSY,
+                        null, 14, "node busy", true, true, false, false, false, 0), cfg, "G").code());
 
         assertEquals(GraffitiDiagnostics.DiagnosisCode.WS_CONNECTING,
                 GraffitiDiagnostics.analyze(withState(WorldContextManager.SyncDisabledKind.NONE,

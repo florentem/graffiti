@@ -16,6 +16,7 @@ import (
 
 	"graffiti-server/internal/auth"
 	"graffiti-server/internal/config"
+	"graffiti-server/internal/e2e"
 	"graffiti-server/internal/mirrors"
 	"graffiti-server/internal/mojang"
 	"graffiti-server/internal/protocol"
@@ -39,6 +40,7 @@ type Hub struct {
 	sessions  *auth.SessionStore
 	mirrors   *mirrors.Store
 	mojang    *mojang.Client
+	identity  *e2e.Identity
 
 	httpServer *http.Server
 
@@ -46,6 +48,10 @@ type Hub struct {
 	maxClientsPerIP int
 	preAuthTimeout  time.Duration
 	idleReadTimeout time.Duration
+
+	nodeMu   sync.RWMutex
+	nodeCode string
+	nodeName string
 
 	mu          sync.RWMutex
 	clients     map[*Client]struct{}
@@ -64,6 +70,30 @@ func NewHub(
 	mirrorsStore *mirrors.Store,
 	mojangClient *mojang.Client,
 ) *Hub {
+	var id *e2e.Identity
+	var err error
+	if cfg != nil && strings.TrimSpace(cfg.NodeKeyPath) != "" {
+		id, err = e2e.LoadOrCreateIdentity(cfg.NodeKeyPath)
+		if err != nil && log != nil {
+			log.Warn("failed to load node.key, falling back to ephemeral identity", "err", err)
+		}
+	}
+	if id == nil {
+		id, _ = e2e.GenerateEphemeralIdentity()
+	}
+
+	initNodeName := "Graffiti Standalone"
+	if cfg != nil {
+		if cfg.Mode == config.ModeNode {
+			initNodeName = strings.TrimSpace(cfg.Registration.NodeName)
+			if initNodeName == "" {
+				initNodeName = "Graffiti Node"
+			}
+		} else if n := strings.TrimSpace(cfg.Registration.NodeName); n != "" {
+			initNodeName = n
+		}
+	}
+
 	h := &Hub{
 		cfg:             cfg,
 		log:             log,
@@ -73,26 +103,77 @@ func NewHub(
 		sessions:        sessions,
 		mirrors:         mirrorsStore,
 		mojang:          mojangClient,
+		identity:        id,
 		maxClients:      defaultMaxClients,
 		maxClientsPerIP: defaultMaxClientsPerIP,
 		preAuthTimeout:  defaultPreAuthTimeout,
 		idleReadTimeout: defaultIdleReadTimeout,
+		nodeName:        initNodeName,
 		clients:         make(map[*Client]struct{}),
 		ipConns:         make(map[string]int),
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", h.handleHealth)
-	mux.HandleFunc("/ws", h.handleWebSocket)
-	mux.HandleFunc("/", h.handleWebSocket)
+	if cfg != nil && cfg.Mode == config.ModeNode {
+		mux.HandleFunc("/", h.handleNodeDirectRejected)
+	} else {
+		mux.HandleFunc("/ws", h.handleWebSocket)
+		mux.HandleFunc("/", h.handleWebSocket)
+	}
 
+	listenAddr := "127.0.0.1:0"
+	if cfg != nil && cfg.ListenAddr != "" {
+		listenAddr = cfg.ListenAddr
+	}
 	h.httpServer = &http.Server{
-		Addr:              cfg.ListenAddr,
+		Addr:              listenAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 	return h
+}
+
+// Identity возвращает постоянный или временный ключ Ed25519 этого узла.
+func (h *Hub) Identity() *e2e.Identity {
+	return h.identity
+}
+
+// SetIdentity задаёт ключ узла (используется в cmd/graffiti-server для общего node.key с NodeClient).
+func (h *Hub) SetIdentity(id *e2e.Identity) {
+	if id != nil {
+		h.identity = id
+	}
+}
+
+// SetNodeMetadata обновляет код комнаты, одобренное название и лимит клиентов от релея.
+func (h *Hub) SetNodeMetadata(code, nodeName string, maxClients int) {
+	h.nodeMu.Lock()
+	h.nodeCode = code
+	if strings.TrimSpace(nodeName) != "" {
+		h.nodeName = strings.TrimSpace(nodeName)
+	}
+	h.nodeMu.Unlock()
+	if maxClients > 0 {
+		h.mu.Lock()
+		h.maxClients = maxClients
+		h.mu.Unlock()
+	}
+}
+
+// NodeMetadata возвращает текущие код комнаты и отображаемое имя узла.
+func (h *Hub) NodeMetadata() (string, string) {
+	h.nodeMu.RLock()
+	defer h.nodeMu.RUnlock()
+	return h.nodeCode, h.nodeName
+}
+
+// NodeDisplayName возвращает отображаемое имя узла для клиентов.
+func (h *Hub) NodeDisplayName() string {
+	h.nodeMu.RLock()
+	defer h.nodeMu.RUnlock()
+	return h.nodeName
 }
 
 // Start запускает прослушивание HTTP/WebSocket.
@@ -311,9 +392,37 @@ func (h *Hub) snapshotClients() []*Client {
 }
 
 func (h *Hub) handleHealth(w http.ResponseWriter, r *http.Request) {
+	mode := "standalone"
+	if h.cfg != nil && h.cfg.Mode != "" {
+		mode = h.cfg.Mode
+	}
+	code, _ := h.NodeMetadata()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"status":"ok"}`))
+	_, _ = fmt.Fprintf(w, `{"status":"ok","mode":%q,"code":%q}`, mode, code)
+}
+
+func (h *Hub) handleNodeDirectRejected(w http.ResponseWriter, r *http.Request) {
+	http.Error(w, "direct client connections disabled in node mode; connect through relay room code", http.StatusForbidden)
+}
+
+// ServeStream обслуживает входящий поток клиента (например, через туннель релея).
+func (h *Hub) ServeStream(ctx context.Context, conn FrameConn, clientAddr string) {
+	if status, msg := h.reserveConnSlot(clientAddr); status != 0 {
+		h.log.Warn("Stream connection rejected by limit", "remote", clientAddr, "status", status, "reason", msg)
+		wCtx, wCancel := context.WithTimeout(ctx, 2*time.Second)
+		_ = conn.WriteFrame(wCtx, protocol.EncodeError(0, protocol.ErrNodeBusy, msg))
+		wCancel()
+		_ = conn.Close(websocket.StatusTryAgainLater, msg)
+		return
+	}
+	defer h.releaseConnSlot(clientAddr)
+
+	client := newClient(h, conn, clientAddr)
+	h.addClient(client)
+	defer h.removeClient(client)
+
+	client.run(ctx)
 }
 
 func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
@@ -333,9 +442,9 @@ func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		h.log.Debug("WebSocket accept error", "remote", clientIP, "err", err)
 		return
 	}
-	conn.SetReadLimit(h.cfg.MaxMessageBytes)
+	conn.SetReadLimit(h.cfg.MaxMessageBytes + 128)
 
-	client := newClient(h, conn, clientIP)
+	client := newClient(h, newWSFrameConn(conn), clientIP)
 	h.addClient(client)
 	defer h.removeClient(client)
 

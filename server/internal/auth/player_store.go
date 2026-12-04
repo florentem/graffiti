@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,6 +62,7 @@ func (s *playerListStore) load() error {
 		return err
 	}
 
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	var data playerListFile
 	if err := json.Unmarshal(raw, &data); err != nil {
 		return fmt.Errorf("parse %s: %w", s.path, err)

@@ -12,22 +12,26 @@ import (
 	"graffiti-server/internal/auth"
 	"graffiti-server/internal/mirrors"
 	"graffiti-server/internal/mojang"
+	"graffiti-server/internal/relay"
 	"graffiti-server/internal/storage"
 	"graffiti-server/internal/ws"
 )
 
-// Executor выполняет консольные команды сервера (через stdin и ctl-сокет).
+// Executor выполняет консольные команды сервера (через stdin, RCON и ctl-сокет).
 type Executor struct {
-	whitelist *auth.WhitelistStore
-	admins    *auth.AdminStore
-	mirrors   *mirrors.Store
-	store     *storage.Store
-	mojang    *mojang.Client
-	hub       *ws.Hub
-	stopFn    func()
+	whitelist  *auth.WhitelistStore
+	admins     *auth.AdminStore
+	mirrors    *mirrors.Store
+	store      *storage.Store
+	mojang     *mojang.Client
+	hub        *ws.Hub
+	relayStore *relay.Store
+	relaySrv   *relay.Server
+	nodeClient *relay.NodeClient
+	stopFn     func()
 }
 
-// NewExecutor создаёт единый обработчик административных команд.
+// NewExecutor создаёт единый обработчик административных команд для узла/автономного режима.
 func NewExecutor(
 	whitelist *auth.WhitelistStore,
 	admins *auth.AdminStore,
@@ -48,6 +52,17 @@ func NewExecutor(
 	}
 }
 
+// SetRelayBackend подключает управление очередью и списком узлов в --mode=relay.
+func (e *Executor) SetRelayBackend(store *relay.Store, srv *relay.Server) {
+	e.relayStore = store
+	e.relaySrv = srv
+}
+
+// SetNodeClient подключает команды управления релеем в --mode=node.
+func (e *Executor) SetNodeClient(nc *relay.NodeClient) {
+	e.nodeClient = nc
+}
+
 // Execute разбирает и выполняет одну команду, возвращая текст ответа для пользователя.
 func (e *Executor) Execute(ctx context.Context, args []string) (string, error) {
 	if len(args) == 0 {
@@ -56,19 +71,35 @@ func (e *Executor) Execute(ctx context.Context, args []string) (string, error) {
 
 	switch strings.ToLower(args[0]) {
 	case "help", "?":
-		return helpText(), nil
+		return e.helpText(), nil
 	case "stop", "quit", "exit":
 		if e.stopFn != nil {
 			go e.stopFn()
 		}
 		return "Graceful server shutdown initiated...", nil
+	case "node":
+		return e.execNode(ctx, args[1:])
+	case "relay":
+		return e.execRelayClient(ctx, args[1:])
 	case "whitelist":
+		if e.whitelist == nil {
+			return "", errors.New("whitelist commands are unavailable in --mode=relay")
+		}
 		return e.execWhitelist(ctx, args[1:])
 	case "admin":
+		if e.admins == nil {
+			return "", errors.New("admin commands are unavailable in --mode=relay")
+		}
 		return e.execAdmin(ctx, args[1:])
 	case "mirror":
+		if e.mirrors == nil {
+			return "", errors.New("mirror commands are unavailable in --mode=relay")
+		}
 		return e.execMirror(args[1:])
 	case "backend":
+		if e.store == nil {
+			return "", errors.New("backend commands are unavailable in --mode=relay")
+		}
 		return e.execBackend(ctx, args[1:])
 	case "restore":
 		return e.execRestore(ctx, args[1:])
@@ -424,8 +455,22 @@ func SplitArgs(line string) ([]string, error) {
 	return args, nil
 }
 
-func helpText() string {
-	return strings.TrimSpace(`Available commands:
+func (e *Executor) helpText() string {
+	if e.relayStore != nil {
+		return strings.TrimSpace(`Available relay commands:
+  node pending
+  node list [pending|approved|rejected|banned|all]
+  node info <node_id|code>
+  node approve <node_id|code>
+  node reject <node_id|code> [reason...]
+  node revoke <node_id|code> [reason...]
+  node ban <node_id|code> [reason...]
+  node unban <node_id>
+  node set-limit <node_id|code> <max_clients>
+  help
+  stop`)
+	}
+	base := `Available commands:
   whitelist add <username>
   whitelist remove <username>
   whitelist list
@@ -439,7 +484,13 @@ func helpText() string {
   backend rename <id> <name>
   backend merge <source_id> <target_id>
   restore [list]     (last 10 deleted drawings, all worlds)
-  restore <id>|last
+  restore <id>|last`
+	if e.nodeClient != nil {
+		base += `
+  relay status
+  relay resubmit`
+	}
+	return strings.TrimSpace(base + `
   help
   stop`)
 }

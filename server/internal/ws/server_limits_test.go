@@ -14,6 +14,7 @@ import (
 
 	"graffiti-server/internal/auth"
 	"graffiti-server/internal/config"
+	"graffiti-server/internal/e2e"
 	"graffiti-server/internal/logging"
 	"graffiti-server/internal/protocol"
 	"graffiti-server/internal/storage"
@@ -78,6 +79,7 @@ func TestResolveRemoteAddr(t *testing.T) {
 
 func TestHubConnectionLimitsAndPreAuthTimeout(t *testing.T) {
 	cfg := config.Default()
+	cfg.Mode = config.ModeStandalone
 	hub := NewHub(&cfg, logging.NewLogger("error"), nil, nil, nil, nil, nil, nil)
 	hub.maxClients = 3
 	hub.maxClientsPerIP = 2
@@ -208,6 +210,7 @@ func TestBuildSnapshotBatchesRespectsByteAndCountLimits(t *testing.T) {
 
 func TestHandshakeGuardsDuplicateHelloAndAuthAttempts(t *testing.T) {
 	cfg := config.Default()
+	cfg.Mode = config.ModeStandalone
 	tmp := t.TempDir()
 	wl, err := auth.NewWhitelistStore(filepath.Join(tmp, "whitelist.json"))
 	if err != nil {
@@ -228,36 +231,112 @@ func TestHandshakeGuardsDuplicateHelloAndAuthAttempts(t *testing.T) {
 	helloBuf.WriteString("0.1.0")
 	helloFrame := protocol.EncodeFrame(protocol.MsgHello, 1, helloBuf.Bytes())
 
+	// 0. Plaintext Hello before E2EInit must be rejected immediately.
+	cPlain, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{"graffiti.v1"}})
+	if err != nil {
+		t.Fatalf("dial cPlain: %v", err)
+	}
+	if err := cPlain.Write(ctx, websocket.MessageBinary, helloFrame); err != nil {
+		t.Fatalf("write plain hello: %v", err)
+	}
+	_, pErrBytes, err := cPlain.Read(ctx)
+	if err != nil {
+		t.Fatalf("read plain hello error: %v", err)
+	}
+	if f, err := protocol.DecodeFrame(pErrBytes); err != nil || f.Type != protocol.MsgError {
+		t.Fatalf("expected MsgError on plaintext Hello before E2E, got %+v err=%v", f, err)
+	}
+	_ = cPlain.CloseNow()
+
+	handshakeE2E := func(conn *websocket.Conn) *e2e.Session {
+		ci, _ := e2e.NewClientInitiator("")
+		var initBuf bytes.Buffer
+		initBuf.Write(ci.ClientEcdhPub)
+		initBuf.Write(ci.ClientRandom)
+		_ = binary.Write(&initBuf, binary.BigEndian, uint16(0))
+		if err := conn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgE2EInit, 1, initBuf.Bytes())); err != nil {
+			t.Fatalf("write E2EInit: %v", err)
+		}
+		_, respBytes, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatalf("read E2EResponse: %v", err)
+		}
+		rf, err := protocol.DecodeFrame(respBytes)
+		if err != nil || rf.Type != protocol.MsgE2EResponse {
+			t.Fatalf("expected MsgE2EResponse, got %+v err=%v", rf, err)
+		}
+		sess, err := ci.Complete(rf.Payload[0:32], rf.Payload[32:64], rf.Payload[64:80], rf.Payload[80:144])
+		if err != nil {
+			t.Fatalf("ci.Complete: %v", err)
+		}
+		return sess
+	}
+	writeEnc := func(conn *websocket.Conn, sess *e2e.Session, frame []byte) {
+		seq, ct, err := sess.Seal(frame)
+		if err != nil {
+			t.Fatalf("sess.Seal: %v", err)
+		}
+		if err := conn.Write(ctx, websocket.MessageBinary, protocol.EncodeEncrypted(0, seq, ct)); err != nil {
+			t.Fatalf("write encrypted: %v", err)
+		}
+	}
+	readEnc := func(conn *websocket.Conn, sess *e2e.Session) protocol.Frame {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatalf("read encrypted: %v", err)
+		}
+		outer, err := protocol.DecodeFrame(data)
+		if err != nil || outer.Type != protocol.MsgEncrypted {
+			t.Fatalf("expected MsgEncrypted, got %+v err=%v", outer, err)
+		}
+		enc, err := protocol.DecodeEncrypted(outer.Payload)
+		if err != nil {
+			t.Fatalf("DecodeEncrypted: %v", err)
+		}
+		pt, err := sess.Open(enc.Seq, enc.Ciphertext)
+		if err != nil {
+			t.Fatalf("sess.Open: %v", err)
+		}
+		f, err := protocol.DecodeFrame(pt)
+		if err != nil {
+			t.Fatalf("DecodeFrame inner: %v", err)
+		}
+		return f
+	}
+
 	// 1. Duplicate Hello must be rejected and close the socket.
 	c1, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{"graffiti.v1"}})
 	if err != nil {
 		t.Fatalf("dial c1: %v", err)
 	}
 	defer c1.CloseNow()
+	s1 := handshakeE2E(c1)
 
-	if err := c1.Write(ctx, websocket.MessageBinary, helloFrame); err != nil {
-		t.Fatalf("write hello 1: %v", err)
+	writeEnc(c1, s1, helloFrame)
+	if f := readEnc(c1, s1); f.Type != protocol.MsgAuthChallenge {
+		t.Fatalf("expected MsgAuthChallenge, got %+v", f)
 	}
-	_, chBytes, err := c1.Read(ctx)
-	if err != nil {
-		t.Fatalf("read challenge: %v", err)
-	}
-	if f, err := protocol.DecodeFrame(chBytes); err != nil || f.Type != protocol.MsgAuthChallenge {
-		t.Fatalf("expected MsgAuthChallenge, got %+v err=%v", f, err)
-	}
-
-	if err := c1.Write(ctx, websocket.MessageBinary, helloFrame); err != nil {
-		t.Fatalf("write hello 2: %v", err)
-	}
-	_, errBytes, err := c1.Read(ctx)
-	if err != nil {
-		t.Fatalf("read dup hello error: %v", err)
-	}
-	if f, err := protocol.DecodeFrame(errBytes); err != nil || f.Type != protocol.MsgError {
-		t.Fatalf("expected MsgError on duplicate Hello, got %+v err=%v", f, err)
+	writeEnc(c1, s1, helloFrame)
+	if f := readEnc(c1, s1); f.Type != protocol.MsgError {
+		t.Fatalf("expected MsgError on duplicate Hello, got %+v", f)
 	}
 	if _, _, readErr := c1.Read(ctx); readErr == nil {
 		t.Fatal("expected connection to close after duplicate Hello")
+	}
+
+	// 1b. Plaintext frame injected after E2E handshake must be rejected (downgrade protection).
+	cDown, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{"graffiti.v1"}})
+	if err != nil {
+		t.Fatalf("dial cDown: %v", err)
+	}
+	defer cDown.CloseNow()
+	sDown := handshakeE2E(cDown)
+	_ = cDown.Write(ctx, websocket.MessageBinary, helloFrame)
+	if f := readEnc(cDown, sDown); f.Type != protocol.MsgError {
+		t.Fatalf("expected encrypted MsgError on plaintext injection, got %+v", f)
+	}
+	if _, _, readErr := cDown.Read(ctx); readErr == nil {
+		t.Fatal("expected connection to close on plaintext injection after E2E")
 	}
 
 	// 2. Repeated invalid token auth attempts must close after maxAuthAttemptsPerConn.
@@ -266,13 +345,10 @@ func TestHandshakeGuardsDuplicateHelloAndAuthAttempts(t *testing.T) {
 		t.Fatalf("dial c2: %v", err)
 	}
 	defer c2.CloseNow()
+	s2 := handshakeE2E(c2)
 
-	if err := c2.Write(ctx, websocket.MessageBinary, helloFrame); err != nil {
-		t.Fatalf("write hello c2: %v", err)
-	}
-	if _, _, err := c2.Read(ctx); err != nil {
-		t.Fatalf("read challenge c2: %v", err)
-	}
+	writeEnc(c2, s2, helloFrame)
+	_ = readEnc(c2, s2)
 
 	var badAuth bytes.Buffer
 	badAuth.WriteByte(protocol.AuthModeToken)
@@ -282,14 +358,27 @@ func TestHandshakeGuardsDuplicateHelloAndAuthAttempts(t *testing.T) {
 	authFrame := protocol.EncodeFrame(protocol.MsgAuth, 2, badAuth.Bytes())
 
 	for i := 0; i <= maxAuthAttemptsPerConn; i++ {
-		if err := c2.Write(ctx, websocket.MessageBinary, authFrame); err != nil {
+		seq, ct, err := s2.Seal(authFrame)
+		if err != nil {
+			t.Fatalf("seal bad auth: %v", err)
+		}
+		if err := c2.Write(ctx, websocket.MessageBinary, protocol.EncodeEncrypted(0, seq, ct)); err != nil {
 			break
 		}
 		_, resp, err := c2.Read(ctx)
 		if err != nil {
 			break
 		}
-		if f, decErr := protocol.DecodeFrame(resp); decErr != nil || f.Type != protocol.MsgError {
+		outer, err := protocol.DecodeFrame(resp)
+		if err != nil || outer.Type != protocol.MsgEncrypted {
+			t.Fatalf("expected MsgEncrypted error attempt %d, got %+v err=%v", i, outer, err)
+		}
+		enc, _ := protocol.DecodeEncrypted(outer.Payload)
+		pt, err := s2.Open(enc.Seq, enc.Ciphertext)
+		if err != nil {
+			t.Fatalf("open error attempt %d: %v", i, err)
+		}
+		if f, decErr := protocol.DecodeFrame(pt); decErr != nil || f.Type != protocol.MsgError {
 			t.Fatalf("expected MsgError on bad auth attempt %d, got %+v err=%v", i, f, decErr)
 		}
 	}

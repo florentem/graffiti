@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -76,9 +77,11 @@ func StartControlServer(ctx context.Context, sockPath string, exec *Executor, lo
 	if err != nil {
 		return nil, fmt.Errorf("listen control socket %s: %w", sockPath, err)
 	}
-	if err := os.Chmod(sockPath, 0o600); err != nil {
-		_ = ln.Close()
-		return nil, err
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(sockPath, 0o600); err != nil {
+			_ = ln.Close()
+			return nil, err
+		}
 	}
 
 	cs := &ControlServer{

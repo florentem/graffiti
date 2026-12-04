@@ -1,0 +1,839 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"graffiti-server/internal/config"
+	"graffiti-server/internal/e2e"
+)
+
+// VirtualStream представляет один входящий поток игрока, мультиплексированный внутри WSS-туннеля.
+type VirtualStream struct {
+	StreamID   uint64
+	ClientAddr string
+	client     *NodeClient
+
+	recvCh    chan []byte
+	closeOnce sync.Once
+	closedCh  chan struct{}
+
+	mu          sync.Mutex
+	closeStatus uint16
+	closeReason string
+}
+
+func (vs *VirtualStream) deliverData(data []byte) {
+	cp := append([]byte(nil), data...)
+	select {
+	case <-vs.closedCh:
+		return
+	default:
+	}
+	select {
+	case vs.recvCh <- cp:
+	default:
+		// Переполнение буфера чтения конкретного потока: закрываем поток вместо блокировки туннеля.
+		_ = vs.Close(uint16(websocket.StatusPolicyViolation), "stream receive overflow")
+	}
+}
+
+func (vs *VirtualStream) ReadFrame(ctx context.Context) ([]byte, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case data := <-vs.recvCh:
+		return data, nil
+	case <-vs.closedCh:
+		return nil, errors.New("stream closed")
+	}
+}
+
+func (vs *VirtualStream) WriteFrame(ctx context.Context, data []byte) error {
+	select {
+	case <-vs.closedCh:
+		return errors.New("stream closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	if !vs.client.enqueueTunnel(EncodeTunnelFrame(vs.StreamID, TunnelKindData, data)) {
+		return errors.New("tunnel unavailable")
+	}
+	return nil
+}
+
+func (vs *VirtualStream) Close(wsCode uint16, reason string) error {
+	vs.closeLocalOnly(wsCode, reason)
+	vs.client.detachStream(vs.StreamID)
+	vs.client.enqueueTunnel(EncodeCloseStream(vs.StreamID, wsCode, reason))
+	return nil
+}
+
+func (vs *VirtualStream) closeLocalOnly(wsCode uint16, reason string) {
+	vs.closeOnce.Do(func() {
+		vs.mu.Lock()
+		vs.closeStatus = wsCode
+		vs.closeReason = reason
+		vs.mu.Unlock()
+		close(vs.closedCh)
+	})
+}
+
+// NodeStateFile хранит локально сохранённый статус заявки и хэш последней отправленной анкеты.
+type NodeStateFile struct {
+	SubmittedHash  string `json:"submitted_hash"`
+	LastStatus     string `json:"last_status"`
+	LastCode       string `json:"last_code"`
+	LastNodeName   string `json:"last_node_name"`
+	RejectReason   string `json:"reject_reason,omitempty"`
+	BanReason      string `json:"ban_reason,omitempty"`
+	MaxClients     int    `json:"max_clients,omitempty"`
+}
+
+// NodeMetadataUpdate описывает актуальное состояние одобренного узла.
+type NodeMetadataUpdate struct {
+	Code       string
+	NodeName   string
+	MaxClients int
+}
+
+// NodeClient управляет регистрацией узла на релее и постоянным WSS-туннелем после одобрения.
+type NodeClient struct {
+	cfg        *config.Config
+	configPath string
+	identity   *e2e.Identity
+	log        *slog.Logger
+	httpClient *http.Client
+
+	onStream func(ctx context.Context, stream *VirtualStream)
+	onMeta   func(meta NodeMetadataUpdate)
+
+	mu            sync.RWMutex
+	state         NodeStateFile
+	tunnelOnline  bool
+	activeTunnel  *websocket.Conn
+	sendCh        chan []byte
+	streams       map[uint64]*VirtualStream
+	warnedDirty   bool
+	loggedWaitCfg bool
+	lastLogSig    string
+}
+
+// NewNodeClient создаёт клиент туннеля и регистрации для --mode=node.
+func NewNodeClient(
+	cfg *config.Config,
+	configPath string,
+	identity *e2e.Identity,
+	log *slog.Logger,
+	onStream func(ctx context.Context, stream *VirtualStream),
+	onMeta func(meta NodeMetadataUpdate),
+) *NodeClient {
+	nc := &NodeClient{
+		cfg:        cfg,
+		configPath: configPath,
+		identity:   identity,
+		log:        log,
+		httpClient: &http.Client{Timeout: 15 * time.Second},
+		onStream:   onStream,
+		onMeta:     onMeta,
+		streams:    make(map[uint64]*VirtualStream),
+	}
+	nc.loadState()
+	return nc
+}
+
+func (nc *NodeClient) loadState() {
+	raw, err := os.ReadFile(nc.cfg.NodeStatePath)
+	if err != nil {
+		return
+	}
+	var st NodeStateFile
+	if err := json.Unmarshal(raw, &st); err == nil {
+		nc.mu.Lock()
+		nc.state = st
+		nc.mu.Unlock()
+	}
+}
+
+func (nc *NodeClient) saveState() {
+	nc.mu.RLock()
+	st := nc.state
+	nc.mu.RUnlock()
+
+	if err := os.MkdirAll(filepath.Dir(nc.cfg.NodeStatePath), 0o755); err != nil {
+		return
+	}
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return
+	}
+	b = append(b, '\n')
+	tmp, err := os.CreateTemp(filepath.Dir(nc.cfg.NodeStatePath), ".tmp-state-*")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	_ = tmp.Close()
+	_ = os.Rename(tmpPath, nc.cfg.NodeStatePath)
+}
+
+// SnapshotMeta возвращает последние известные код, название и лимит узла.
+func (nc *NodeClient) SnapshotMeta() NodeMetadataUpdate {
+	nc.mu.RLock()
+	defer nc.mu.RUnlock()
+	return NodeMetadataUpdate{
+		Code:       nc.state.LastCode,
+		NodeName:   nc.state.LastNodeName,
+		MaxClients: nc.state.MaxClients,
+	}
+}
+
+// StatusSummary форматирует текущий статус подключения к релею для CLI/ctl.
+func (nc *NodeClient) StatusSummary() string {
+	nc.mu.RLock()
+	st := nc.state
+	online := nc.tunnelOnline
+	activeStreams := len(nc.streams)
+	nc.mu.RUnlock()
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Node ID: %s\n", nc.identity.NodeID)
+	fmt.Fprintf(&b, "Relay URL: %s\n", nc.cfg.RelayURL)
+	fmt.Fprintf(&b, "Status: %s (tunnel_online=%v, streams=%d)\n", nonEmpty(st.LastStatus, "unregistered"), online, activeStreams)
+	if st.LastCode != "" {
+		fmt.Fprintf(&b, "Room Code: %s\n", st.LastCode)
+	}
+	if st.LastNodeName != "" {
+		fmt.Fprintf(&b, "Approved Name: %s\n", st.LastNodeName)
+	}
+	if st.MaxClients > 0 {
+		fmt.Fprintf(&b, "Max Clients: %d\n", st.MaxClients)
+	}
+	if st.RejectReason != "" {
+		fmt.Fprintf(&b, "Reject Reason: %s\n", st.RejectReason)
+	}
+	if st.BanReason != "" {
+		fmt.Fprintf(&b, "Ban Reason: %s\n", st.BanReason)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// SubmitOrUpdate отправляет заявку в релей. При manual=true и неизменённой анкете повторную отправку не делает.
+func (nc *NodeClient) SubmitOrUpdate(ctx context.Context, manual bool) (string, error) {
+	reg, err := config.ReloadRegistration(nc.cfg, nc.configPath)
+	if err != nil {
+		// В тестах без config.json на диске берём анкету из cfg.
+		reg = nc.cfg.Registration.Normalized()
+	}
+	validReg, err := reg.Validate()
+	if err != nil {
+		return "", fmt.Errorf("registration in config.json is incomplete/invalid: %w", err)
+	}
+	regHash := validReg.Hash()
+
+	nc.mu.RLock()
+	st := nc.state
+	nc.mu.RUnlock()
+
+	if manual && st.SubmittedHash == regHash && st.LastStatus != "" && st.LastStatus != "unregistered" {
+		return fmt.Sprintf("Registration in config.json has not changed since last submission (status=%s).", st.LastStatus), nil
+	}
+
+	resp, err := nc.sendApply(ctx, validReg)
+	if err != nil {
+		return "", err
+	}
+	nc.applyStatusResponse(resp, regHash)
+
+	switch resp.Status {
+	case StatusApproved:
+		if resp.HasPendingUpdate {
+			return fmt.Sprintf("Update application submitted for approved node [%s] (%s); old data remains active until relay admin approves.",
+				resp.Code, approvedNameOr(resp, validReg.NodeName)), nil
+		}
+		return fmt.Sprintf("Node approved! Room Code: %s | Name: %s", resp.Code, approvedNameOr(resp, validReg.NodeName)), nil
+	case StatusPending:
+		return fmt.Sprintf("Application submitted and waiting for relay approval (node_id=%s).", nc.identity.NodeID), nil
+	default:
+		return fmt.Sprintf("Relay responded with status=%s", resp.Status), nil
+	}
+}
+
+// Run запускает основной цикл регистрации, опроса статуса и поддержания туннеля до отмены ctx.
+func (nc *NodeClient) Run(ctx context.Context) {
+	backoff := 2 * time.Second
+	pollInterval := time.Duration(nc.cfg.RelayPollIntervalSeconds) * time.Second
+	if pollInterval < time.Second {
+		pollInterval = 30 * time.Second
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		reg, err := config.ReloadRegistration(nc.cfg, nc.configPath)
+		if err != nil {
+			reg = nc.cfg.Registration.Normalized()
+		}
+
+		nc.mu.RLock()
+		st := nc.state
+		nc.mu.RUnlock()
+
+		// Если статус уже approved и известен, не отправляем автоматически изменившийся config.json!
+		if st.LastStatus == StatusApproved && st.LastCode != "" {
+			if validReg, vErr := reg.Validate(); vErr == nil && st.SubmittedHash != "" && validReg.Hash() != st.SubmittedHash {
+				nc.mu.Lock()
+				alreadyWarned := nc.warnedDirty
+				nc.warnedDirty = true
+				nc.mu.Unlock()
+				if !alreadyWarned {
+					nc.log.Warn("config.json registration changed after approval; active tunnel keeps approved data. Run 'relay resubmit' or restart with '--resubmit' to submit an update.",
+						"node_id", nc.identity.NodeID, "code", st.LastCode)
+				}
+			}
+			// Открываем постоянный WSS-туннель.
+			err := nc.runTunnelOnce(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			nc.log.Warn("relay tunnel ended, will reconnect/recheck", "err", err, "retry_in", backoff)
+			// После разрыва проверим актуальный статус на релее (вдруг узел revoked/banned).
+			if fresh, sErr := nc.pollStatus(ctx); sErr == nil {
+				nc.applyStatusResponse(fresh, "")
+			}
+			if !sleepCtx(ctx, backoff) {
+				return
+			}
+			backoff = minDuration(backoff*2, 60*time.Second)
+			continue
+		}
+
+		// Пока узел ещё не одобрен (unregistered / pending / rejected / banned).
+		backoff = 2 * time.Second
+		if validReg, vErr := reg.Validate(); vErr == nil {
+			regHash := validReg.Hash()
+			nc.mu.Lock()
+			nc.loggedWaitCfg = false
+			nc.mu.Unlock()
+
+			shouldApply := st.LastStatus == "" || st.LastStatus == "unregistered" ||
+				(st.LastStatus == StatusRejected && st.SubmittedHash != regHash)
+
+			if shouldApply {
+				resp, applyErr := nc.sendApply(ctx, validReg)
+				if applyErr != nil {
+					nc.log.Warn("failed to submit node registration to relay", "err", applyErr, "node_id", nc.identity.NodeID)
+				} else {
+					nc.applyStatusResponse(resp, regHash)
+					nc.logRegistrationState(resp)
+					if resp.Status == StatusApproved {
+						continue
+					}
+				}
+			} else {
+				resp, statusErr := nc.pollStatus(ctx)
+				if statusErr != nil {
+					nc.log.Warn("failed to poll relay registration status", "err", statusErr, "node_id", nc.identity.NodeID)
+				} else {
+					nc.applyStatusResponse(resp, "")
+					nc.logRegistrationState(resp)
+					if resp.Status == StatusApproved {
+						continue
+					}
+				}
+			}
+		} else {
+			nc.mu.Lock()
+			logged := nc.loggedWaitCfg
+			nc.loggedWaitCfg = true
+			nc.mu.Unlock()
+			if !logged {
+				nc.log.Info("waiting for node registration details in config.json",
+					"node_id", nc.identity.NodeID,
+					"config_dir", nc.cfg.DataDir,
+					"reason", vErr.Error(),
+					"hint", "fill registration.node_name, registration.contact, registration.purpose, registration.audience",
+				)
+			}
+			if !sleepCtx(ctx, minDuration(pollInterval, 5*time.Second)) {
+				return
+			}
+			continue
+		}
+
+		wait := pollInterval
+		nc.mu.RLock()
+		curStatus := nc.state.LastStatus
+		nc.mu.RUnlock()
+		if curStatus == StatusBanned {
+			wait = maxDuration(pollInterval, 5*time.Minute)
+		}
+		if !sleepCtx(ctx, wait) {
+			return
+		}
+	}
+}
+
+func (nc *NodeClient) logRegistrationState(resp NodeStatusResponse) {
+	sig := fmt.Sprintf("%s|%s|%s|%s", resp.Status, resp.Code, resp.RejectReason, resp.BanReason)
+	nc.mu.Lock()
+	unchanged := nc.lastLogSig == sig
+	nc.lastLogSig = sig
+	nc.mu.Unlock()
+	if unchanged && resp.Status != StatusApproved {
+		return
+	}
+	switch resp.Status {
+	case StatusPending:
+		nc.log.Info("relay application pending approval", "node_id", nc.identity.NodeID)
+	case StatusRejected:
+		nc.log.Warn("relay application rejected; update config.json registration to resubmit",
+			"node_id", nc.identity.NodeID, "reason", resp.RejectReason)
+	case StatusBanned:
+		nc.log.Error("node banned on relay", "node_id", nc.identity.NodeID, "reason", resp.BanReason)
+	case StatusApproved:
+		nc.log.Info("node approved by relay",
+			"node_id", nc.identity.NodeID,
+			"code", resp.Code,
+			"name", approvedNameOr(resp, ""),
+			"max_clients", resp.MaxClients,
+		)
+	}
+}
+
+func (nc *NodeClient) applyStatusResponse(resp NodeStatusResponse, submittedHash string) {
+	nc.mu.Lock()
+	if submittedHash != "" {
+		nc.state.SubmittedHash = submittedHash
+		nc.warnedDirty = false
+	}
+	if resp.Status != "" {
+		nc.state.LastStatus = resp.Status
+	}
+	nc.state.LastCode = resp.Code
+	nc.state.RejectReason = resp.RejectReason
+	nc.state.BanReason = resp.BanReason
+	if resp.MaxClients > 0 {
+		nc.state.MaxClients = resp.MaxClients
+	}
+	if resp.Approved != nil && resp.Approved.NodeName != "" {
+		nc.state.LastNodeName = resp.Approved.NodeName
+	}
+	meta := NodeMetadataUpdate{
+		Code:       nc.state.LastCode,
+		NodeName:   nc.state.LastNodeName,
+		MaxClients: nc.state.MaxClients,
+	}
+	nc.mu.Unlock()
+	nc.saveState()
+	if nc.onMeta != nil {
+		nc.onMeta(meta)
+	}
+}
+
+func (nc *NodeClient) httpBaseURL() string {
+	u := nc.cfg.RelayURL
+	if strings.HasPrefix(u, "wss://") {
+		return "https://" + strings.TrimPrefix(u, "wss://")
+	}
+	if strings.HasPrefix(u, "ws://") {
+		return "http://" + strings.TrimPrefix(u, "ws://")
+	}
+	return u
+}
+
+func (nc *NodeClient) fetchChallenge(ctx context.Context) (ChallengeResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, nc.httpBaseURL()+"/relay/v1/challenge", nil)
+	if err != nil {
+		return ChallengeResponse{}, err
+	}
+	resp, err := nc.httpClient.Do(req)
+	if err != nil {
+		return ChallengeResponse{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return ChallengeResponse{}, fmt.Errorf("challenge HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var ch ChallengeResponse
+	if err := json.NewDecoder(resp.Body).Decode(&ch); err != nil {
+		return ChallengeResponse{}, err
+	}
+	return ch, nil
+}
+
+func (nc *NodeClient) sendApply(ctx context.Context, reg config.NodeRegistration) (NodeStatusResponse, error) {
+	ch, err := nc.fetchChallenge(ctx)
+	if err != nil {
+		return NodeStatusResponse{}, err
+	}
+	payload := ApplyRequest{
+		NodeID:          nc.identity.NodeID,
+		PublicKeyBase64: nc.identity.PubKeyBase64(),
+		Nonce:           ch.Nonce,
+		Registration:    reg,
+		SignatureBase64: base64.StdEncoding.EncodeToString(nc.identity.Sign(SignApplyPayload(ch.Nonce, nc.identity.NodeID, reg.Hash()))),
+	}
+	return nc.postJSON(ctx, "/relay/v1/apply", payload)
+}
+
+func (nc *NodeClient) pollStatus(ctx context.Context) (NodeStatusResponse, error) {
+	ch, err := nc.fetchChallenge(ctx)
+	if err != nil {
+		return NodeStatusResponse{}, err
+	}
+	payload := StatusRequest{
+		NodeID:          nc.identity.NodeID,
+		PublicKeyBase64: nc.identity.PubKeyBase64(),
+		Nonce:           ch.Nonce,
+		SignatureBase64: base64.StdEncoding.EncodeToString(nc.identity.Sign(SignStatusPayload(ch.Nonce, nc.identity.NodeID))),
+	}
+	resp, err := nc.postJSON(ctx, "/relay/v1/status", payload)
+	if err != nil && resp.Status == "unregistered" {
+		return resp, nil
+	}
+	return resp, err
+}
+
+func (nc *NodeClient) postJSON(ctx context.Context, path string, bodyObj any) (NodeStatusResponse, error) {
+	raw, err := json.Marshal(bodyObj)
+	if err != nil {
+		return NodeStatusResponse{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, nc.httpBaseURL()+path, bytes.NewReader(raw))
+	if err != nil {
+		return NodeStatusResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := nc.httpClient.Do(req)
+	if err != nil {
+		return NodeStatusResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	var decoded NodeStatusResponse
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&decoded)
+	if resp.StatusCode != http.StatusOK {
+		if decoded.Error != "" {
+			return decoded, fmt.Errorf("%s", decoded.Error)
+		}
+		return decoded, fmt.Errorf("relay HTTP %d", resp.StatusCode)
+	}
+	return decoded, nil
+}
+
+func (nc *NodeClient) runTunnelOnce(parentCtx context.Context) error {
+	dialCtx, dialCancel := context.WithTimeout(parentCtx, 15*time.Second)
+	conn, _, err := websocket.Dial(dialCtx, nc.cfg.RelayURL+"/relay/v1/tunnel", &websocket.DialOptions{
+		Subprotocols: []string{TunnelSubprotocol},
+	})
+	dialCancel()
+	if err != nil {
+		return err
+	}
+	defer conn.CloseNow()
+	conn.SetReadLimit(nc.cfg.MaxMessageBytes + 1024)
+
+	// Шаг 1: чтение challenge.
+	rCtx, rCancel := context.WithTimeout(parentCtx, 15*time.Second)
+	mType, rawChal, err := conn.Read(rCtx)
+	rCancel()
+	if err != nil || mType != websocket.MessageText {
+		return fmt.Errorf("read tunnel challenge: %w", err)
+	}
+	var chal TunnelChallengeMsg
+	if err := json.Unmarshal(rawChal, &chal); err != nil || chal.Type != "challenge" {
+		return errors.New("malformed tunnel challenge")
+	}
+	nonceBytes, err := base64.StdEncoding.DecodeString(chal.Nonce)
+	if err != nil {
+		return errors.New("invalid tunnel challenge nonce")
+	}
+
+	authMsg := TunnelAuthMsg{
+		Type:            "auth",
+		Version:         1,
+		NodeID:          nc.identity.NodeID,
+		PublicKeyBase64: nc.identity.PubKeyBase64(),
+		Nonce:           chal.Nonce,
+		SignatureBase64: base64.StdEncoding.EncodeToString(nc.identity.Sign(SignTunnelAuthPayload(nonceBytes, nc.identity.NodeID))),
+	}
+	authBytes, _ := json.Marshal(authMsg)
+	wCtx, wCancel := context.WithTimeout(parentCtx, 10*time.Second)
+	err = conn.Write(wCtx, websocket.MessageText, authBytes)
+	wCancel()
+	if err != nil {
+		return fmt.Errorf("write tunnel auth: %w", err)
+	}
+
+	rCtx, rCancel = context.WithTimeout(parentCtx, 15*time.Second)
+	mType, rawReady, err := conn.Read(rCtx)
+	rCancel()
+	if err != nil || mType != websocket.MessageText {
+		return fmt.Errorf("read tunnel ready: %w", err)
+	}
+	var ready TunnelReadyMsg
+	if err := json.Unmarshal(rawReady, &ready); err != nil {
+		return errors.New("malformed tunnel ready")
+	}
+	if ready.Type == "error" {
+		return fmt.Errorf("relay rejected tunnel: %s", ready.Error)
+	}
+	if ready.Type != "ready" {
+		return fmt.Errorf("unexpected tunnel handshake response: %q", ready.Type)
+	}
+
+	nc.applyStatusResponse(NodeStatusResponse{
+		NodeID:     nc.identity.NodeID,
+		Status:     StatusApproved,
+		Code:       ready.Code,
+		MaxClients: ready.MaxClients,
+		Approved:   &config.NodeRegistration{NodeName: ready.NodeName},
+	}, "")
+
+	nc.log.Info("connected to Graffiti relay tunnel",
+		"node_id", nc.identity.NodeID,
+		"code", ready.Code,
+		"name", ready.NodeName,
+		"max_clients", ready.MaxClients,
+	)
+
+	sendCh := make(chan []byte, tunnelSendQueueSize)
+	ctx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
+
+	nc.mu.Lock()
+	nc.tunnelOnline = true
+	nc.activeTunnel = conn
+	nc.sendCh = sendCh
+	nc.mu.Unlock()
+
+	defer func() {
+		nc.mu.Lock()
+		nc.tunnelOnline = false
+		nc.activeTunnel = nil
+		nc.sendCh = nil
+		active := make([]*VirtualStream, 0, len(nc.streams))
+		for _, vs := range nc.streams {
+			active = append(active, vs)
+		}
+		nc.streams = make(map[uint64]*VirtualStream)
+		nc.mu.Unlock()
+		for _, vs := range active {
+			vs.closeLocalOnly(uint16(websocket.StatusGoingAway), "tunnel closed")
+		}
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		nc.tunnelWriteLoop(ctx, cancel, conn, sendCh)
+	}()
+	go func() {
+		defer wg.Done()
+		nc.tunnelPingLoop(ctx, cancel, sendCh)
+	}()
+
+	readErr := nc.tunnelReadLoop(ctx, conn)
+	cancel()
+	wg.Wait()
+	return readErr
+}
+
+func (nc *NodeClient) tunnelWriteLoop(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn, sendCh <-chan []byte) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case frame := <-sendCh:
+			wCtx, wCancel := context.WithTimeout(ctx, defaultRelayWriteTimeout)
+			err := conn.Write(wCtx, websocket.MessageBinary, frame)
+			wCancel()
+			if err != nil {
+				cancel()
+				return
+			}
+		}
+	}
+}
+
+func (nc *NodeClient) tunnelPingLoop(ctx context.Context, cancel context.CancelFunc, sendCh chan<- []byte) {
+	ticker := time.NewTicker(tunnelPingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			select {
+			case sendCh <- EncodeTunnelFrame(0, TunnelKindPing, nil):
+			case <-ctx.Done():
+				return
+			default:
+				cancel()
+				return
+			}
+		}
+	}
+}
+
+func (nc *NodeClient) tunnelReadLoop(ctx context.Context, conn *websocket.Conn) error {
+	for {
+		rCtx, rCancel := context.WithTimeout(ctx, tunnelReadTimeout)
+		mType, data, err := conn.Read(rCtx)
+		rCancel()
+		if err != nil {
+			return err
+		}
+		if mType != websocket.MessageBinary {
+			return errors.New("unexpected non-binary tunnel frame")
+		}
+		frame, err := DecodeTunnelFrame(data)
+		if err != nil {
+			return err
+		}
+
+		switch frame.Kind {
+		case TunnelKindPing:
+			nc.enqueueTunnel(EncodeTunnelFrame(0, TunnelKindPong, frame.Payload))
+		case TunnelKindPong:
+		case TunnelKindMeta:
+			maxClients, nodeName, err := DecodeMetaUpdate(frame.Payload)
+			if err == nil {
+				nc.applyStatusResponse(NodeStatusResponse{
+					NodeID:     nc.identity.NodeID,
+					Status:     StatusApproved,
+					Code:       nc.SnapshotMeta().Code,
+					MaxClients: maxClients,
+					Approved:   &config.NodeRegistration{NodeName: nodeName},
+				}, "")
+				nc.log.Info("updated approved node metadata from relay", "name", nodeName, "max_clients", maxClients)
+			}
+		case TunnelKindOpen:
+			clientAddr, err := DecodeOpenStream(frame.Payload)
+			if err != nil {
+				nc.enqueueTunnel(EncodeCloseStream(frame.StreamID, uint16(websocket.StatusProtocolError), "malformed open"))
+				continue
+			}
+			vs := &VirtualStream{
+				StreamID:   frame.StreamID,
+				ClientAddr: clientAddr,
+				client:     nc,
+				recvCh:     make(chan []byte, 64),
+				closedCh:   make(chan struct{}),
+			}
+			nc.mu.Lock()
+			nc.streams[frame.StreamID] = vs
+			nc.mu.Unlock()
+			if nc.onStream != nil {
+				go nc.onStream(ctx, vs)
+			}
+		case TunnelKindData:
+			nc.mu.RLock()
+			vs := nc.streams[frame.StreamID]
+			nc.mu.RUnlock()
+			if vs != nil {
+				vs.deliverData(frame.Payload)
+			} else if frame.StreamID != 0 {
+				nc.enqueueTunnel(EncodeCloseStream(frame.StreamID, uint16(websocket.StatusGoingAway), "unknown stream"))
+			}
+		case TunnelKindClose:
+			code, reason, err := DecodeCloseStream(frame.Payload)
+			if err != nil {
+				code = uint16(websocket.StatusGoingAway)
+				reason = ""
+			}
+			vs := nc.detachStream(frame.StreamID)
+			if vs != nil {
+				vs.closeLocalOnly(code, reason)
+			}
+		}
+	}
+}
+
+func (nc *NodeClient) detachStream(streamID uint64) *VirtualStream {
+	nc.mu.Lock()
+	vs := nc.streams[streamID]
+	delete(nc.streams, streamID)
+	nc.mu.Unlock()
+	return vs
+}
+
+func (nc *NodeClient) enqueueTunnel(frame []byte) bool {
+	nc.mu.RLock()
+	ch := nc.sendCh
+	online := nc.tunnelOnline
+	nc.mu.RUnlock()
+	if !online || ch == nil {
+		return false
+	}
+	select {
+	case ch <- frame:
+		return true
+	default:
+		return false
+	}
+}
+
+func approvedNameOr(resp NodeStatusResponse, fallback string) string {
+	if resp.Approved != nil && resp.Approved.NodeName != "" {
+		return resp.Approved.NodeName
+	}
+	return fallback
+}
+
+func nonEmpty(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func minDuration(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxDuration(a, b time.Duration) time.Duration {
+	if a > b {
+		return a
+	}
+	return b
+}

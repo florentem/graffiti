@@ -5,19 +5,26 @@ import (
 	"crypto/tls"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
+	"strings"
 	"syscall"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"graffiti-server/internal/auth"
 	"graffiti-server/internal/config"
 	"graffiti-server/internal/console"
+	"graffiti-server/internal/e2e"
 	"graffiti-server/internal/logging"
 	"graffiti-server/internal/mirrors"
 	"graffiti-server/internal/mojang"
+	"graffiti-server/internal/relay"
 	"graffiti-server/internal/storage"
 	"graffiti-server/internal/ws"
 )
@@ -29,6 +36,8 @@ func main() {
 			os.Exit(runCtl(os.Args[2:]))
 		case "healthcheck":
 			os.Exit(runHealthcheck(os.Args[2:]))
+		case "resubmit":
+			os.Exit(runResubmit(os.Args[2:]))
 		case "serve":
 			os.Exit(runServer(os.Args[2:]))
 		}
@@ -62,6 +71,48 @@ func runCtl(args []string) int {
 	if out != "" {
 		fmt.Println(out)
 	}
+	return 0
+}
+
+func runResubmit(args []string) int {
+	fs := flag.NewFlagSet("resubmit", flag.ContinueOnError)
+	configPath := fs.String("config", "", "path to config.json")
+	socketPath := fs.String("socket", "", "path to control Unix socket")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	cfg, err := config.LoadOrCreate(*configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to load config: %v\n", err)
+		return 1
+	}
+	sock := *socketPath
+	if sock == "" {
+		sock = cfg.ControlSocketPath
+	}
+	if out, err := console.SendControlCommand(sock, []string{"relay", "resubmit"}); err == nil {
+		if out != "" {
+			fmt.Println(out)
+		}
+		return 0
+	}
+
+	identity, err := e2e.LoadOrCreateIdentity(cfg.NodeKeyPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to load node identity: %v\n", err)
+		return 1
+	}
+	log := logging.NewLogger(cfg.LogLevel)
+	nc := relay.NewNodeClient(cfg, *configPath, identity, log, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	out, err := nc.SubmitOrUpdate(ctx, true)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Resubmit failed: %v\n", err)
+		return 1
+	}
+	fmt.Println(out)
 	return 0
 }
 
@@ -109,6 +160,8 @@ func runHealthcheck(args []string) int {
 func runServer(args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	configPath := fs.String("config", "", "path to config.json")
+	modeFlag := fs.String("mode", "", "server mode: node, relay, or standalone")
+	resubmitFlag := fs.Bool("resubmit", false, "submit updated node registration from config.json on startup")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -118,9 +171,19 @@ func runServer(args []string) int {
 		fmt.Fprintf(os.Stderr, "Failed to initialize configuration: %v\n", err)
 		return 1
 	}
+	if trimmed := strings.ToLower(strings.TrimSpace(*modeFlag)); trimmed != "" {
+		switch trimmed {
+		case config.ModeNode, config.ModeRelay, config.ModeStandalone:
+			cfg.Mode = trimmed
+		default:
+			fmt.Fprintf(os.Stderr, "Invalid --mode %q (expected node, relay, or standalone)\n", trimmed)
+			return 2
+		}
+	}
 
 	log := logging.NewLogger(cfg.LogLevel)
 	log.Info("starting graffiti-server",
+		"mode", cfg.Mode,
 		"listen", cfg.ListenAddr,
 		"data_dir", cfg.DataDir,
 		"log_level", cfg.LogLevel,
@@ -129,6 +192,49 @@ func runServer(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
+	if cfg.Mode == config.ModeRelay {
+		return runRelayMode(ctx, stop, cfg, log)
+	}
+	return runNodeOrStandaloneMode(ctx, stop, cfg, *configPath, *resubmitFlag, log)
+}
+
+func runRelayMode(ctx context.Context, stop context.CancelFunc, cfg *config.Config, log *slog.Logger) int {
+	relayStore, err := relay.OpenStore(ctx, cfg.RelayDBPath)
+	if err != nil {
+		log.Error("failed to open relay database", "err", err)
+		return 1
+	}
+
+	relaySrv := relay.NewServer(cfg, log, relayStore)
+	if err := relaySrv.Start(); err != nil {
+		log.Error("failed to start relay server", "err", err)
+		_ = relayStore.Close()
+		return 1
+	}
+
+	exec := console.NewExecutor(nil, nil, nil, nil, nil, nil, stop)
+	exec.SetRelayBackend(relayStore, relaySrv)
+
+	return serveConsoleAndWait(ctx, cfg, exec, log, func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if err := relaySrv.Shutdown(shutdownCtx); err != nil {
+			log.Warn("error shutting down relay server", "err", err)
+		}
+		cancel()
+		if err := relayStore.Close(); err != nil {
+			log.Error("error closing relay database", "err", err)
+		}
+	})
+}
+
+func runNodeOrStandaloneMode(
+	ctx context.Context,
+	stop context.CancelFunc,
+	cfg *config.Config,
+	configPath string,
+	resubmitOnStart bool,
+	log *slog.Logger,
+) int {
 	store, err := storage.Open(ctx, cfg.DBPath)
 	if err != nil {
 		log.Error("failed to open database", "err", err)
@@ -156,6 +262,14 @@ func runServer(args []string) int {
 		return 1
 	}
 
+	identity, err := e2e.LoadOrCreateIdentity(cfg.NodeKeyPath)
+	if err != nil {
+		log.Error("failed to load node identity", "err", err)
+		_ = store.Close()
+		return 1
+	}
+	log.Info("node E2E identity ready", "node_id", identity.NodeID)
+
 	sessions := auth.NewSessionStore(
 		time.Duration(cfg.SessionTTLSeconds)*time.Second,
 		time.Duration(cfg.SessionMaxAgeSeconds)*time.Second,
@@ -167,21 +281,95 @@ func runServer(args []string) int {
 	)
 
 	hub := ws.NewHub(cfg, log, store, whitelist, admins, sessions, mirrorsStore, mojangClient)
+	hub.SetIdentity(identity)
+	hubStarted := true
 	if err := hub.Start(); err != nil {
-		log.Error("failed to start WebSocket server", "err", err)
-		_ = store.Close()
-		return 1
+		if cfg.Mode == config.ModeNode {
+			hubStarted = false
+			log.Warn("local HTTP healthcheck port unavailable; continuing without local HTTP listener in node mode",
+				"addr", cfg.ListenAddr, "err", err)
+		} else {
+			log.Error("failed to start HTTP/WebSocket server", "err", err)
+			_ = store.Close()
+			return 1
+		}
 	}
 
 	exec := console.NewExecutor(whitelist, admins, mirrorsStore, store, mojangClient, hub, stop)
+
+	if cfg.Mode == config.ModeNode {
+		nc := relay.NewNodeClient(
+			cfg,
+			configPath,
+			identity,
+			log,
+			func(sCtx context.Context, vs *relay.VirtualStream) {
+				hub.ServeStream(sCtx, &virtualStreamConn{vs: vs}, vs.ClientAddr)
+			},
+			func(meta relay.NodeMetadataUpdate) {
+				hub.SetNodeMetadata(meta.Code, meta.NodeName, meta.MaxClients)
+			},
+		)
+		initMeta := nc.SnapshotMeta()
+		hub.SetNodeMetadata(initMeta.Code, initMeta.NodeName, initMeta.MaxClients)
+		exec.SetNodeClient(nc)
+
+		if resubmitOnStart {
+			rCtx, rCancel := context.WithTimeout(ctx, 20*time.Second)
+			msg, rErr := nc.SubmitOrUpdate(rCtx, true)
+			rCancel()
+			if rErr != nil {
+				log.Warn("startup --resubmit failed", "err", rErr)
+			} else {
+				log.Info("startup --resubmit result", "message", msg)
+			}
+		}
+		go nc.Run(ctx)
+	}
+
+	return serveConsoleAndWait(ctx, cfg, exec, log, func() {
+		if hubStarted {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			if err := hub.Shutdown(shutdownCtx); err != nil {
+				log.Warn("error shutting down WebSocket server", "err", err)
+			}
+			cancel()
+		}
+		if err := store.Close(); err != nil {
+			log.Error("error closing database", "err", err)
+		}
+	})
+}
+
+func serveConsoleAndWait(
+	ctx context.Context,
+	cfg *config.Config,
+	exec *console.Executor,
+	log *slog.Logger,
+	cleanup func(),
+) int {
 	ctlSrv, err := console.StartControlServer(ctx, cfg.ControlSocketPath, exec, log)
 	if err != nil {
-		log.Error("failed to start control socket", "err", err)
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = hub.Shutdown(shutdownCtx)
-		cancel()
-		_ = store.Close()
-		return 1
+		if runtime.GOOS == "windows" {
+			log.Warn("Unix control socket unavailable on Windows; use terminal stdin or RCON instead", "err", err)
+		} else {
+			log.Error("failed to start control socket", "err", err)
+			cleanup()
+			return 1
+		}
+	}
+
+	var rconSrv *console.RconServer
+	if cfg.RconEnabled {
+		rconSrv, err = console.StartRconServer(ctx, cfg.RconListenAddr, cfg.RconPassword, exec, log)
+		if err != nil {
+			log.Error("failed to start RCON server", "err", err)
+			if ctlSrv != nil {
+				ctlSrv.Close()
+			}
+			cleanup()
+			return 1
+		}
 	}
 
 	console.StartStdin(ctx, exec, log)
@@ -189,19 +377,29 @@ func runServer(args []string) int {
 	<-ctx.Done()
 	log.Info("shutdown signal received, flushing data and closing connections...")
 
-	ctlSrv.Close()
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	if err := hub.Shutdown(shutdownCtx); err != nil {
-		log.Warn("error shutting down WebSocket server", "err", err)
+	if rconSrv != nil {
+		rconSrv.Close()
 	}
-	cancel()
-
-	if err := store.Close(); err != nil {
-		log.Error("error closing database", "err", err)
-		return 1
+	if ctlSrv != nil {
+		ctlSrv.Close()
 	}
-
+	cleanup()
 	log.Info("server stopped cleanly")
 	return 0
+}
+
+type virtualStreamConn struct {
+	vs *relay.VirtualStream
+}
+
+func (a *virtualStreamConn) ReadFrame(ctx context.Context) ([]byte, error) {
+	return a.vs.ReadFrame(ctx)
+}
+
+func (a *virtualStreamConn) WriteFrame(ctx context.Context, data []byte) error {
+	return a.vs.WriteFrame(ctx, data)
+}
+
+func (a *virtualStreamConn) Close(code websocket.StatusCode, reason string) error {
+	return a.vs.Close(uint16(code), reason)
 }

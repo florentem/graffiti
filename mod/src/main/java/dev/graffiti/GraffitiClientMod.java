@@ -48,7 +48,8 @@ public class GraffitiClientMod implements ClientModInitializer {
         new SelectionRenderer(selectionController).registerEvents();
         GraffitiCommands.register(config, worldContextManager, selectionController);
 
-        LOGGER.info("Graffiti client mod v{} initialized (serverUrl={})", modVersion, config.getServerUrl());
+        LOGGER.info("Graffiti client mod v{} initialized (relayUrl={}, boundServers={})",
+                modVersion, config.getRelayUrl(), config.getServerCodes().size());
     }
 
     public static GraffitiConfig getConfig() {

@@ -1,0 +1,144 @@
+package e2e
+
+import (
+	"bytes"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestIdentityPersistenceAndSignature(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "node.key")
+
+	id1, err := LoadOrCreateIdentity(keyPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity create: %v", err)
+	}
+	if len(id1.NodeID) != NodeIDHexLen {
+		t.Fatalf("unexpected node_id length: %d", len(id1.NodeID))
+	}
+
+	id2, err := LoadOrCreateIdentity(keyPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity reload: %v", err)
+	}
+	if id1.NodeID != id2.NodeID || !bytes.Equal(id1.PubKey, id2.PubKey) {
+		t.Fatalf("reloaded identity differs from created")
+	}
+
+	sig := id1.Sign([]byte("hello relay"))
+	if !VerifySignature(id2.PubKey, []byte("hello relay"), sig) {
+		t.Fatal("expected valid Ed25519 signature")
+	}
+	if VerifySignature(id2.PubKey, []byte("tampered"), sig) {
+		t.Fatal("expected invalid Ed25519 signature on tampered payload")
+	}
+}
+
+func TestRoomCodeAndClientIPHashing(t *testing.T) {
+	for i := 0; i < 64; i++ {
+		code, err := GenerateRoomCode()
+		if err != nil {
+			t.Fatalf("GenerateRoomCode: %v", err)
+		}
+		if len(code) != RoomCodeLength {
+			t.Fatalf("unexpected code len: %q", code)
+		}
+		norm, err := NormalizeRoomCode(strings.ToLower(code))
+		if err != nil || norm != code {
+			t.Fatalf("NormalizeRoomCode(%q) = %q, %v", code, norm, err)
+		}
+		for _, ch := range code {
+			if ch == '0' || ch == 'O' || ch == '1' || ch == 'I' || ch == 'L' {
+				t.Fatalf("ambiguous char %q in room code %q", ch, code)
+			}
+		}
+	}
+	if _, err := NormalizeRoomCode("AB0DEF"); err == nil {
+		t.Fatal("expected 0 to be rejected")
+	}
+	if _, err := NormalizeRoomCode("SHORT"); err == nil {
+		t.Fatal("expected short code to be rejected")
+	}
+
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	h1 := HashClientIP(secret, "nodeA", "198.51.100.12")
+	h2 := HashClientIP(secret, "nodeA", "::ffff:198.51.100.12")
+	if h1 != h2 {
+		t.Fatalf("expected IPv4 and IPv4-mapped IPv6 to hash identically: %s vs %s", h1, h2)
+	}
+	if h1 == HashClientIP(secret, "nodeB", "198.51.100.12") {
+		t.Fatal("expected distinct per-node hashes for unlinkability")
+	}
+	v6a := HashClientIP(secret, "nodeA", "2001:db8:1234:5678::1")
+	v6b := HashClientIP(secret, "nodeA", "2001:db8:1234:5678:abcd::99")
+	if v6a != v6b {
+		t.Fatalf("expected same IPv6 /64 prefix to share rate-limit hash: %s vs %s", v6a, v6b)
+	}
+}
+
+func TestE2ESessionEncryptDecryptAndRejectTamper(t *testing.T) {
+	id, err := GenerateEphemeralIdentity()
+	if err != nil {
+		t.Fatalf("GenerateEphemeralIdentity: %v", err)
+	}
+
+	ci, err := NewClientInitiator("K7M4P2")
+	if err != nil {
+		t.Fatalf("NewClientInitiator: %v", err)
+	}
+
+	srvSess, srvEcdhPub, srvRnd, sig, err := AcceptHandshake(id, ci.ClientEcdhPub, ci.ClientRandom, "K7M4P2")
+	if err != nil {
+		t.Fatalf("AcceptHandshake: %v", err)
+	}
+
+	cliSess, err := ci.Complete(id.PubKey, srvEcdhPub, srvRnd, sig)
+	if err != nil {
+		t.Fatalf("ClientInitiator.Complete: %v", err)
+	}
+
+	// Wrong room code must fail signature verification cleanly.
+	ciWrong, _ := NewClientInitiator("XXXXXX")
+	if _, err := ciWrong.Complete(id.PubKey, srvEcdhPub, srvRnd, sig); err == nil {
+		t.Fatal("expected signature verification failure on wrong client transcript")
+	}
+
+	// Client -> Server encrypted exchange
+	seq1, ct1, err := cliSess.Seal([]byte("hello world"))
+	if err != nil || seq1 != 1 {
+		t.Fatalf("cliSess.Seal: seq=%d err=%v", seq1, err)
+	}
+	pt1, err := srvSess.Open(seq1, ct1)
+	if err != nil || string(pt1) != "hello world" {
+		t.Fatalf("srvSess.Open: pt=%q err=%v", pt1, err)
+	}
+
+	// Replay of seq1 must fail
+	if _, err := srvSess.Open(seq1, ct1); err == nil {
+		t.Fatal("expected replay detection")
+	}
+
+	// Server -> Client encrypted exchange
+	seq2, ct2, err := srvSess.Seal([]byte("challenge"))
+	if err != nil || seq2 != 1 {
+		t.Fatalf("srvSess.Seal: seq=%d err=%v", seq2, err)
+	}
+	// Bit-flip tamper must fail GCM tag
+	tampered := append([]byte(nil), ct2...)
+	tampered[0] ^= 0xff
+	if _, err := cliSess.Open(seq2, tampered); err == nil {
+		t.Fatal("expected GCM auth tag failure")
+	}
+	// Unmodified frame still opens at expected seq2
+	pt2, err := cliSess.Open(seq2, ct2)
+	if err != nil || string(pt2) != "challenge" {
+		t.Fatalf("cliSess.Open: pt=%q err=%v", pt2, err)
+	}
+
+	// Sanity check HKDF testability: zeroed EC scalar fails
+	if _, err := newSessionFromSharedSecret(true, make([]byte, 32), id.PubKey, ci.ClientEcdhPub, ci.ClientRandom, srvEcdhPub, srvRnd, ""); err == nil {
+		t.Fatal("expected all-zero shared secret rejection")
+	}
+}

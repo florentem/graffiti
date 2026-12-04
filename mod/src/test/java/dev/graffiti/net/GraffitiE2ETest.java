@@ -1,0 +1,133 @@
+package dev.graffiti.net;
+
+import org.junit.jupiter.api.Test;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyAgreement;
+import javax.crypto.Mac;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
+import java.security.PublicKey;
+import java.security.SecureRandom;
+import java.security.Signature;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.Arrays;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class GraffitiE2ETest {
+    private static final byte[] X25519_SPKI_PREFIX = {
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00
+    };
+    private static final byte[] ED25519_SPKI_PREFIX = {
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00
+    };
+
+    @Test
+    void roomCodeValidationRejectsAmbiguousCharsAndWrongLength() {
+        assertEquals("K7M4P2", GraffitiE2E.normalizeRoomCode(" k7m4p2 "));
+        assertThrows(IllegalArgumentException.class, () -> GraffitiE2E.normalizeRoomCode("AB0DEF"));
+        assertThrows(IllegalArgumentException.class, () -> GraffitiE2E.normalizeRoomCode("ABODEF"));
+        assertThrows(IllegalArgumentException.class, () -> GraffitiE2E.normalizeRoomCode("AB1DEF"));
+        assertThrows(IllegalArgumentException.class, () -> GraffitiE2E.normalizeRoomCode("ABIDEF"));
+        assertThrows(IllegalArgumentException.class, () -> GraffitiE2E.normalizeRoomCode("ABLDEF"));
+        assertThrows(IllegalArgumentException.class, () -> GraffitiE2E.normalizeRoomCode("SHORT"));
+        assertFalse(GraffitiE2E.isValidRoomCode("TOO_LONG"));
+    }
+
+    @Test
+    void e2eHandshakeEncryptDecryptAndReplayTamperGuards() throws Exception {
+        KeyPair nodeIdKp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        byte[] nodePubSpki = nodeIdKp.getPublic().getEncoded();
+        byte[] nodePubRaw = Arrays.copyOfRange(nodePubSpki, ED25519_SPKI_PREFIX.length, nodePubSpki.length);
+
+        GraffitiE2E.ClientInitiator ci = GraffitiE2E.newInitiator("K7M4P2");
+
+        KeyPair srvEcdhKp = KeyPairGenerator.getInstance("X25519").generateKeyPair();
+        byte[] srvPubSpki = srvEcdhKp.getPublic().getEncoded();
+        byte[] srvEcdhRaw = Arrays.copyOfRange(srvPubSpki, X25519_SPKI_PREFIX.length, srvPubSpki.length);
+        byte[] srvRnd = new byte[16];
+        new SecureRandom().nextBytes(srvRnd);
+
+        byte[] transcript = GraffitiE2E.handshakeTranscript(
+                nodePubRaw, ci.clientEcdhPub(), ci.clientRandom(), srvEcdhRaw, srvRnd, "K7M4P2");
+        Signature signer = Signature.getInstance("Ed25519");
+        signer.initSign(nodeIdKp.getPrivate());
+        signer.update(transcript);
+        byte[] sig = signer.sign();
+
+        GraffitiE2E.Session cliSess = ci.complete(nodePubRaw, srvEcdhRaw, srvRnd, sig);
+        assertEquals(24, cliSess.nodeId().length());
+
+        // Derive matching server keys independently using JDK JCA.
+        byte[] cSpki = new byte[X25519_SPKI_PREFIX.length + 32];
+        System.arraycopy(X25519_SPKI_PREFIX, 0, cSpki, 0, X25519_SPKI_PREFIX.length);
+        System.arraycopy(ci.clientEcdhPub(), 0, cSpki, X25519_SPKI_PREFIX.length, 32);
+        PublicKey cXKey = KeyFactory.getInstance("X25519").generatePublic(new X509EncodedKeySpec(cSpki));
+        KeyAgreement ka = KeyAgreement.getInstance("XDH");
+        ka.init(srvEcdhKp.getPrivate());
+        ka.doPhase(cXKey, true);
+        byte[] shared = ka.generateSecret();
+
+        MessageDigest sha = MessageDigest.getInstance("SHA-256");
+        sha.update(ci.clientRandom());
+        sha.update(srvRnd);
+        byte[] salt = sha.digest();
+        byte[] codeBytes = "K7M4P2".getBytes(StandardCharsets.UTF_8);
+        byte[] domain = "graffiti-e2e-v1-keys\0".getBytes(StandardCharsets.US_ASCII);
+        ByteBuffer infoBuf = ByteBuffer.allocate(domain.length + 32 * 3 + 2 + codeBytes.length);
+        infoBuf.put(domain).put(nodePubRaw).put(ci.clientEcdhPub()).put(srvEcdhRaw)
+                .putShort((short) codeBytes.length).put(codeBytes);
+
+        Mac ext = Mac.getInstance("HmacSHA256");
+        ext.init(new SecretKeySpec(salt, "HmacSHA256"));
+        byte[] prk = ext.doFinal(shared);
+        byte[] okm = new byte[72];
+        byte[] prev = new byte[0];
+        int off = 0;
+        byte ctr = 1;
+        while (off < okm.length) {
+            Mac exp = Mac.getInstance("HmacSHA256");
+            exp.init(new SecretKeySpec(prk, "HmacSHA256"));
+            exp.update(prev);
+            exp.update(infoBuf.array());
+            exp.update(ctr++);
+            prev = exp.doFinal();
+            int n = Math.min(prev.length, okm.length - off);
+            System.arraycopy(prev, 0, okm, off, n);
+            off += n;
+        }
+        SecretKeySpec c2nKey = new SecretKeySpec(okm, 0, 32, "AES");
+        SecretKeySpec n2cKey = new SecretKeySpec(okm, 32, 32, "AES");
+        byte[] c2nIv = Arrays.copyOfRange(okm, 64, 68);
+        byte[] n2cIv = Arrays.copyOfRange(okm, 68, 72);
+
+        // Client seals -> Server decrypts
+        GraffitiE2E.SealedPacket p1 = cliSess.seal("hello e2e".getBytes(StandardCharsets.UTF_8));
+        assertEquals(1L, p1.seq());
+        Cipher dec = Cipher.getInstance("AES/GCM/NoPadding");
+        dec.init(Cipher.DECRYPT_MODE, c2nKey,
+                new GCMParameterSpec(128, ByteBuffer.allocate(12).put(c2nIv).putLong(p1.seq()).array()));
+        dec.updateAAD(ByteBuffer.allocate(9).put((byte) 1).putLong(p1.seq()).array());
+        assertEquals("hello e2e", new String(dec.doFinal(p1.ciphertext()), StandardCharsets.UTF_8));
+
+        // Server seals -> Client decrypts; replay or tamper fails
+        Cipher enc = Cipher.getInstance("AES/GCM/NoPadding");
+        enc.init(Cipher.ENCRYPT_MODE, n2cKey,
+                new GCMParameterSpec(128, ByteBuffer.allocate(12).put(n2cIv).putLong(1L).array()));
+        enc.updateAAD(ByteBuffer.allocate(9).put((byte) 2).putLong(1L).array());
+        byte[] ct = enc.doFinal("node ack".getBytes(StandardCharsets.UTF_8));
+
+        byte[] tampered = Arrays.copyOf(ct, ct.length);
+        tampered[0] ^= (byte) 0xFF;
+        assertThrows(Exception.class, () -> cliSess.open(1L, tampered));
+        assertEquals("node ack", new String(cliSess.open(1L, ct), StandardCharsets.UTF_8));
+        assertThrows(Exception.class, () -> cliSess.open(1L, ct));
+    }
+}

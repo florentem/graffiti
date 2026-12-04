@@ -18,10 +18,15 @@ public final class GraffitiDiagnostics {
     public enum DiagnosisCode {
         ACCESS_OK,
         CONFIG_INVALID,
+        NO_ROOM_CODE,
         SYNC_DISABLED_SINGLEPLAYER,
         SYNC_DISABLED_REALMS,
         SYNC_DISABLED_LAN,
         SYNC_DISABLED_NO_SERVER,
+        UNKNOWN_ROOM_CODE,
+        HOST_OFFLINE,
+        NODE_BUSY,
+        HOST_KEY_MISMATCH,
         NOT_WHITELISTED,
         UNAUTHORIZED,
         BAD_PROTOCOL,
@@ -76,7 +81,10 @@ public final class GraffitiDiagnostics {
 
         String configError = null;
         try {
-            config.parsedServerUri();
+            config.validateConfiguredUris();
+            if (!snap.normalizedAddress().isBlank()) {
+                config.resolveTarget(snap.normalizedAddress());
+            }
         } catch (IllegalArgumentException e) {
             configError = e.getMessage();
         }
@@ -92,6 +100,12 @@ public final class GraffitiDiagnostics {
             hint = Component.translatable("graffiti.cmd.why.hint.config_invalid");
         } else if (!snap.syncEnabled()) {
             switch (snap.syncDisabledKind()) {
+                case NO_ROOM_CODE -> {
+                    code = DiagnosisCode.NO_ROOM_CODE;
+                    reason = Component.translatable("graffiti.cmd.why.reason.no_room_code");
+                    hint = Component.translatable("graffiti.cmd.why.hint.no_room_code", keyLabel);
+                    statusColor = ChatFormatting.YELLOW;
+                }
                 case SINGLEPLAYER -> {
                     code = DiagnosisCode.SYNC_DISABLED_SINGLEPLAYER;
                     reason = Component.translatable("graffiti.cmd.why.reason.singleplayer");
@@ -118,7 +132,25 @@ public final class GraffitiDiagnostics {
             }
         } else if (snap.wsState() != GraffitiWsClient.ConnectionState.AUTHENTICATED) {
             int errCode = snap.lastServerErrorCode();
-            if (errCode == 3) {
+            if (snap.wsFailureKind() == GraffitiWsClient.FailureKind.HOST_KEY_MISMATCH) {
+                code = DiagnosisCode.HOST_KEY_MISMATCH;
+                reason = Component.translatable("graffiti.cmd.why.reason.host_key_mismatch", safe(snap.connectedNodeId(), "-"));
+                hint = Component.translatable("graffiti.cmd.why.hint.host_key_mismatch");
+            } else if (errCode == 12 || snap.wsFailureKind() == GraffitiWsClient.FailureKind.UNKNOWN_ROOM_CODE) {
+                code = DiagnosisCode.UNKNOWN_ROOM_CODE;
+                reason = Component.translatable("graffiti.cmd.why.reason.unknown_room_code", safe(snap.roomCode(), "-"));
+                hint = Component.translatable("graffiti.cmd.why.hint.unknown_room_code");
+            } else if (errCode == 13 || snap.wsFailureKind() == GraffitiWsClient.FailureKind.HOST_OFFLINE) {
+                code = DiagnosisCode.HOST_OFFLINE;
+                reason = Component.translatable("graffiti.cmd.why.reason.host_offline", safe(snap.roomCode(), "-"));
+                hint = Component.translatable("graffiti.cmd.why.hint.host_offline");
+                statusColor = ChatFormatting.YELLOW;
+            } else if (errCode == 14 || snap.wsFailureKind() == GraffitiWsClient.FailureKind.NODE_BUSY) {
+                code = DiagnosisCode.NODE_BUSY;
+                reason = Component.translatable("graffiti.cmd.why.reason.node_busy", safe(snap.roomCode(), "-"));
+                hint = Component.translatable("graffiti.cmd.why.hint.node_busy");
+                statusColor = ChatFormatting.YELLOW;
+            } else if (errCode == 3) {
                 code = DiagnosisCode.NOT_WHITELISTED;
                 reason = Component.translatable("graffiti.cmd.why.reason.not_whitelisted");
                 hint = Component.translatable("graffiti.cmd.why.hint.not_whitelisted",
@@ -160,7 +192,8 @@ public final class GraffitiDiagnostics {
                 code = DiagnosisCode.WS_CONNECT_FAILED;
                 reason = Component.translatable("graffiti.cmd.why.reason.ws_connect_failed",
                         safe(snap.wsStatusMessage(), "-"));
-                hint = Component.translatable("graffiti.cmd.why.hint.ws_connect_failed", config.getServerUrl());
+                hint = Component.translatable("graffiti.cmd.why.hint.ws_connect_failed",
+                        snap.roomCode().isBlank() ? config.getServerUrl() : config.getRelayUrl());
             } else {
                 code = DiagnosisCode.WS_DISCONNECTED;
                 reason = Component.translatable("graffiti.cmd.why.reason.ws_disconnected",
@@ -222,8 +255,13 @@ public final class GraffitiDiagnostics {
 
         // Connection line
         MutableComponent wsStateText = wsStateLabel(snap.wsState()).withStyle(wsStateColor(snap.wsState()));
+        String targetSummary = snap.roomCode().isBlank()
+                ? config.getServerUrl()
+                : (snap.connectedNodeName().isBlank()
+                ? "[" + snap.roomCode() + "] " + config.getRelayUrl()
+                : snap.connectedNodeName() + " [" + snap.roomCode() + "]");
         MutableComponent connLine = Component.translatable("graffiti.cmd.why.diag.conn",
-                        Component.literal(config.getServerUrl()).withStyle(ChatFormatting.WHITE),
+                        Component.literal(targetSummary).withStyle(ChatFormatting.WHITE),
                         wsStateText,
                         Component.literal(safe(snap.wsStatusMessage(), "-")).withStyle(ChatFormatting.GRAY))
                 .withStyle(ChatFormatting.GRAY);

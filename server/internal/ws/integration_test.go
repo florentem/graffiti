@@ -19,6 +19,7 @@ import (
 	"graffiti-server/internal/auth"
 	"graffiti-server/internal/config"
 	"graffiti-server/internal/console"
+	"graffiti-server/internal/e2e"
 	"graffiti-server/internal/logging"
 	"graffiti-server/internal/mirrors"
 	"graffiti-server/internal/mojang"
@@ -112,25 +113,91 @@ func makeZlibLayer() []byte {
 	return b.Bytes()
 }
 
-func readFrame(t *testing.T, ctx context.Context, conn *websocket.Conn) protocol.Frame {
+type e2eTestConn struct {
+	raw  *websocket.Conn
+	sess *e2e.Session
+}
+
+func (c *e2eTestConn) Write(ctx context.Context, msgType websocket.MessageType, plainFrame []byte) error {
+	seq, ct, err := c.sess.Seal(plainFrame)
+	if err != nil {
+		return err
+	}
+	return c.raw.Write(ctx, msgType, protocol.EncodeEncrypted(0, seq, ct))
+}
+
+func (c *e2eTestConn) CloseNow() error {
+	return c.raw.CloseNow()
+}
+
+func dialE2E(t *testing.T, ctx context.Context, wsURL, roomCode string) *e2eTestConn {
 	t.Helper()
-	_, data, err := conn.Read(ctx)
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{"graffiti.v1"}})
+	if err != nil {
+		t.Fatalf("Dial %s: %v", wsURL, err)
+	}
+	ci, err := e2e.NewClientInitiator(roomCode)
+	if err != nil {
+		t.Fatalf("NewClientInitiator: %v", err)
+	}
+	initPayload := encodeTestPayload(func(b *bytes.Buffer) {
+		b.Write(ci.ClientEcdhPub)
+		b.Write(ci.ClientRandom)
+		writeStr(b, roomCode)
+	})
+	if err := conn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgE2EInit, 1, initPayload)); err != nil {
+		t.Fatalf("send E2EInit: %v", err)
+	}
+	_, rawResp, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read E2EResponse: %v", err)
+	}
+	rf, err := protocol.DecodeFrame(rawResp)
+	if err != nil || rf.Type != protocol.MsgE2EResponse || len(rf.Payload) != 32+32+16+64 {
+		t.Fatalf("expected MsgE2EResponse, got %+v err=%v", rf, err)
+	}
+	nodePub := rf.Payload[0:32]
+	srvEcdh := rf.Payload[32:64]
+	srvRnd := rf.Payload[64:80]
+	sig := rf.Payload[80:144]
+	sess, err := ci.Complete(nodePub, srvEcdh, srvRnd, sig)
+	if err != nil {
+		t.Fatalf("ci.Complete: %v", err)
+	}
+	return &e2eTestConn{raw: conn, sess: sess}
+}
+
+func readFrame(t *testing.T, ctx context.Context, conn *e2eTestConn) protocol.Frame {
+	t.Helper()
+	_, data, err := conn.raw.Read(ctx)
 	if err != nil {
 		t.Fatalf("conn.Read: %v", err)
 	}
-	f, err := protocol.DecodeFrame(data)
+	outer, err := protocol.DecodeFrame(data)
 	if err != nil {
-		t.Fatalf("DecodeFrame: %v", err)
+		t.Fatalf("DecodeFrame outer: %v", err)
+	}
+	if outer.Type != protocol.MsgEncrypted {
+		t.Fatalf("expected MsgEncrypted, got type %d", outer.Type)
+	}
+	enc, err := protocol.DecodeEncrypted(outer.Payload)
+	if err != nil {
+		t.Fatalf("DecodeEncrypted: %v", err)
+	}
+	plain, err := conn.sess.Open(enc.Seq, enc.Ciphertext)
+	if err != nil {
+		t.Fatalf("sess.Open: %v", err)
+	}
+	f, err := protocol.DecodeFrame(plain)
+	if err != nil {
+		t.Fatalf("DecodeFrame inner: %v", err)
 	}
 	return f
 }
 
-func authPlayer(t *testing.T, ctx context.Context, wsURL string, mj *mockMojang, username string) (*websocket.Conn, [16]byte, string, bool) {
+func authPlayer(t *testing.T, ctx context.Context, wsURL string, mj *mockMojang, username string) (*e2eTestConn, [16]byte, string, bool) {
 	t.Helper()
-	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{"graffiti.v1"}})
-	if err != nil {
-		t.Fatalf("Dial %s: %v", username, err)
-	}
+	conn := dialE2E(t, ctx, wsURL, "")
 
 	helloPayload := encodeTestPayload(func(b *bytes.Buffer) { writeStr(b, "0.1.0-test") })
 	if err := conn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgHello, 1, helloPayload)); err != nil {
@@ -181,6 +248,7 @@ func TestEndToEndAuthContextSyncAndRevoke(t *testing.T) {
 
 	dir := t.TempDir()
 	cfg := config.Default()
+	cfg.Mode = config.ModeStandalone
 	cfg.DataDir = dir
 	cfg.DBPath = filepath.Join(dir, "graffiti.db")
 	cfg.WhitelistPath = filepath.Join(dir, "whitelist.json")
@@ -254,10 +322,7 @@ func TestEndToEndAuthContextSyncAndRevoke(t *testing.T) {
 	wsURL := "ws://127.0.0.1:18923/ws"
 
 	// 1. Пират / игрок не из whitelist не проходит.
-	pirateConn, _, err := websocket.Dial(ctx, wsURL, nil)
-	if err != nil {
-		t.Fatalf("dial pirate: %v", err)
-	}
+	pirateConn := dialE2E(t, ctx, wsURL, "")
 	_ = pirateConn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgHello, 1,
 		encodeTestPayload(func(b *bytes.Buffer) { writeStr(b, "0.1.0") })))
 	pCh := readFrame(t, ctx, pirateConn)
@@ -293,10 +358,7 @@ func TestEndToEndAuthContextSyncAndRevoke(t *testing.T) {
 	_ = pirateAdminConn.CloseNow()
 
 	// Проверка реконнекта по токену сессии (для Alex).
-	reconn, _, err := websocket.Dial(ctx, wsURL, nil)
-	if err != nil {
-		t.Fatalf("reconn dial: %v", err)
-	}
+	reconn := dialE2E(t, ctx, wsURL, "")
 	_ = reconn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgHello, 1,
 		encodeTestPayload(func(b *bytes.Buffer) { writeStr(b, "0.1.0") })))
 	_ = readFrame(t, ctx, reconn)
@@ -319,7 +381,7 @@ func TestEndToEndAuthContextSyncAndRevoke(t *testing.T) {
 	}
 
 	// Оба ставят WorldContext (Play.Pepeland.NET. нормализуется в play.pepeland.net:25565).
-	sendWorldCtx := func(conn *websocket.Conn, addr, dim string, seed int64) int64 {
+	sendWorldCtx := func(conn *e2eTestConn, addr, dim string, seed int64) int64 {
 		p := encodeTestPayload(func(b *bytes.Buffer) {
 			writeStr(b, addr)
 			writeStr(b, dim)

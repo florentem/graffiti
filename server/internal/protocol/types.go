@@ -4,7 +4,7 @@ import "graffiti-server/internal/storage"
 
 const (
 	// ProtocolVersion — текущая версия бинарного протокола клиент <-> сервер.
-	ProtocolVersion uint16 = 3
+	ProtocolVersion uint16 = 4
 
 	// HeaderSize — размер фиксированного заголовка фрейма (version u16 + type u8 + flags u8 + reqID u32).
 	HeaderSize = 8
@@ -41,7 +41,11 @@ const (
 	// MsgRestore/MsgRestoreAck: журнал удалений и восстановление (тоже без смены версии заголовка).
 	MsgRestore    uint8 = 25
 	MsgRestoreAck uint8 = 26
-	MsgError      uint8 = 255
+	// MsgE2EInit/MsgE2EResponse/MsgEncrypted: сквозное шифрование Клиент <-> Узел (E2E).
+	MsgE2EInit     uint8 = 27
+	MsgE2EResponse uint8 = 28
+	MsgEncrypted   uint8 = 29
+	MsgError       uint8 = 255
 )
 
 // Режимы аутентификации в MsgAuth.
@@ -60,9 +64,12 @@ const (
 	ErrRateLimited    uint16 = 6
 	ErrLimitExceeded  uint16 = 7
 	ErrInvalidPayload uint16 = 8
-	ErrInternal       uint16 = 9
-	ErrForbidden      uint16 = 10
-	ErrNotFound       uint16 = 11
+	ErrInternal        uint16 = 9
+	ErrForbidden       uint16 = 10
+	ErrNotFound        uint16 = 11
+	ErrUnknownRoomCode uint16 = 12
+	ErrHostOffline     uint16 = 13
+	ErrNodeBusy        uint16 = 14
 )
 
 // Frame представляет разобранный фрейм бинарного протокола.
@@ -83,6 +90,28 @@ type HelloMsg struct {
 type AuthChallengeMsg struct {
 	ServerID           string
 	ChallengeExpiresAt int64
+	NodeName           string
+}
+
+// E2EInitMsg запускает X25519 + Ed25519 рукопожатие Клиент <-> Узел.
+type E2EInitMsg struct {
+	ClientEcdhPub [32]byte
+	ClientRandom  [16]byte
+	RoomCode      string
+}
+
+// E2EResponseMsg завершает E2E-рукопожатие подписанным ответом узла.
+type E2EResponseMsg struct {
+	NodePubKey    [32]byte
+	ServerEcdhPub [32]byte
+	ServerRandom  [16]byte
+	Signature     [64]byte
+}
+
+// EncryptedMsg переносит зашифрованный AES-256-GCM внутренний фрейм протокола.
+type EncryptedMsg struct {
+	Seq        uint64
+	Ciphertext []byte
 }
 
 // AuthMsg отправляется клиентом для подтверждения личности через Mojang или токен сессии.
