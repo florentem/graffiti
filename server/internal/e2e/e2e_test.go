@@ -62,6 +62,27 @@ func TestRoomCodeAndClientIPHashing(t *testing.T) {
 		t.Fatal("expected short code to be rejected")
 	}
 
+	id, _ := GenerateEphemeralIdentity()
+	fp, err := KeyFingerprint(id.PubKey)
+	if err != nil || len(fp) != InviteFingerprintLength {
+		t.Fatalf("KeyFingerprint = %q, %v", fp, err)
+	}
+	invite, err := FormatInviteCode("K7M4P2", id.PubKey)
+	if err != nil {
+		t.Fatalf("FormatInviteCode: %v", err)
+	}
+	canon, rc, parsedFp, err := ParseInviteCode(" " + strings.ToLower(invite) + " ")
+	if err != nil || canon != invite || rc != "K7M4P2" || parsedFp != fp {
+		t.Fatalf("ParseInviteCode = %q %q %q %v", canon, rc, parsedFp, err)
+	}
+	// Bare 6-char room code without fingerprint MUST be rejected to prevent relay MITM.
+	if _, _, _, err := ParseInviteCode("K7M4P2"); err == nil {
+		t.Fatal("expected bare 6-char room code without fingerprint to fail ParseInviteCode")
+	}
+	if got := NormalizeIPLimitKey("2001:db8:1234:5678:9999::1"); got != "2001:db8:1234:5678::/64" {
+		t.Fatalf("NormalizeIPLimitKey IPv6 = %q", got)
+	}
+
 	secret := []byte("0123456789abcdef0123456789abcdef")
 	h1 := HashClientIP(secret, "nodeA", "198.51.100.12")
 	h2 := HashClientIP(secret, "nodeA", "::ffff:198.51.100.12")
@@ -105,10 +126,26 @@ func TestE2ESessionEncryptDecryptAndRejectTamper(t *testing.T) {
 		t.Fatal("expected signature verification failure on wrong client transcript")
 	}
 
-	// Client -> Server encrypted exchange
+	// Verify Mojang serverId matches between client and server and binds to transcript.
+	if cliSess.MojangServerID() == "" || cliSess.MojangServerID() != srvSess.MojangServerID() {
+		t.Fatalf("MojangServerID mismatch: cli=%q srv=%q", cliSess.MojangServerID(), srvSess.MojangServerID())
+	}
+	ciDiffRoom, _ := NewClientInitiator("XXXXXX")
+	srvDiffRoom, _, _, _, _ := AcceptHandshake(id, ciDiffRoom.ClientEcdhPub, ciDiffRoom.ClientRandom, "XXXXXX")
+	if srvDiffRoom.MojangServerID() == srvSess.MojangServerID() {
+		t.Fatal("expected MojangServerID to differ per handshake/room")
+	}
+
+	// Tampering outer header (Flags/ReqID) fails OpenWithHeader authentication.
 	seq1, ct1, err := cliSess.Seal([]byte("hello world"))
 	if err != nil || seq1 != 1 {
 		t.Fatalf("cliSess.Seal: seq=%d err=%v", seq1, err)
+	}
+	if _, err := srvSess.OpenWithHeader(5, 29, 1, 0, seq1, ct1); err == nil {
+		t.Fatal("expected outer header flag tamper to fail AEAD")
+	}
+	if _, err := srvSess.OpenWithHeader(5, 29, 0, 99, seq1, ct1); err == nil {
+		t.Fatal("expected outer header reqID tamper to fail AEAD")
 	}
 	pt1, err := srvSess.Open(seq1, ct1)
 	if err != nil || string(pt1) != "hello world" {

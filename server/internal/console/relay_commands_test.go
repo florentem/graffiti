@@ -48,22 +48,28 @@ func TestRelayConsoleCommands(t *testing.T) {
 	}
 
 	pendingOut, err := exec.Execute(ctx, []string{"node", "pending"})
-	if err != nil || !strings.Contains(pendingOut, "[NEW]") || !strings.Contains(pendingOut, "SMP Home") {
+	if err != nil || !strings.Contains(pendingOut, "[NEW]") || !strings.Contains(pendingOut, "SMP Home") || !strings.Contains(pendingOut, "hash=") {
 		t.Fatalf("node pending = %q (%v)", pendingOut, err)
 	}
 
+	// Wrong draft hash fails TOCTOU check; omitted or matching hash succeeds.
+	if _, err := exec.Execute(ctx, []string{"node", "approve", id.NodeID[:8], "00000000"}); err == nil {
+		t.Fatal("expected wrong draft hash to reject approve")
+	}
+
 	approveOut, err := exec.Execute(ctx, []string{"node", "approve", id.NodeID[:8]})
-	if err != nil || !strings.Contains(approveOut, "Assigned room code:") {
+	if err != nil || !strings.Contains(approveOut, "Invite code:") {
 		t.Fatalf("node approve = %q (%v)", approveOut, err)
 	}
 
-	// Update diff check
-	_, _, err = st.SubmitApplication(ctx, id.PubKey, config.NodeRegistration{
+	// Update diff check + draft hash pinning
+	updReg := config.NodeRegistration{
 		NodeName: "SMP Home Renamed",
 		Contact:  "@host2",
 		Purpose:  "Friends survival",
 		Audience: "8 people",
-	}, "198.51.100.1", 50, 64, 0)
+	}
+	_, _, err = st.SubmitApplication(ctx, id.PubKey, updReg, "198.51.100.1", 50, 64, 0)
 	if err != nil {
 		t.Fatalf("SubmitApplication update: %v", err)
 	}
@@ -71,6 +77,17 @@ func TestRelayConsoleCommands(t *testing.T) {
 	if err != nil || !strings.Contains(diffOut, "[UPDATE]") || !strings.Contains(diffOut, `"SMP Home" -> "SMP Home Renamed"`) {
 		t.Fatalf("node pending update diff = %q (%v)", diffOut, err)
 	}
+	updHashApprove, err := exec.Execute(ctx, []string{"node", "approve", id.NodeID, updReg.ShortHash()})
+	if err != nil || !strings.Contains(updHashApprove, "Approved update") {
+		t.Fatalf("node approve update with hash = %q (%v)", updHashApprove, err)
+	}
+	// Re-submit pending update for list check below
+	_, _, _ = st.SubmitApplication(ctx, id.PubKey, config.NodeRegistration{
+		NodeName: "SMP Home v3",
+		Contact:  "@host3",
+		Purpose:  "Friends survival",
+		Audience: "10 people",
+	}, "198.51.100.1", 50, 64, 0)
 
 	limitOut, err := exec.Execute(ctx, []string{"node", "set-limit", id.NodeID, "24"})
 	if err != nil || !strings.Contains(limitOut, "max_clients=24") {

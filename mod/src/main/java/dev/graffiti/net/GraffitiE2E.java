@@ -8,6 +8,7 @@ import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
@@ -30,6 +31,8 @@ import java.util.Locale;
 public final class GraffitiE2E {
     public static final String CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
     public static final int ROOM_CODE_LENGTH = 6;
+    public static final int INVITE_FINGERPRINT_BYTES = 10;
+    public static final int INVITE_FINGERPRINT_LENGTH = 17;
     public static final int KEY_SIZE = 32;
     public static final int RANDOM_SIZE = 16;
     public static final int SIGNATURE_SIZE = 64;
@@ -40,8 +43,12 @@ public final class GraffitiE2E {
     private static final byte DIR_CLIENT_TO_NODE = 1;
     private static final byte DIR_NODE_TO_CLIENT = 2;
 
+    private static final BigInteger BASE31 = BigInteger.valueOf(CODE_ALPHABET.length());
+    private static final BigInteger U80_LIMIT = BigInteger.ONE.shiftLeft(INVITE_FINGERPRINT_BYTES * 8);
+
     private static final byte[] TRANSCRIPT_DOMAIN = "graffiti-e2e-v1\0".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] KEY_INFO_DOMAIN = "graffiti-e2e-v1-keys\0".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] MOJANG_SERVER_ID_DOMAIN = "graffiti-mojang-v1\0".getBytes(StandardCharsets.US_ASCII);
 
     // RFC 8410 SubjectPublicKeyInfo 12-байтные префиксы для raw 32-байтных ключей.
     private static final byte[] X25519_SPKI_PREFIX = {
@@ -80,6 +87,134 @@ public final class GraffitiE2E {
         } catch (IllegalArgumentException e) {
             return false;
         }
+    }
+
+    public record ParsedInvite(String canonicalInvite, String roomCode, String fingerprint) {
+    }
+
+    /** Вычисляет 17-символьный 80-битный отпечаток Ed25519 ключа в CODE_ALPHABET. */
+    public static String keyFingerprint(byte[] nodePubKey32) {
+        if (nodePubKey32 == null || nodePubKey32.length != KEY_SIZE) {
+            throw new IllegalArgumentException("Invalid Ed25519 public key length");
+        }
+        try {
+            byte[] sum = MessageDigest.getInstance("SHA-256").digest(nodePubKey32);
+            byte[] fpBytes = Arrays.copyOf(sum, INVITE_FINGERPRINT_BYTES);
+            BigInteger val = new BigInteger(1, fpBytes);
+            char[] out = new char[INVITE_FINGERPRINT_LENGTH];
+            for (int i = INVITE_FINGERPRINT_LENGTH - 1; i >= 0; i--) {
+                BigInteger[] qr = val.divideAndRemainder(BASE31);
+                val = qr[0];
+                out[i] = CODE_ALPHABET.charAt(qr[1].intValue());
+            }
+            return new String(out);
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    public static String parseKeyFingerprint(String raw) {
+        if (raw == null) {
+            throw new IllegalArgumentException("Key fingerprint cannot be empty");
+        }
+        String trimmed = raw.trim().toUpperCase(Locale.ROOT);
+        if (trimmed.length() != INVITE_FINGERPRINT_LENGTH) {
+            throw new IllegalArgumentException("Key fingerprint must be " + INVITE_FINGERPRINT_LENGTH + " characters");
+        }
+        BigInteger val = BigInteger.ZERO;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            int idx = CODE_ALPHABET.indexOf(ch);
+            if (idx < 0) {
+                throw new IllegalArgumentException("Key fingerprint contains invalid character '" + ch + "'");
+            }
+            val = val.multiply(BASE31).add(BigInteger.valueOf(idx));
+        }
+        if (val.compareTo(U80_LIMIT) >= 0) {
+            throw new IllegalArgumentException("Key fingerprint out of 80-bit range");
+        }
+        return trimmed;
+    }
+
+    public static String formatInviteCode(String roomCode, byte[] nodePubKey32) {
+        return normalizeRoomCode(roomCode) + "-" + keyFingerprint(nodePubKey32);
+    }
+
+    /** Разбирает и нормализует полное приглашение формата CODE-FINGERPRINT. */
+    public static ParsedInvite parseInviteCode(String raw) {
+        if (raw == null) {
+            throw new IllegalArgumentException("Invite code cannot be empty");
+        }
+        String trimmed = raw.trim().toUpperCase(Locale.ROOT);
+        int dash = trimmed.indexOf('-');
+        if (dash < 0 || trimmed.indexOf('-', dash + 1) >= 0) {
+            throw new IllegalArgumentException(
+                    "Invite code must have format CODE-FINGERPRINT (" + ROOM_CODE_LENGTH + "-" + INVITE_FINGERPRINT_LENGTH + " characters)");
+        }
+        String code = normalizeRoomCode(trimmed.substring(0, dash));
+        String fp = parseKeyFingerprint(trimmed.substring(dash + 1));
+        return new ParsedInvite(code + "-" + fp, code, fp);
+    }
+
+    public static boolean isValidInviteCode(String raw) {
+        try {
+            parseInviteCode(raw);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    /** Вычисляет детерминированный Mojang serverId по транскрипту рукопожатия E2E. */
+    public static String deriveMojangServerId(byte[] transcript) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update(MOJANG_SERVER_ID_DOMAIN);
+            md.update(transcript);
+            byte[] sum = md.digest();
+            StringBuilder sb = new StringBuilder(32);
+            for (int i = 0; i < 16; i++) {
+                sb.append(Character.forDigit((sum[i] >>> 4) & 0xF, 16));
+                sb.append(Character.forDigit(sum[i] & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    /** Удаляет §-коды и bidi/управляющие символы из отображаемого имени узла. */
+    public static String sanitizeDisplayText(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(raw.length());
+        boolean skipNext = false;
+        for (int i = 0; i < raw.length(); ) {
+            int cp = raw.codePointAt(i);
+            i += Character.charCount(cp);
+            if (skipNext) {
+                skipNext = false;
+                continue;
+            }
+            if (cp == '§') {
+                skipNext = true;
+                continue;
+            }
+            if (isForbiddenFormatCodePoint(cp) || Character.isISOControl(cp)) {
+                continue;
+            }
+            sb.appendCodePoint(cp);
+        }
+        return sb.toString().trim();
+    }
+
+    private static boolean isForbiddenFormatCodePoint(int cp) {
+        return cp == 0x061C
+                || cp == 0xFEFF
+                || (cp >= 0x200B && cp <= 0x200F)
+                || (cp >= 0x202A && cp <= 0x202E)
+                || (cp >= 0x2066 && cp <= 0x2069);
     }
 
     /** Вычисляет node_id (24 hex-символа от SHA-256 публичного ключа Ed25519), аналогично серверу. */
@@ -270,7 +405,9 @@ public final class GraffitiE2E {
             SecretKeySpec n2cKey = new SecretKeySpec(okm, 32, 32, "AES");
             byte[] c2nIv = Arrays.copyOfRange(okm, 64, 68);
             byte[] n2cIv = Arrays.copyOfRange(okm, 68, 72);
-            return new Session(c2nKey, n2cKey, c2nIv, n2cIv, deriveNodeId(nodePub32), encodePublicKeyBase64(nodePub32));
+            String mojangServerId = deriveMojangServerId(transcript);
+            return new Session(c2nKey, n2cKey, c2nIv, n2cIv, deriveNodeId(nodePub32),
+                    encodePublicKeyBase64(nodePub32), mojangServerId);
         }
     }
 
@@ -285,6 +422,7 @@ public final class GraffitiE2E {
         private final byte[] recvIvPrefix;
         private final String nodeId;
         private final String nodePubKeyBase64;
+        private final String mojangServerId;
 
         private final Object sendLock = new Object();
         private long sendSeq = 1L;
@@ -298,13 +436,15 @@ public final class GraffitiE2E {
                 byte[] sendIvPrefix,
                 byte[] recvIvPrefix,
                 String nodeId,
-                String nodePubKeyBase64) {
+                String nodePubKeyBase64,
+                String mojangServerId) {
             this.sendKey = sendKey;
             this.recvKey = recvKey;
             this.sendIvPrefix = sendIvPrefix;
             this.recvIvPrefix = recvIvPrefix;
             this.nodeId = nodeId;
             this.nodePubKeyBase64 = nodePubKeyBase64;
+            this.mojangServerId = mojangServerId;
         }
 
         public String nodeId() {
@@ -315,14 +455,27 @@ public final class GraffitiE2E {
             return nodePubKeyBase64;
         }
 
+        public String mojangServerId() {
+            return mojangServerId;
+        }
+
         public SealedPacket seal(byte[] plaintext) throws GeneralSecurityException {
+            return sealWithHeader(GraffitiProtocol.PROTOCOL_VERSION, GraffitiProtocol.MSG_ENCRYPTED, 0, 0, plaintext);
+        }
+
+        public SealedPacket sealWithHeader(
+                int outerVersion,
+                int outerType,
+                int outerFlags,
+                int outerReqId,
+                byte[] plaintext) throws GeneralSecurityException {
             synchronized (sendLock) {
                 if (sendSeq <= 0L || sendSeq == Long.MAX_VALUE) {
                     throw new GeneralSecurityException("E2E send sequence exhausted");
                 }
                 long seq = sendSeq++;
                 byte[] nonce = buildNonce(sendIvPrefix, seq);
-                byte[] aad = buildAad(DIR_CLIENT_TO_NODE, seq);
+                byte[] aad = buildAad(outerVersion, outerType, outerFlags, outerReqId, DIR_CLIENT_TO_NODE, seq);
                 Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
                 cipher.init(Cipher.ENCRYPT_MODE, sendKey, new GCMParameterSpec(GCM_TAG_BITS, nonce));
                 cipher.updateAAD(aad);
@@ -331,12 +484,22 @@ public final class GraffitiE2E {
         }
 
         public byte[] open(long seq, byte[] ciphertext) throws GeneralSecurityException {
+            return openWithHeader(GraffitiProtocol.PROTOCOL_VERSION, GraffitiProtocol.MSG_ENCRYPTED, 0, 0, seq, ciphertext);
+        }
+
+        public byte[] openWithHeader(
+                int outerVersion,
+                int outerType,
+                int outerFlags,
+                int outerReqId,
+                long seq,
+                byte[] ciphertext) throws GeneralSecurityException {
             synchronized (recvLock) {
                 if (seq != recvSeq) {
                     throw new GeneralSecurityException("Unexpected E2E sequence: got " + seq + ", expected " + recvSeq);
                 }
                 byte[] nonce = buildNonce(recvIvPrefix, seq);
-                byte[] aad = buildAad(DIR_NODE_TO_CLIENT, seq);
+                byte[] aad = buildAad(outerVersion, outerType, outerFlags, outerReqId, DIR_NODE_TO_CLIENT, seq);
                 Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
                 cipher.init(Cipher.DECRYPT_MODE, recvKey, new GCMParameterSpec(GCM_TAG_BITS, nonce));
                 cipher.updateAAD(aad);
@@ -353,8 +516,18 @@ public final class GraffitiE2E {
             return buf.array();
         }
 
-        private static byte[] buildAad(byte dir, long seq) {
-            ByteBuffer buf = ByteBuffer.allocate(9);
+        private static byte[] buildAad(
+                int outerVersion,
+                int outerType,
+                int outerFlags,
+                int outerReqId,
+                byte dir,
+                long seq) {
+            ByteBuffer buf = ByteBuffer.allocate(17);
+            buf.putShort((short) outerVersion);
+            buf.put((byte) outerType);
+            buf.put((byte) outerFlags);
+            buf.putInt(outerReqId);
             buf.put(dir);
             buf.putLong(seq);
             return buf.array();

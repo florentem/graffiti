@@ -26,7 +26,7 @@ import (
 const (
 	defaultMaxClients      = 1024
 	defaultMaxClientsPerIP = 16
-	defaultPreAuthTimeout  = 20 * time.Second
+	defaultPreAuthTimeout  = 12 * time.Second
 	defaultIdleReadTimeout = 180 * time.Second
 )
 
@@ -151,8 +151,8 @@ func (h *Hub) SetIdentity(id *e2e.Identity) {
 func (h *Hub) SetNodeMetadata(code, nodeName string, maxClients int) {
 	h.nodeMu.Lock()
 	h.nodeCode = code
-	if strings.TrimSpace(nodeName) != "" {
-		h.nodeName = strings.TrimSpace(nodeName)
+	if clean := config.SanitizeDisplayText(nodeName); clean != "" {
+		h.nodeName = clean
 	}
 	h.nodeMu.Unlock()
 	if maxClients > 0 {
@@ -452,31 +452,33 @@ func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) reserveConnSlot(clientIP string) (int, string) {
+	limitKey := e2e.NormalizeIPLimitKey(clientIP)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.maxClients > 0 && h.activeConns >= h.maxClients {
 		return http.StatusServiceUnavailable, "server connection limit reached"
 	}
-	if h.maxClientsPerIP > 0 && clientIP != "" && h.ipConns[clientIP] >= h.maxClientsPerIP {
+	if h.maxClientsPerIP > 0 && limitKey != "" && h.ipConns[limitKey] >= h.maxClientsPerIP {
 		return http.StatusTooManyRequests, "too many concurrent connections from your IP"
 	}
 	h.activeConns++
-	if clientIP != "" {
-		h.ipConns[clientIP]++
+	if limitKey != "" {
+		h.ipConns[limitKey]++
 	}
 	return 0, ""
 }
 
 func (h *Hub) releaseConnSlot(clientIP string) {
+	limitKey := e2e.NormalizeIPLimitKey(clientIP)
 	h.mu.Lock()
 	if h.activeConns > 0 {
 		h.activeConns--
 	}
-	if clientIP != "" {
-		if n := h.ipConns[clientIP]; n <= 1 {
-			delete(h.ipConns, clientIP)
+	if limitKey != "" {
+		if n := h.ipConns[limitKey]; n <= 1 {
+			delete(h.ipConns, limitKey)
 		} else {
-			h.ipConns[clientIP] = n - 1
+			h.ipConns[limitKey] = n - 1
 		}
 	}
 	h.mu.Unlock()

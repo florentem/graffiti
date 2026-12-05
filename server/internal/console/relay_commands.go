@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"graffiti-server/internal/e2e"
 	"graffiti-server/internal/relay"
 )
 
@@ -32,19 +33,21 @@ func (e *Executor) execNode(ctx context.Context, args []string) (string, error) 
 		fmt.Fprintf(&b, "Pending node requests (%d):\n", len(list))
 		for _, rec := range list {
 			submittedAt := time.UnixMilli(rec.DraftSubmittedMs).Format("2006-01-02 15:04:05")
+			shortHash := rec.Draft.ShortHash()
 			if rec.HasPendingUpdate && rec.Status == relay.StatusApproved {
-				fmt.Fprintf(&b, "  - [UPDATE] %s (code=%s, submitted=%s, ip=%s)\n", rec.NodeID, rec.Code, submittedAt, rec.DraftIP)
+				fmt.Fprintf(&b, "  - [UPDATE] %s (code=%s, hash=%s, submitted=%s, ip=%s)\n", rec.NodeID, rec.Code, shortHash, submittedAt, rec.DraftIP)
 				fmt.Fprintf(&b, "      name:     %q -> %q\n", rec.Approved.NodeName, rec.Draft.NodeName)
 				fmt.Fprintf(&b, "      contact:  %q -> %q\n", rec.Approved.Contact, rec.Draft.Contact)
 				fmt.Fprintf(&b, "      purpose:  %q -> %q\n", rec.Approved.Purpose, rec.Draft.Purpose)
 				fmt.Fprintf(&b, "      audience: %q -> %q\n", rec.Approved.Audience, rec.Draft.Audience)
 			} else {
-				fmt.Fprintf(&b, "  - [NEW] %s (submitted=%s, ip=%s)\n", rec.NodeID, submittedAt, rec.DraftIP)
+				fmt.Fprintf(&b, "  - [NEW] %s (hash=%s, submitted=%s, ip=%s)\n", rec.NodeID, shortHash, submittedAt, rec.DraftIP)
 				fmt.Fprintf(&b, "      name:     %s\n", rec.Draft.NodeName)
 				fmt.Fprintf(&b, "      contact:  %s\n", rec.Draft.Contact)
 				fmt.Fprintf(&b, "      purpose:  %s\n", rec.Draft.Purpose)
 				fmt.Fprintf(&b, "      audience: %s\n", rec.Draft.Audience)
 			}
+			fmt.Fprintf(&b, "      approve:  node approve %s %s\n", rec.NodeID, shortHash)
 		}
 		return strings.TrimRight(b.String(), "\n"), nil
 
@@ -103,8 +106,19 @@ func (e *Executor) execNode(ctx context.Context, args []string) (string, error) 
 		audit, _ := e.relayStore.ListAudit(ctx, rec.NodeID, 15)
 		var b strings.Builder
 		fmt.Fprintf(&b, "Node ID: %s\n", rec.NodeID)
+		if fp, err := e2e.KeyFingerprint(rec.PublicKey); err == nil {
+			fmt.Fprintf(&b, "Key Fingerprint: %s\n", fp)
+		}
+		if rec.Code != "" {
+			if invite, err := e2e.FormatInviteCode(rec.Code, rec.PublicKey); err == nil {
+				fmt.Fprintf(&b, "Invite Code: %s\n", invite)
+			}
+		}
 		fmt.Fprintf(&b, "Status: %s | Code: %s | MaxClients: %d | PendingUpdate: %v\n",
 			rec.Status, nonEmptyOrDash(rec.Code), rec.MaxClients, rec.HasPendingUpdate)
+		if rec.DraftHash != "" && (rec.HasPendingUpdate || rec.Status != relay.StatusApproved) {
+			fmt.Fprintf(&b, "Draft Hash: %s\n", rec.Draft.ShortHash())
+		}
 		if rec.Approved.NodeName != "" {
 			fmt.Fprintf(&b, "Approved: name=%q contact=%q\n  purpose=%q\n  audience=%q\n",
 				rec.Approved.NodeName, rec.Approved.Contact, rec.Approved.Purpose, rec.Approved.Audience)
@@ -129,22 +143,27 @@ func (e *Executor) execNode(ctx context.Context, args []string) (string, error) 
 		return strings.TrimRight(b.String(), "\n"), nil
 
 	case "approve":
-		if len(args) != 2 {
-			return "", errors.New("usage: node approve <node_id|code>")
+		if len(args) < 2 || len(args) > 3 {
+			return "", errors.New("usage: node approve <node_id|code> [draft_hash]")
 		}
-		res, err := e.relayStore.Approve(ctx, args[1])
+		expectedHash := ""
+		if len(args) == 3 {
+			expectedHash = args[2]
+		}
+		res, err := e.relayStore.Approve(ctx, args[1], expectedHash)
 		if err != nil {
 			return "", err
 		}
 		if e.relaySrv != nil {
 			e.relaySrv.PushMetaUpdate(res.Record)
 		}
+		invite, _ := e2e.FormatInviteCode(res.Record.Code, res.Record.PublicKey)
 		if res.WasUpdate {
-			return fmt.Sprintf("Approved update for node %s (code=%s, name=%q).",
-				res.Record.NodeID, res.Record.Code, res.Record.Approved.NodeName), nil
+			return fmt.Sprintf("Approved update for node %s (code=%s, invite=%s, name=%q).",
+				res.Record.NodeID, res.Record.Code, invite, res.Record.Approved.NodeName), nil
 		}
-		return fmt.Sprintf("Approved node %s! Assigned room code: %s (name=%q, max_clients=%d).",
-			res.Record.NodeID, res.Record.Code, res.Record.Approved.NodeName, res.Record.MaxClients), nil
+		return fmt.Sprintf("Approved node %s! Invite code: %s | Room code: %s (name=%q, max_clients=%d).",
+			res.Record.NodeID, invite, res.Record.Code, res.Record.Approved.NodeName, res.Record.MaxClients), nil
 
 	case "reject":
 		if len(args) < 2 {

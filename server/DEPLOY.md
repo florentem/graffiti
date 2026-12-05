@@ -29,7 +29,7 @@ Fill in the `registration` section of `data/config.json`:
 Once filled in, the node signs and submits the application to the relay and waits in `pending` state (polling via lightweight HTTP requests — no persistent WebSocket until approved).
 
 ### 2. After Relay Approval
-When approved by the relay operator, the node logs your **6-character Room Code** (e.g. `K7M4P2`) and opens an outbound WSS tunnel.
+When approved by the relay operator, the node logs your full **Invite Code** (for example `K7M4P2-8A9F4K2M7Q3W9P2RZ`, binding the routing code to your node's own Ed25519 key fingerprint) and opens an outbound WSS tunnel. Share the full Invite Code printed by your node (or check `graffiti-server ctl relay status`) so players are protected from relay MITM even on the first connection.
 
 Configure your node whitelist, admins, and Minecraft server addresses using either the terminal stdin, `ctl`, or optional RCON:
 
@@ -78,11 +78,11 @@ curl -fsS "https://grfft.mooo.com:${GRAFFITI_TLS_PORT:-443}/healthz"
 Manage node applications on the relay:
 
 ```bash
-# List new applications & approved-node update diffs:
+# List new applications & approved-node update diffs (shows draft hash):
 docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl node pending
 
-# Approve initial application (allocates random 6-char code) or approve pending update:
-docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl node approve <node_id_or_code>
+# Approve initial application or pending update (pass optional draft_hash from 'node pending' to prevent TOCTOU swap):
+docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl node approve <node_id_or_code> [draft_hash]
 
 # Reject application / update (approved nodes keep serving under previous approved data):
 docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl node reject <node_id_or_code> "reason"
@@ -103,14 +103,14 @@ docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ct
 
 ## Option C: Player Client Mod Usage
 
-Players only need their 6-character node room code while connected to a multiplayer Minecraft server:
+Players only need the host's invite code (`CODE-FINGERPRINT`) while connected to a multiplayer Minecraft server:
 
 ```text
-/graffiti code <CODE>       Bind room code to the current MC server & connect
-/graffiti code              Show bound node/code for current server
-/graffiti code list         Show all saved MC server -> code bindings
-/graffiti code clear        Unbind code for current server
-/graffiti code trust        Accept a newly changed host Ed25519 key (after TOFU warning)
+/graffiti code <CODE-FINGERPRINT>  Bind invite code & verify host key fingerprint
+/graffiti code                     Show bound node/invite for current server
+/graffiti code list                Show all saved MC server -> invite bindings
+/graffiti code clear               Unbind invite for current server
+/graffiti code trust               Reset pinned key for direct standalone servers only
 ```
 
 For local standalone server testing (`ws://127.0.0.1:8080/ws`), set `"serverUrl": "ws://127.0.0.1:8080/ws"` in `.minecraft/config/graffiti-client.json` and run `/graffiti reload`.

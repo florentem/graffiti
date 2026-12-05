@@ -136,7 +136,7 @@ func (c *Client) writeLoop(ctx context.Context) {
 			out := item.frame
 			if !item.rawPlain && len(out) > 0 {
 				if sess := c.getE2ESession(); sess != nil {
-					seq, ct, err := sess.Seal(out)
+					seq, ct, err := sess.SealWithHeader(protocol.ProtocolVersion, protocol.MsgEncrypted, 0, 0, out)
 					if err != nil {
 						c.closeWith(websocket.StatusInternalError, "e2e seal error")
 						return
@@ -234,12 +234,18 @@ func (c *Client) readLoop(ctx context.Context) {
 			waitFlushClose(ctx)
 			return
 		}
+		if frame.Flags != 0 || frame.RequestID != 0 {
+			c.sendErrorAndClose(0, protocol.ErrBadProtocol, "encrypted wrapper header flags and requestId must be zero",
+				websocket.StatusPolicyViolation, "invalid encrypted header")
+			waitFlushClose(ctx)
+			return
+		}
 		enc, err := protocol.DecodeEncrypted(frame.Payload)
 		if err != nil {
 			c.closeWith(websocket.StatusPolicyViolation, "malformed encrypted frame")
 			return
 		}
-		plainBytes, err := sess.Open(enc.Seq, enc.Ciphertext)
+		plainBytes, err := sess.OpenWithHeader(frame.Version, frame.Type, frame.Flags, frame.RequestID, enc.Seq, enc.Ciphertext)
 		if err != nil {
 			c.closeWith(websocket.StatusPolicyViolation, "E2E decryption failed")
 			return
@@ -389,11 +395,13 @@ func (c *Client) handleHello(frame protocol.Frame) {
 	}
 	c.mu.Unlock()
 
-	serverID, err := auth.GenerateServerID()
-	if err != nil {
-		c.sendError(frame.RequestID, protocol.ErrInternal, "failed to generate auth challenge")
+	sess := c.getE2ESession()
+	if sess == nil || sess.MojangServerID() == "" {
+		c.sendErrorAndCloseRaw(frame.RequestID, protocol.ErrBadProtocol, "E2E session required before Hello",
+			websocket.StatusProtocolError, "e2e required")
 		return
 	}
+	serverID := sess.MojangServerID()
 	exp := time.Now().Add(time.Duration(c.hub.cfg.AuthChallengeTTLSeconds) * time.Second)
 
 	c.mu.Lock()

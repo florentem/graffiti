@@ -100,11 +100,11 @@ class GraffitiWsClientTest {
 
                         ServerE2E e2e = acceptServerE2E(in, out, hostId, "");
 
-                        // 1. Read Hello, send AuthChallenge
+                        // 1. Read Hello, send AuthChallenge bound to handshake transcript serverId
                         byte[] hello = readEncryptedFrame(in, e2e);
                         GraffitiProtocol.Frame hf = GraffitiProtocol.decodeFrame(hello);
                         assertEquals(GraffitiProtocol.MSG_HELLO, hf.type());
-                        writeEncryptedFrame(out, e2e, encodeChallenge(hf.requestId(), "srv-id-" + connNum, "Test Node"));
+                        writeEncryptedFrame(out, e2e, encodeChallenge(hf.requestId(), e2e.mojangServerId, "Test Node"));
 
                         // 2. Read Auth
                         byte[] auth = readEncryptedFrame(in, e2e);
@@ -213,7 +213,7 @@ class GraffitiWsClientTest {
                     ServerE2E e2e = acceptServerE2E(in, out, hostId, "");
                     byte[] hello = readEncryptedFrame(in, e2e);
                     GraffitiProtocol.Frame hf = GraffitiProtocol.decodeFrame(hello);
-                    writeEncryptedFrame(out, e2e, encodeChallenge(hf.requestId(), "srv-id", "Oversize Node"));
+                    writeEncryptedFrame(out, e2e, encodeChallenge(hf.requestId(), e2e.mojangServerId, "Oversize Node"));
                     readEncryptedFrame(in, e2e); // auth
                     // Stream > 16 MiB across fragmented non-final binary frames.
                     byte[] bigChunk = new byte[1024 * 1024];
@@ -273,7 +273,7 @@ class GraffitiWsClientTest {
                     ServerE2E e2e = acceptServerE2E(in, out, hostId, "");
                     byte[] hello = readEncryptedFrame(in, e2e);
                     GraffitiProtocol.Frame hf = GraffitiProtocol.decodeFrame(hello);
-                    writeEncryptedFrame(out, e2e, encodeChallenge(hf.requestId(), "srv-flush", "Flush Node"));
+                    writeEncryptedFrame(out, e2e, encodeChallenge(hf.requestId(), e2e.mojangServerId, "Flush Node"));
 
                     byte[] auth = readEncryptedFrame(in, e2e);
                     GraffitiProtocol.Frame af = GraffitiProtocol.decodeFrame(auth);
@@ -347,10 +347,13 @@ class GraffitiWsClientTest {
     }
 
     @Test
-    void enforcesTofuKeyPinningRelayRoomErrorsAndDowngradeGuard() throws Exception {
+    void enforcesInviteFingerprintOnFirstConnectSanitizesNodeNameAndRejectsRelayErrors() throws Exception {
         UUID playerUuid = UUID.fromString("44444444-4444-4444-4444-444444444444");
         KeyPair hostId1 = generateEd25519Identity();
         KeyPair hostId2 = generateEd25519Identity();
+        byte[] spki1 = hostId1.getPublic().getEncoded();
+        byte[] rawPub1 = Arrays.copyOfRange(spki1, ED25519_SPKI_PREFIX.length, spki1.length);
+        String invite1 = GraffitiE2E.formatInviteCode("K7M4P2", rawPub1);
         AtomicInteger attempt = new AtomicInteger();
 
         try (ServerSocket ss = new ServerSocket(0, 16, InetAddress.getLoopbackAddress())) {
@@ -363,39 +366,33 @@ class GraffitiWsClientTest {
                         OutputStream out = sock.getOutputStream();
 
                         if (n == 1) {
-                            // First attempt: Relay reports host offline (13).
+                            // Attempt 1: Relay reports host offline (13).
                             writeWsBinaryFrame(out, encodeError(0, GraffitiProtocol.ERR_HOST_OFFLINE, "host offline"));
                             Thread.sleep(100);
                         } else if (n == 2) {
-                            // Second attempt: valid E2E with hostId1, pins key + learns nodeName.
-                            ServerE2E e2e = acceptServerE2E(in, out, hostId1, "K7M4P2");
-                            byte[] hello = readEncryptedFrame(in, e2e);
-                            GraffitiProtocol.Frame hf = GraffitiProtocol.decodeFrame(hello);
-                            writeEncryptedFrame(out, e2e, encodeChallenge(hf.requestId(), "srv-room", "House Of Friends"));
-                            byte[] auth = readEncryptedFrame(in, e2e);
-                            GraffitiProtocol.Frame af = GraffitiProtocol.decodeFrame(auth);
-                            writeEncryptedFrame(out, e2e, encodeAuthAck(af.requestId(), playerUuid, "Alex", "tok-room"));
-                            Thread.sleep(150);
-                        } else if (n == 3) {
-                            // Third attempt: different hostId2 key triggers TOFU mismatch!
+                            // Attempt 2 (FIRST E2E connect!): malicious relay responds with DIFFERENT key hostId2.
+                            // Must be rejected immediately by invite fingerprint check (NO TOFU MITM!).
                             acceptServerE2E(in, out, hostId2, "K7M4P2");
                             Thread.sleep(150);
                         } else {
-                            // Fourth attempt: trusted reset -> succeeds again, then sends plaintext frame (downgrade guard!).
-                            ServerE2E e2e = acceptServerE2E(in, out, hostId2, "K7M4P2");
+                            // Attempt 3: valid E2E with expected hostId1, sends §/Bidi dirty nodeName -> must be sanitized.
+                            ServerE2E e2e = acceptServerE2E(in, out, hostId1, "K7M4P2");
                             byte[] hello = readEncryptedFrame(in, e2e);
                             GraffitiProtocol.Frame hf = GraffitiProtocol.decodeFrame(hello);
-                            writeWsBinaryFrame(out, encodeChallenge(hf.requestId(), "spoofed-plaintext", "Evil"));
+                            writeEncryptedFrame(out, e2e, encodeChallenge(hf.requestId(), e2e.mojangServerId, "House §cOf Friends\u202E"));
+                            byte[] auth = readEncryptedFrame(in, e2e);
+                            GraffitiProtocol.Frame af = GraffitiProtocol.decodeFrame(auth);
+                            writeEncryptedFrame(out, e2e, encodeAuthAck(af.requestId(), playerUuid, "Alex", "tok-room"));
                             Thread.sleep(150);
                         }
                     } catch (Exception ignored) {
                     }
                 }
-            }, "test-ws-tofu");
+            }, "test-ws-invite");
             srvThread.setDaemon(true);
             srvThread.start();
 
-            Path cfgPath = tempDir.resolve("client-tofu.json");
+            Path cfgPath = tempDir.resolve("client-invite.json");
             Files.writeString(cfgPath, """
                     {
                       "relayUrl": "ws://127.0.0.1:%d",
@@ -403,7 +400,7 @@ class GraffitiWsClientTest {
                     }
                     """.formatted(ss.getLocalPort()));
             GraffitiConfig cfg = GraffitiConfig.loadOrCreate(cfgPath);
-            cfg.setRoomCodeForServer("play.friends.mc", "K7M4P2");
+            cfg.setRoomCodeForServer("play.friends.mc", invite1);
             GraffitiConfig.ConnectionTarget target = cfg.resolveTarget("play.friends.mc:25565");
 
             GraffitiWsClient.MojangAuthenticator auth = new GraffitiWsClient.MojangAuthenticator() {
@@ -425,15 +422,8 @@ class GraffitiWsClientTest {
                 assertEquals(GraffitiWsClient.FailureKind.HOST_OFFLINE, client.getFailureKind());
                 assertTrue(client.isAutoReconnectEligible());
 
-                // 2. Host comes online -> E2E + TOFU pin + nodeName
+                // 2. First E2E connect with attacker's key hostId2 MUST fail HOST_KEY_MISMATCH!
                 client.disconnect("retry");
-                client.connect(null, target, true);
-                assertTrue(listener.authedLatch.await(3, TimeUnit.SECONDS));
-                assertEquals("House Of Friends", client.getConnectedNodeName());
-                assertNotNull(cfg.getPinnedNodeKey("room:K7M4P2"));
-
-                // 3. Key swap -> HOST_KEY_MISMATCH
-                client.disconnect("retry2");
                 client.connect(null, target, true);
                 long deadline = System.currentTimeMillis() + 3000L;
                 while (client.getFailureKind() != GraffitiWsClient.FailureKind.HOST_KEY_MISMATCH
@@ -443,16 +433,143 @@ class GraffitiWsClientTest {
                 assertEquals(GraffitiWsClient.FailureKind.HOST_KEY_MISMATCH, client.getFailureKind());
                 assertFalse(client.isAutoReconnectEligible());
 
-                // 4. Clear pin -> accepts new key, then rejects plaintext frame post-E2E
-                assertTrue(cfg.clearPinnedNodeKey("room:K7M4P2"));
-                client.disconnect("retry3");
+                // 3. Real node hostId1 connects, verifies fingerprint & sanitizes nodeName!
+                client.disconnect("retry2");
                 client.connect(null, target, true);
+                assertTrue(listener.authedLatch.await(3, TimeUnit.SECONDS));
+                assertEquals("House Of Friends", client.getConnectedNodeName());
+                assertNotNull(cfg.getPinnedNodeKey("room:K7M4P2"));
+            } finally {
+                client.shutdown();
+            }
+        }
+    }
+
+    @Test
+    void rejectsForeignMojangServerIdPreventsTokenLeakAfterRepinAndBlocksDowngrade() throws Exception {
+        UUID playerUuid = UUID.fromString("55555555-5555-5555-5555-555555555555");
+        KeyPair hostId1 = generateEd25519Identity();
+        KeyPair hostId2 = generateEd25519Identity();
+        AtomicInteger attempt = new AtomicInteger();
+        AtomicInteger joinCalls = new AtomicInteger();
+        List<Integer> observedAuthModes = new CopyOnWriteArrayList<>();
+
+        try (ServerSocket ss = new ServerSocket(0, 16, InetAddress.getLoopbackAddress())) {
+            Thread srvThread = new Thread(() -> {
+                while (!ss.isClosed()) {
+                    try (Socket sock = ss.accept()) {
+                        int n = attempt.incrementAndGet();
+                        performWsHandshake(sock);
+                        InputStream in = sock.getInputStream();
+                        OutputStream out = sock.getOutputStream();
+
+                        if (n == 1) {
+                            // 1. Valid direct host1 connection -> issues cached session token "tok-h1".
+                            ServerE2E e2e = acceptServerE2E(in, out, hostId1, "");
+                            byte[] hello = readEncryptedFrame(in, e2e);
+                            GraffitiProtocol.Frame hf = GraffitiProtocol.decodeFrame(hello);
+                            writeEncryptedFrame(out, e2e, encodeChallenge(hf.requestId(), e2e.mojangServerId, "Host1"));
+                            byte[] auth = readEncryptedFrame(in, e2e);
+                            GraffitiProtocol.Frame af = GraffitiProtocol.decodeFrame(auth);
+                            observedAuthModes.add((int) af.payload()[0]);
+                            writeEncryptedFrame(out, e2e, encodeAuthAck(af.requestId(), playerUuid, "Alex", "tok-h1"));
+                            Thread.sleep(150);
+                        } else if (n == 2) {
+                            // 2. Host key changes to hostId2 -> TOFU mismatch!
+                            acceptServerE2E(in, out, hostId2, "");
+                            Thread.sleep(150);
+                        } else if (n == 3) {
+                            // 3. After repin/trust, connects to hostId2: MUST use Mojang auth (NOT cached tok-h1!),
+                            // AND sends FOREIGN serverId to verify client rejects foreign serverId without calling joinServer!
+                            ServerE2E e2e = acceptServerE2E(in, out, hostId2, "");
+                            byte[] hello = readEncryptedFrame(in, e2e);
+                            GraffitiProtocol.Frame hf = GraffitiProtocol.decodeFrame(hello);
+                            writeEncryptedFrame(out, e2e, encodeChallenge(hf.requestId(), "foreign-mc-server-id", "EvilNode"));
+                            Thread.sleep(150);
+                        } else if (n == 4) {
+                            // 4. Legit hostId2 challenge -> verifies AuthModeMojang (0), NOT AuthModeToken (1),
+                            // then injects plaintext frame (downgrade guard!).
+                            ServerE2E e2e = acceptServerE2E(in, out, hostId2, "");
+                            byte[] hello = readEncryptedFrame(in, e2e);
+                            GraffitiProtocol.Frame hf = GraffitiProtocol.decodeFrame(hello);
+                            writeEncryptedFrame(out, e2e, encodeChallenge(hf.requestId(), e2e.mojangServerId, "Host2"));
+                            byte[] auth = readEncryptedFrame(in, e2e);
+                            GraffitiProtocol.Frame af = GraffitiProtocol.decodeFrame(auth);
+                            observedAuthModes.add((int) af.payload()[0]);
+                            writeEncryptedFrame(out, e2e, encodeAuthAck(af.requestId(), playerUuid, "Alex", "tok-h2"));
+                            Thread.sleep(50);
+                            writeWsBinaryFrame(out, encodeChallenge(99, "plaintext-downgrade", "Evil"));
+                            Thread.sleep(150);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }, "test-ws-repin-mojang");
+            srvThread.setDaemon(true);
+            srvThread.start();
+
+            Path cfgPath = tempDir.resolve("client-repin.json");
+            String directUrl = "ws://127.0.0.1:" + ss.getLocalPort() + "/ws";
+            Files.writeString(cfgPath, """
+                    {
+                      "serverUrl": "%s",
+                      "autoConnect": true
+                    }
+                    """.formatted(directUrl));
+            GraffitiConfig cfg = GraffitiConfig.loadOrCreate(cfgPath);
+            GraffitiWsClient.MojangAuthenticator auth = new GraffitiWsClient.MojangAuthenticator() {
+                @Override
+                public SessionCredentials currentPlayer(Minecraft minecraft) {
+                    return new SessionCredentials(playerUuid, "Alex", "mc-tok");
+                }
+
+                @Override
+                public void joinServer(Minecraft minecraft, SessionCredentials credentials, String serverId) {
+                    joinCalls.incrementAndGet();
+                }
+            };
+            RecordingListener listener = new RecordingListener();
+            GraffitiWsClient client = new GraffitiWsClient(cfg, "0.5.0-test", auth, listener);
+            try {
+                // 1. First host1 auth -> joins via Mojang (joinCalls == 1)
+                client.connect(null, true);
+                assertTrue(listener.authedLatch.await(3, TimeUnit.SECONDS));
+                assertEquals(1, joinCalls.get());
+
+                // 2. Host2 triggers TOFU mismatch
+                client.disconnect("retry1");
+                client.connect(null, true);
+                long deadline = System.currentTimeMillis() + 3000L;
+                while (client.getFailureKind() != GraffitiWsClient.FailureKind.HOST_KEY_MISMATCH
+                        && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(20);
+                }
+                assertEquals(GraffitiWsClient.FailureKind.HOST_KEY_MISMATCH, client.getFailureKind());
+
+                // 3. Reset pin (simulate repin): host2 sends FOREIGN serverId -> MUST NOT call joinServer!
+                assertTrue(cfg.clearPinnedNodeKey("direct:" + directUrl));
+                client.clearCachedSession("direct:" + directUrl);
+                client.disconnect("retry2");
+                client.connect(null, true);
                 deadline = System.currentTimeMillis() + 3000L;
                 while (client.getFailureKind() != GraffitiWsClient.FailureKind.FRAME_ERROR
                         && System.currentTimeMillis() < deadline) {
                     Thread.sleep(20);
                 }
                 assertEquals(GraffitiWsClient.FailureKind.FRAME_ERROR, client.getFailureKind());
+                assertEquals(1, joinCalls.get(), "Foreign serverId MUST NOT trigger Mojang joinServer!");
+
+                // 4. Legit host2 challenge -> MUST re-auth with Mojang (mode 0, NOT cached tok-h1!), then fail on plaintext downgrade
+                client.disconnect("retry3");
+                client.connect(null, true);
+                deadline = System.currentTimeMillis() + 3000L;
+                while (client.getFailureKind() != GraffitiWsClient.FailureKind.FRAME_ERROR
+                        && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(20);
+                }
+                assertEquals(GraffitiWsClient.FailureKind.FRAME_ERROR, client.getFailureKind());
+                assertEquals(2, joinCalls.get(), "Repin MUST force fresh Mojang auth instead of leaking old token");
+                assertEquals(List.of(GraffitiProtocol.AUTH_MODE_MOJANG, GraffitiProtocol.AUTH_MODE_MOJANG), observedAuthModes);
             } finally {
                 client.shutdown();
             }
@@ -565,14 +682,16 @@ class GraffitiWsClientTest {
         final SecretKeySpec recvKey;
         final byte[] sendIv;
         final byte[] recvIv;
+        final String mojangServerId;
         long sendSeq = 1L;
         long recvSeq = 1L;
 
-        ServerE2E(SecretKeySpec sendKey, SecretKeySpec recvKey, byte[] sendIv, byte[] recvIv) {
+        ServerE2E(SecretKeySpec sendKey, SecretKeySpec recvKey, byte[] sendIv, byte[] recvIv, String mojangServerId) {
             this.sendKey = sendKey;
             this.recvKey = recvKey;
             this.sendIv = sendIv;
             this.recvIv = recvIv;
+            this.mojangServerId = mojangServerId;
         }
     }
 
@@ -665,7 +784,8 @@ class GraffitiWsClientTest {
                 new SecretKeySpec(okm, 32, 32, "AES"),
                 new SecretKeySpec(okm, 0, 32, "AES"),
                 Arrays.copyOfRange(okm, 68, 72),
-                Arrays.copyOfRange(okm, 64, 68));
+                Arrays.copyOfRange(okm, 64, 68),
+                GraffitiE2E.deriveMojangServerId(transcript));
     }
 
     private static byte[] readEncryptedFrame(InputStream in, ServerE2E e2e) throws Exception {
@@ -677,7 +797,14 @@ class GraffitiWsClientTest {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, e2e.recvKey,
                 new GCMParameterSpec(128, ByteBuffer.allocate(12).put(e2e.recvIv).putLong(enc.seq()).array()));
-        cipher.updateAAD(ByteBuffer.allocate(9).put((byte) 1).putLong(enc.seq()).array());
+        cipher.updateAAD(ByteBuffer.allocate(17)
+                .putShort((short) outer.version())
+                .put((byte) outer.type())
+                .put((byte) outer.flags())
+                .putInt(outer.requestId())
+                .put((byte) 1)
+                .putLong(enc.seq())
+                .array());
         e2e.recvSeq++;
         return cipher.doFinal(enc.ciphertext());
     }
@@ -687,7 +814,14 @@ class GraffitiWsClientTest {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, e2e.sendKey,
                 new GCMParameterSpec(128, ByteBuffer.allocate(12).put(e2e.sendIv).putLong(seq).array()));
-        cipher.updateAAD(ByteBuffer.allocate(9).put((byte) 2).putLong(seq).array());
+        cipher.updateAAD(ByteBuffer.allocate(17)
+                .putShort((short) GraffitiProtocol.PROTOCOL_VERSION)
+                .put((byte) GraffitiProtocol.MSG_ENCRYPTED)
+                .put((byte) 0)
+                .putInt(0)
+                .put((byte) 2)
+                .putLong(seq)
+                .array());
         byte[] ct = cipher.doFinal(innerPlainFrame);
         writeWsBinaryFrame(out, GraffitiProtocol.encodeEncrypted(0, seq, ct));
     }

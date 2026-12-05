@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 
 	"graffiti-server/internal/config"
 )
@@ -124,6 +126,7 @@ type ChallengeResponse struct {
 }
 
 type ApplyRequest struct {
+	RelayTarget     string                  `json:"relay_target,omitempty"`
 	NodeID          string                  `json:"node_id"`
 	PublicKeyBase64 string                  `json:"public_key"`
 	Nonce           string                  `json:"nonce"`
@@ -132,6 +135,7 @@ type ApplyRequest struct {
 }
 
 type StatusRequest struct {
+	RelayTarget     string `json:"relay_target,omitempty"`
 	NodeID          string `json:"node_id"`
 	PublicKeyBase64 string `json:"public_key"`
 	Nonce           string `json:"nonce"`
@@ -162,6 +166,7 @@ type TunnelChallengeMsg struct {
 type TunnelAuthMsg struct {
 	Type            string `json:"type"`
 	Version         int    `json:"version"`
+	RelayTarget     string `json:"relay_target,omitempty"`
 	NodeID          string `json:"node_id"`
 	PublicKeyBase64 string `json:"public_key"`
 	Nonce           string `json:"nonce"`
@@ -176,15 +181,40 @@ type TunnelReadyMsg struct {
 	Error      string `json:"error,omitempty"`
 }
 
-func SignApplyPayload(nonce, nodeID, regHash string) []byte {
-	return []byte(fmt.Sprintf("graffiti-relay-apply-v1\x00%s\x00%s\x00%s", nonce, nodeID, regHash))
+// RelayTargetFromURL нормализует целевой хост релея из URL для привязки подписей (без межрелейного replay).
+func RelayTargetFromURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return strings.ToLower(trimmed)
+	}
+	return CanonicalRelayHost(u.Host, u.Scheme)
 }
 
-func SignStatusPayload(nonce, nodeID string) []byte {
-	return []byte(fmt.Sprintf("graffiti-relay-status-v1\x00%s\x00%s", nonce, nodeID))
+// CanonicalRelayHost нормализует HTTP Host / URL host, убирая стандартный порт 80/443.
+func CanonicalRelayHost(host, scheme string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	switch strings.ToLower(strings.TrimSpace(scheme)) {
+	case "https", "wss":
+		h = strings.TrimSuffix(h, ":443")
+	case "http", "ws":
+		h = strings.TrimSuffix(h, ":80")
+	}
+	return h
 }
 
-func SignTunnelAuthPayload(nonce []byte, nodeID string) []byte {
+func SignApplyPayload(relayTarget, nonce, nodeID, regHash string) []byte {
+	return []byte(fmt.Sprintf("graffiti-relay-apply-v2\x00%s\x00%s\x00%s\x00%s", relayTarget, nonce, nodeID, regHash))
+}
+
+func SignStatusPayload(relayTarget, nonce, nodeID string) []byte {
+	return []byte(fmt.Sprintf("graffiti-relay-status-v2\x00%s\x00%s\x00%s", relayTarget, nonce, nodeID))
+}
+
+func SignTunnelAuthPayload(relayTarget string, nonce []byte, nodeID string) []byte {
 	sum := sha256.Sum256(nonce)
-	return []byte(fmt.Sprintf("graffiti-tunnel-auth-v1\x00%x\x00%s", sum[:], nodeID))
+	return []byte(fmt.Sprintf("graffiti-tunnel-auth-v2\x00%s\x00%x\x00%s", relayTarget, sum[:], nodeID))
 }

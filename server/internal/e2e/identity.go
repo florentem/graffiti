@@ -24,6 +24,10 @@ const (
 	RoomCodeLength = 6
 	// NodeIDHexLen — длина шестнадцатеричного идентификатора узла (12 байт = 96 бит).
 	NodeIDHexLen = 24
+	// InviteFingerprintBytes — длина отпечатка публичного ключа в приглашении (10 байт = 80 бит).
+	InviteFingerprintBytes = 10
+	// InviteFingerprintLength — длина base-31 кодирования 80-битного отпечатка (31^17 > 2^80).
+	InviteFingerprintLength = 17
 )
 
 type keyFile struct {
@@ -134,6 +138,30 @@ func (id *Identity) PubKeyBase64() string {
 	return base64.StdEncoding.EncodeToString(id.PubKey)
 }
 
+// InviteFingerprint возвращает 17-символьный 80-битный отпечаток ключа Ed25519 в CodeAlphabet.
+func (id *Identity) InviteFingerprint() string {
+	if id == nil {
+		return ""
+	}
+	fp, err := KeyFingerprint(id.PubKey)
+	if err != nil {
+		return ""
+	}
+	return fp
+}
+
+// InviteCode формирует полный код приглашения вида CODE-FINGERPRINT для защищённого подключения без MITM.
+func (id *Identity) InviteCode(roomCode string) string {
+	if id == nil || strings.TrimSpace(roomCode) == "" {
+		return ""
+	}
+	code, err := FormatInviteCode(roomCode, id.PubKey)
+	if err != nil {
+		return ""
+	}
+	return code
+}
+
 // VerifySignature проверяет подпись Ed25519 от известного публичного ключа (32 байта).
 func VerifySignature(pubKey, msg, sig []byte) bool {
 	if len(pubKey) != ed25519.PublicKeySize || len(sig) != ed25519.SignatureSize {
@@ -176,22 +204,104 @@ func GenerateRoomCode() (string, error) {
 	return string(out), nil
 }
 
+var (
+	base31Radix = big.NewInt(int64(len(CodeAlphabet)))
+	u80Limit    = new(big.Int).Lsh(big.NewInt(1), InviteFingerprintBytes*8)
+)
+
+// KeyFingerprint вычисляет 80-битный отпечаток публичного ключа Ed25519 в CodeAlphabet (17 символов).
+func KeyFingerprint(pubKey []byte) (string, error) {
+	if len(pubKey) != ed25519.PublicKeySize {
+		return "", errors.New("invalid Ed25519 public key length")
+	}
+	sum := sha256.Sum256(pubKey)
+	val := new(big.Int).SetBytes(sum[:InviteFingerprintBytes])
+	out := make([]byte, InviteFingerprintLength)
+	rem := new(big.Int)
+	for i := InviteFingerprintLength - 1; i >= 0; i-- {
+		val.QuoRem(val, base31Radix, rem)
+		out[i] = CodeAlphabet[rem.Int64()]
+	}
+	return string(out), nil
+}
+
+// ParseKeyFingerprint проверяет 17-символьный отпечаток ключа в CodeAlphabet и декодирует 80 бит.
+func ParseKeyFingerprint(raw string) (string, [InviteFingerprintBytes]byte, error) {
+	var outBytes [InviteFingerprintBytes]byte
+	trimmed := strings.ToUpper(strings.TrimSpace(raw))
+	if len(trimmed) != InviteFingerprintLength {
+		return "", outBytes, fmt.Errorf("fingerprint must be %d characters", InviteFingerprintLength)
+	}
+	val := new(big.Int)
+	for i := 0; i < len(trimmed); i++ {
+		idx := strings.IndexByte(CodeAlphabet, trimmed[i])
+		if idx < 0 {
+			return "", outBytes, fmt.Errorf("fingerprint contains invalid character %q", trimmed[i])
+		}
+		val.Mul(val, base31Radix)
+		val.Add(val, big.NewInt(int64(idx)))
+	}
+	if val.Cmp(u80Limit) >= 0 {
+		return "", outBytes, errors.New("fingerprint value out of 80-bit range")
+	}
+	b := val.Bytes()
+	copy(outBytes[InviteFingerprintBytes-len(b):], b)
+	return trimmed, outBytes, nil
+}
+
+// FormatInviteCode собирает приглашение вида CODE-FINGERPRINT.
+func FormatInviteCode(roomCode string, pubKey []byte) (string, error) {
+	normCode, err := NormalizeRoomCode(roomCode)
+	if err != nil {
+		return "", err
+	}
+	fp, err := KeyFingerprint(pubKey)
+	if err != nil {
+		return "", err
+	}
+	return normCode + "-" + fp, nil
+}
+
+// ParseInviteCode разбирает и проверяет приглашение вида CODE-FINGERPRINT.
+func ParseInviteCode(raw string) (canonical, roomCode, fp string, err error) {
+	trimmed := strings.ToUpper(strings.TrimSpace(raw))
+	parts := strings.Split(trimmed, "-")
+	if len(parts) != 2 {
+		return "", "", "", fmt.Errorf("invite code must have format CODE-FINGERPRINT (%d-%d characters)", RoomCodeLength, InviteFingerprintLength)
+	}
+	normCode, err := NormalizeRoomCode(parts[0])
+	if err != nil {
+		return "", "", "", err
+	}
+	normFP, _, err := ParseKeyFingerprint(parts[1])
+	if err != nil {
+		return "", "", "", err
+	}
+	return normCode + "-" + normFP, normCode, normFP, nil
+}
+
+// NormalizeIPLimitKey нормализует IP для rate-limit и лимитов подключений:
+// снимает IPv4-mapped префикс и сводит IPv6 к /64-подсети.
+func NormalizeIPLimitKey(rawIP string) string {
+	trimmed := strings.TrimSpace(rawIP)
+	if trimmed == "" {
+		return "unknown"
+	}
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().Addr().String() + "/64"
+	}
+	return addr.String()
+}
+
 // HashClientIP возвращает необратимый для узла псевдоним IP игрока (HMAC-SHA256 с секретом релея).
 // Для IPv6 берётся /64-подсеть, чтобы домашний роутер не обходил лимит сменой временного адреса.
 func HashClientIP(hmacSecret []byte, nodeID, rawIP string) string {
-	trimmed := strings.TrimSpace(rawIP)
-	if trimmed == "" {
-		trimmed = "unknown"
-	}
-	normalized := trimmed
-	if addr, err := netip.ParseAddr(trimmed); err == nil {
-		addr = addr.Unmap()
-		if addr.Is6() {
-			normalized = netip.PrefixFrom(addr, 64).Masked().Addr().String() + "/64"
-		} else {
-			normalized = addr.String()
-		}
-	}
+	normalized := NormalizeIPLimitKey(rawIP)
 	mac := hmac.New(sha256.New, hmacSecret)
 	mac.Write([]byte(nodeID))
 	mac.Write([]byte{':'})

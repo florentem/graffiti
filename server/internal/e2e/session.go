@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -28,9 +29,25 @@ const (
 )
 
 var (
-	transcriptDomain = []byte("graffiti-e2e-v1\x00")
-	keyInfoDomain    = []byte("graffiti-e2e-v1-keys\x00")
+	transcriptDomain     = []byte("graffiti-e2e-v1\x00")
+	keyInfoDomain        = []byte("graffiti-e2e-v1-keys\x00")
+	mojangServerIDDomain = []byte("graffiti-mojang-v1\x00")
 )
+
+const (
+	defaultOuterProtoVersion uint16 = 5
+	defaultOuterEncryptedMsg uint8  = 29
+)
+
+// DeriveMojangServerID детерминированно вычисляет Mojang serverId из E2E-транскрипта,
+// не позволяя узлу или релею подсунуть serverId от другого сервера/узла.
+func DeriveMojangServerID(transcript []byte) string {
+	h := sha256.New()
+	h.Write(mojangServerIDDomain)
+	h.Write(transcript)
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:16])
+}
 
 // HandshakeTranscript собирает канонический бинарный транскрипт рукопожатия для подписи Ed25519.
 func HandshakeTranscript(nodePub, clientEcdhPub, clientRandom, serverEcdhPub, serverRandom []byte, roomCode string) []byte {
@@ -84,18 +101,24 @@ func hkdfSHA256(salt, ikm, info []byte, outLen int) []byte {
 
 // Session выполняет шифрование/расшифровку кадров E2E-сессии поверх AES-256-GCM.
 type Session struct {
-	sendAEAD cipher.AEAD
-	recvAEAD cipher.AEAD
-	sendIV   [E2EIVPrefixSize]byte
-	recvIV   [E2EIVPrefixSize]byte
-	sendDir  byte
-	recvDir  byte
+	sendAEAD       cipher.AEAD
+	recvAEAD       cipher.AEAD
+	sendIV         [E2EIVPrefixSize]byte
+	recvIV         [E2EIVPrefixSize]byte
+	sendDir        byte
+	recvDir        byte
+	mojangServerID string
 
 	sendMu  sync.Mutex
 	sendSeq uint64
 
 	recvMu  sync.Mutex
 	recvSeq uint64
+}
+
+// MojangServerID возвращает serverId для Mojang joinServer/hasJoined, привязанный к транскрипту рукопожатия.
+func (s *Session) MojangServerID() string {
+	return s.mojangServerID
 }
 
 func newSessionFromSharedSecret(
@@ -137,9 +160,11 @@ func newSessionFromSharedSecret(
 		return nil, err
 	}
 
+	transcript := HandshakeTranscript(nodePub, clientEcdhPub, clientRandom, serverEcdhPub, serverRandom, roomCode)
 	s := &Session{
-		sendSeq: 1,
-		recvSeq: 1,
+		sendSeq:        1,
+		recvSeq:        1,
+		mojangServerID: DeriveMojangServerID(transcript),
 	}
 	if isServer {
 		s.sendAEAD = n2cAEAD
@@ -253,8 +278,13 @@ func (ci *ClientInitiator) Complete(nodePub, serverEcdhPub, serverRandom, sig []
 	return newSessionFromSharedSecret(false, shared, nodePub, ci.ClientEcdhPub, ci.ClientRandom, serverEcdhPub, serverRandom, ci.RoomCode)
 }
 
-// Seal шифрует полезную нагрузку с автоинкрементом seq.
+// Seal шифрует полезную нагрузку с дефолтным заголовком MsgEncrypted v5.
 func (s *Session) Seal(plaintext []byte) (uint64, []byte, error) {
+	return s.SealWithHeader(defaultOuterProtoVersion, defaultOuterEncryptedMsg, 0, 0, plaintext)
+}
+
+// SealWithHeader шифрует полезную нагрузку, связывая в AAD внешний 8-байтный заголовок, направление и seq.
+func (s *Session) SealWithHeader(version uint16, msgType, flags uint8, reqID uint32, plaintext []byte) (uint64, []byte, error) {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 
@@ -268,16 +298,18 @@ func (s *Session) Seal(plaintext []byte) (uint64, []byte, error) {
 	copy(nonce[0:4], s.sendIV[:])
 	binary.BigEndian.PutUint64(nonce[4:12], seq)
 
-	var aad [9]byte
-	aad[0] = s.sendDir
-	binary.BigEndian.PutUint64(aad[1:9], seq)
-
+	aad := buildEncryptedAAD(version, msgType, flags, reqID, s.sendDir, seq)
 	ct := s.sendAEAD.Seal(nil, nonce[:], plaintext, aad[:])
 	return seq, ct, nil
 }
 
-// Open проверяет строгую монотонность seq и расшифровывает сообщение.
+// Open проверяет строгую монотонность seq и расшифровывает сообщение с дефолтным внешним заголовком.
 func (s *Session) Open(seq uint64, ciphertext []byte) ([]byte, error) {
+	return s.OpenWithHeader(defaultOuterProtoVersion, defaultOuterEncryptedMsg, 0, 0, seq, ciphertext)
+}
+
+// OpenWithHeader расшифровывает сообщение, сверяя полный внешний заголовок, направление и строгий seq.
+func (s *Session) OpenWithHeader(version uint16, msgType, flags uint8, reqID uint32, seq uint64, ciphertext []byte) ([]byte, error) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
 
@@ -292,16 +324,24 @@ func (s *Session) Open(seq uint64, ciphertext []byte) ([]byte, error) {
 	copy(nonce[0:4], s.recvIV[:])
 	binary.BigEndian.PutUint64(nonce[4:12], seq)
 
-	var aad [9]byte
-	aad[0] = s.recvDir
-	binary.BigEndian.PutUint64(aad[1:9], seq)
-
+	aad := buildEncryptedAAD(version, msgType, flags, reqID, s.recvDir, seq)
 	pt, err := s.recvAEAD.Open(nil, nonce[:], ciphertext, aad[:])
 	if err != nil {
 		return nil, fmt.Errorf("E2E decrypt failed: %w", err)
 	}
 	s.recvSeq++
 	return pt, nil
+}
+
+func buildEncryptedAAD(version uint16, msgType, flags uint8, reqID uint32, dir byte, seq uint64) [17]byte {
+	var aad [17]byte
+	binary.BigEndian.PutUint16(aad[0:2], version)
+	aad[2] = msgType
+	aad[3] = flags
+	binary.BigEndian.PutUint32(aad[4:8], reqID)
+	aad[8] = dir
+	binary.BigEndian.PutUint64(aad[9:17], seq)
+	return aad
 }
 
 func isAllZero(b []byte) bool {

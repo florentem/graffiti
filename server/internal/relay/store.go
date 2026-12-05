@@ -23,14 +23,19 @@ const (
 	StatusApproved = "approved"
 	StatusRejected = "rejected"
 	StatusBanned   = "banned"
+
+	defaultMaxPendingPerIP = 3
+	defaultPendingTTL      = 72 * time.Hour
 )
 
 var (
-	ErrNotFound  = errors.New("node not found")
-	ErrAmbiguous = errors.New("ambiguous node selector")
-	ErrQueueFull = errors.New("relay pending queue is full")
-	ErrBanned    = errors.New("node is banned from relay")
-	ErrNoPending = errors.New("node has no pending application or update")
+	ErrNotFound          = errors.New("node not found")
+	ErrAmbiguous         = errors.New("ambiguous node selector")
+	ErrQueueFull         = errors.New("relay pending queue is full")
+	ErrTooManyPendingIP  = errors.New("too many pending applications from your IP")
+	ErrDraftHashMismatch = errors.New("draft hash mismatch: application changed before approve")
+	ErrBanned            = errors.New("node is banned from relay")
+	ErrNoPending         = errors.New("node has no pending application or update")
 )
 
 // CooldownError сообщает, сколько времени осталось до разрешённой повторной подачи заявки.
@@ -170,6 +175,7 @@ func applyRelayMigrations(ctx context.Context, db *sql.DB) error {
 			draft_hash TEXT NOT NULL DEFAULT '',
 			draft_submitted_at_ms INTEGER NOT NULL DEFAULT 0,
 			draft_ip TEXT NOT NULL DEFAULT '',
+			draft_limit_ip TEXT NOT NULL DEFAULT '',
 			has_pending_update INTEGER NOT NULL DEFAULT 0,
 			reject_reason TEXT NOT NULL DEFAULT '',
 			ban_reason TEXT NOT NULL DEFAULT '',
@@ -198,7 +204,38 @@ func applyRelayMigrations(ctx context.Context, db *sql.DB) error {
 			return fmt.Errorf("relay migration failed: %w", err)
 		}
 	}
+	if err := ensureNodeColumn(ctx, db, "draft_limit_ip", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_nodes_draft_limit_ip ON nodes(status, draft_limit_ip);`); err != nil {
+		return fmt.Errorf("relay index migration failed: %w", err)
+	}
 	return nil
+}
+
+func ensureNodeColumn(ctx context.Context, db *sql.DB, colName, colDef string) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(nodes);`)
+	if err != nil {
+		return fmt.Errorf("inspect nodes columns: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == colName {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE nodes ADD COLUMN %s %s;`, colName, colDef))
+	return err
 }
 
 func ensureHMACSecret(ctx context.Context, db *sql.DB) ([]byte, error) {
@@ -240,6 +277,7 @@ func (s *Store) SubmitApplication(
 	nodeID := e2e.DeriveNodeID(pubKey)
 	regHash := validReg.Hash()
 	nowMs := time.Now().UnixMilli()
+	limitIP := e2e.NormalizeIPLimitKey(remoteIP)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -247,18 +285,29 @@ func (s *Store) SubmitApplication(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := purgeExpiredPendingTx(ctx, tx, nowMs); err != nil {
+		return NodeRecord{}, false, err
+	}
+
 	rec, exists, err := getNodeByIDTx(ctx, tx, nodeID)
 	if err != nil {
 		return NodeRecord{}, false, err
 	}
 
 	if !exists {
-		pendingCnt, err := countPendingQueueTx(ctx, tx)
+		pendingCnt, err := countNewPendingTx(ctx, tx)
 		if err != nil {
 			return NodeRecord{}, false, err
 		}
 		if maxPendingQueue > 0 && pendingCnt >= maxPendingQueue {
 			return NodeRecord{}, false, ErrQueueFull
+		}
+		ipPendingCnt, err := countPendingByIPTx(ctx, tx, limitIP)
+		if err != nil {
+			return NodeRecord{}, false, err
+		}
+		if ipPendingCnt >= defaultMaxPendingPerIP {
+			return NodeRecord{}, false, ErrTooManyPendingIP
 		}
 		if defaultMaxClients <= 0 {
 			defaultMaxClients = 64
@@ -267,12 +316,12 @@ func (s *Store) SubmitApplication(
 			INSERT INTO nodes(
 				node_id, public_key, status, code,
 				draft_node_name, draft_contact, draft_purpose, draft_audience,
-				draft_hash, draft_submitted_at_ms, draft_ip, has_pending_update,
+				draft_hash, draft_submitted_at_ms, draft_ip, draft_limit_ip, has_pending_update,
 				max_clients, last_submit_at_ms, last_seen_at_ms, created_at_ms, updated_at_ms
-			) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+			) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
 			nodeID, pubKey, StatusPending,
 			validReg.NodeName, validReg.Contact, validReg.Purpose, validReg.Audience,
-			regHash, nowMs, remoteIP, defaultMaxClients, nowMs, nowMs, nowMs, nowMs,
+			regHash, nowMs, remoteIP, limitIP, defaultMaxClients, nowMs, nowMs, nowMs, nowMs,
 		)
 		if err != nil {
 			return NodeRecord{}, false, err
@@ -313,22 +362,27 @@ func (s *Store) SubmitApplication(
 			return rec, false, err
 		}
 		if !rec.HasPendingUpdate {
-			pendingCnt, err := countPendingQueueTx(ctx, tx)
+			// Обновления одобренных узлов изолированы отдельной квотой от спама новых ключей.
+			updCap := maxPendingQueue
+			if updCap < 64 {
+				updCap = 64
+			}
+			updCnt, err := countUpdatePendingTx(ctx, tx)
 			if err != nil {
 				return NodeRecord{}, false, err
 			}
-			if maxPendingQueue > 0 && pendingCnt >= maxPendingQueue {
+			if updCnt >= updCap {
 				return NodeRecord{}, false, ErrQueueFull
 			}
 		}
 		_, err = tx.ExecContext(ctx, `
 			UPDATE nodes SET
 				draft_node_name = ?, draft_contact = ?, draft_purpose = ?, draft_audience = ?,
-				draft_hash = ?, draft_submitted_at_ms = ?, draft_ip = ?,
+				draft_hash = ?, draft_submitted_at_ms = ?, draft_ip = ?, draft_limit_ip = ?,
 				has_pending_update = 1, reject_reason = '', last_submit_at_ms = ?, last_seen_at_ms = ?, updated_at_ms = ?
 			WHERE node_id = ?`,
 			validReg.NodeName, validReg.Contact, validReg.Purpose, validReg.Audience,
-			regHash, nowMs, remoteIP, nowMs, nowMs, nowMs, nodeID,
+			regHash, nowMs, remoteIP, limitIP, nowMs, nowMs, nowMs, nodeID,
 		)
 		if err != nil {
 			return NodeRecord{}, false, err
@@ -358,23 +412,30 @@ func (s *Store) SubmitApplication(
 		return rec, false, err
 	}
 	if rec.Status == StatusRejected {
-		pendingCnt, err := countPendingQueueTx(ctx, tx)
+		pendingCnt, err := countNewPendingTx(ctx, tx)
 		if err != nil {
 			return NodeRecord{}, false, err
 		}
 		if maxPendingQueue > 0 && pendingCnt >= maxPendingQueue {
 			return NodeRecord{}, false, ErrQueueFull
 		}
+		ipPendingCnt, err := countPendingByIPTx(ctx, tx, limitIP)
+		if err != nil {
+			return NodeRecord{}, false, err
+		}
+		if ipPendingCnt >= defaultMaxPendingPerIP {
+			return NodeRecord{}, false, ErrTooManyPendingIP
+		}
 	}
 
 	_, err = tx.ExecContext(ctx, `
 		UPDATE nodes SET
 			status = ?, draft_node_name = ?, draft_contact = ?, draft_purpose = ?, draft_audience = ?,
-			draft_hash = ?, draft_submitted_at_ms = ?, draft_ip = ?,
+			draft_hash = ?, draft_submitted_at_ms = ?, draft_ip = ?, draft_limit_ip = ?,
 			has_pending_update = 0, reject_reason = '', last_submit_at_ms = ?, last_seen_at_ms = ?, updated_at_ms = ?
 		WHERE node_id = ?`,
 		StatusPending, validReg.NodeName, validReg.Contact, validReg.Purpose, validReg.Audience,
-		regHash, nowMs, remoteIP, nowMs, nowMs, nowMs, nodeID,
+		regHash, nowMs, remoteIP, limitIP, nowMs, nowMs, nowMs, nodeID,
 	)
 	if err != nil {
 		return NodeRecord{}, false, err
@@ -484,13 +545,11 @@ func (s *Store) ResolveSelector(ctx context.Context, selector string) (NodeRecor
 }
 
 // Approve одобряет первичную заявку (генерируя 6-символьный код) или применяет pending_update существующего узла.
-func (s *Store) Approve(ctx context.Context, selector string) (ApproveResult, error) {
-	rec, err := s.ResolveSelector(ctx, selector)
+// Если передан expectedHash (не короче 8 hex-символов), сверяет его с актуальным draft_hash внутри транзакции (защита от TOCTOU).
+func (s *Store) Approve(ctx context.Context, selector, expectedHash string) (ApproveResult, error) {
+	resolved, err := s.ResolveSelector(ctx, selector)
 	if err != nil {
 		return ApproveResult{}, err
-	}
-	if rec.Status == StatusBanned {
-		return ApproveResult{}, fmt.Errorf("%w (unban first)", ErrBanned)
 	}
 
 	nowMs := time.Now().UnixMilli()
@@ -499,6 +558,22 @@ func (s *Store) Approve(ctx context.Context, selector string) (ApproveResult, er
 		return ApproveResult{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	rec, exists, err := getNodeByIDTx(ctx, tx, resolved.NodeID)
+	if err != nil {
+		return ApproveResult{}, err
+	}
+	if !exists {
+		return ApproveResult{}, ErrNotFound
+	}
+	if rec.Status == StatusBanned {
+		return ApproveResult{}, fmt.Errorf("%w (unban first)", ErrBanned)
+	}
+	if hashFilter := strings.ToLower(strings.TrimSpace(expectedHash)); hashFilter != "" {
+		if len(hashFilter) < 8 || !strings.HasPrefix(strings.ToLower(rec.DraftHash), hashFilter) {
+			return ApproveResult{}, ErrDraftHashMismatch
+		}
+	}
 
 	if rec.Status == StatusApproved {
 		if !rec.HasPendingUpdate {
@@ -929,13 +1004,41 @@ func getNodeByIDTx(ctx context.Context, tx *sql.Tx, nodeID string) (NodeRecord, 
 	return rec, true, nil
 }
 
-func countPendingQueueTx(ctx context.Context, tx *sql.Tx) (int, error) {
+func countNewPendingTx(ctx context.Context, tx *sql.Tx) (int, error) {
 	var n int
 	err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM nodes WHERE status = ? OR has_pending_update = 1`,
+		`SELECT COUNT(*) FROM nodes WHERE status = ?`,
 		StatusPending,
 	).Scan(&n)
 	return n, err
+}
+
+func countUpdatePendingTx(ctx context.Context, tx *sql.Tx) (int, error) {
+	var n int
+	err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM nodes WHERE status = ? AND has_pending_update = 1`,
+		StatusApproved,
+	).Scan(&n)
+	return n, err
+}
+
+func countPendingByIPTx(ctx context.Context, tx *sql.Tx, limitIP string) (int, error) {
+	var n int
+	err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM nodes WHERE status = ? AND draft_limit_ip = ?`,
+		StatusPending, limitIP,
+	).Scan(&n)
+	return n, err
+}
+
+func purgeExpiredPendingTx(ctx context.Context, tx *sql.Tx, nowMs int64) error {
+	cutoff := nowMs - int64(defaultPendingTTL/time.Millisecond)
+	_, err := tx.ExecContext(ctx, `
+		DELETE FROM nodes
+		WHERE status = ? AND approved_at_ms = 0 AND draft_submitted_at_ms > 0 AND draft_submitted_at_ms < ?`,
+		StatusPending, cutoff,
+	)
+	return err
 }
 
 func generateUniqueCodeTx(ctx context.Context, tx *sql.Tx) (string, error) {

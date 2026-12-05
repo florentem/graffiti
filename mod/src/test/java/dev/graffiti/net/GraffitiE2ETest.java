@@ -30,7 +30,7 @@ class GraffitiE2ETest {
     };
 
     @Test
-    void roomCodeValidationRejectsAmbiguousCharsAndWrongLength() {
+    void roomCodeAndInviteValidationRejectsAmbiguousCharsBareCodesAndControlRunes() throws Exception {
         assertEquals("K7M4P2", GraffitiE2E.normalizeRoomCode(" k7m4p2 "));
         assertThrows(IllegalArgumentException.class, () -> GraffitiE2E.normalizeRoomCode("AB0DEF"));
         assertThrows(IllegalArgumentException.class, () -> GraffitiE2E.normalizeRoomCode("ABODEF"));
@@ -39,6 +39,21 @@ class GraffitiE2ETest {
         assertThrows(IllegalArgumentException.class, () -> GraffitiE2E.normalizeRoomCode("ABLDEF"));
         assertThrows(IllegalArgumentException.class, () -> GraffitiE2E.normalizeRoomCode("SHORT"));
         assertFalse(GraffitiE2E.isValidRoomCode("TOO_LONG"));
+
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        byte[] spki = kp.getPublic().getEncoded();
+        byte[] rawPub = Arrays.copyOfRange(spki, ED25519_SPKI_PREFIX.length, spki.length);
+        String invite = GraffitiE2E.formatInviteCode("k7m4p2", rawPub);
+        GraffitiE2E.ParsedInvite parsed = GraffitiE2E.parseInviteCode(" " + invite.toLowerCase() + " ");
+        assertEquals(invite, parsed.canonicalInvite());
+        assertEquals("K7M4P2", parsed.roomCode());
+        assertEquals(17, parsed.fingerprint().length());
+        // Bare 6-char room code without key fingerprint must fail invite parsing.
+        assertFalse(GraffitiE2E.isValidInviteCode("K7M4P2"));
+        assertThrows(IllegalArgumentException.class, () -> GraffitiE2E.parseInviteCode("K7M4P2"));
+
+        // Text sanitization strips § color formatting and Bidi characters.
+        assertEquals("Clean Host!", GraffitiE2E.sanitizeDisplayText("§4Clean §lHost!\u202E"));
     }
 
     @Test
@@ -108,25 +123,45 @@ class GraffitiE2ETest {
         byte[] c2nIv = Arrays.copyOfRange(okm, 64, 68);
         byte[] n2cIv = Arrays.copyOfRange(okm, 68, 72);
 
-        // Client seals -> Server decrypts
+        // Client seals -> Server decrypts (with full 17-byte outer-header-bound AAD)
         GraffitiE2E.SealedPacket p1 = cliSess.seal("hello e2e".getBytes(StandardCharsets.UTF_8));
         assertEquals(1L, p1.seq());
+        assertEquals(32, cliSess.mojangServerId().length());
+        assertEquals(GraffitiE2E.deriveMojangServerId(transcript), cliSess.mojangServerId());
         Cipher dec = Cipher.getInstance("AES/GCM/NoPadding");
         dec.init(Cipher.DECRYPT_MODE, c2nKey,
                 new GCMParameterSpec(128, ByteBuffer.allocate(12).put(c2nIv).putLong(p1.seq()).array()));
-        dec.updateAAD(ByteBuffer.allocate(9).put((byte) 1).putLong(p1.seq()).array());
+        dec.updateAAD(ByteBuffer.allocate(17)
+                .putShort((short) GraffitiProtocol.PROTOCOL_VERSION)
+                .put((byte) GraffitiProtocol.MSG_ENCRYPTED)
+                .put((byte) 0)
+                .putInt(0)
+                .put((byte) 1)
+                .putLong(p1.seq())
+                .array());
         assertEquals("hello e2e", new String(dec.doFinal(p1.ciphertext()), StandardCharsets.UTF_8));
 
-        // Server seals -> Client decrypts; replay or tamper fails
+        // Server seals -> Client decrypts; outer header tamper, replay, or ciphertext tamper fails
         Cipher enc = Cipher.getInstance("AES/GCM/NoPadding");
         enc.init(Cipher.ENCRYPT_MODE, n2cKey,
                 new GCMParameterSpec(128, ByteBuffer.allocate(12).put(n2cIv).putLong(1L).array()));
-        enc.updateAAD(ByteBuffer.allocate(9).put((byte) 2).putLong(1L).array());
+        enc.updateAAD(ByteBuffer.allocate(17)
+                .putShort((short) GraffitiProtocol.PROTOCOL_VERSION)
+                .put((byte) GraffitiProtocol.MSG_ENCRYPTED)
+                .put((byte) 0)
+                .putInt(0)
+                .put((byte) 2)
+                .putLong(1L)
+                .array());
         byte[] ct = enc.doFinal("node ack".getBytes(StandardCharsets.UTF_8));
 
         byte[] tampered = Arrays.copyOf(ct, ct.length);
         tampered[0] ^= (byte) 0xFF;
         assertThrows(Exception.class, () -> cliSess.open(1L, tampered));
+        assertThrows(Exception.class, () -> cliSess.openWithHeader(
+                GraffitiProtocol.PROTOCOL_VERSION, GraffitiProtocol.MSG_ENCRYPTED, 1, 0, 1L, ct));
+        assertThrows(Exception.class, () -> cliSess.openWithHeader(
+                GraffitiProtocol.PROTOCOL_VERSION, GraffitiProtocol.MSG_ENCRYPTED, 0, 42, 1L, ct));
         assertEquals("node ack", new String(cliSess.open(1L, ct), StandardCharsets.UTF_8));
         assertThrows(Exception.class, () -> cliSess.open(1L, ct));
     }

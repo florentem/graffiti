@@ -120,9 +120,19 @@ public final class GraffitiWsClient {
         CLOSED_BY_SERVER
     }
 
-    private record CachedSession(String targetPinKey, UUID uuid, String username, String token, long expiresAtUnixMs, long maxValidUntilUnixMs) {
-        boolean isReusableFor(String pinKey, UUID targetUuid, long nowUnixMs) {
+    private record CachedSession(
+            String targetPinKey,
+            String nodePubKeyBase64,
+            UUID uuid,
+            String username,
+            String token,
+            long expiresAtUnixMs,
+            long maxValidUntilUnixMs) {
+        boolean isReusableFor(String pinKey, String nodePubKey, UUID targetUuid, long nowUnixMs) {
             return Objects.equals(pinKey, targetPinKey)
+                    && nodePubKey != null
+                    && !nodePubKey.isEmpty()
+                    && Objects.equals(nodePubKey, nodePubKeyBase64)
                     && uuid.equals(targetUuid)
                     && token != null
                     && !token.isEmpty()
@@ -578,6 +588,15 @@ public final class GraffitiWsClient {
         }
     }
 
+    public void clearCachedSession(String pinKey) {
+        if (pinKey == null || pinKey.isEmpty()) {
+            return;
+        }
+        synchronized (lock) {
+            cachedSessions.remove(pinKey);
+        }
+    }
+
     public boolean sendWorldContext(
             String rawAddress,
             String dimId,
@@ -866,11 +885,16 @@ public final class GraffitiWsClient {
             abortAndFail(gen, FailureKind.FRAME_ERROR, "Plaintext frame rejected after E2E handshake");
             return;
         }
+        if (outer.flags() != 0 || outer.requestId() != 0) {
+            abortAndFail(gen, FailureKind.FRAME_ERROR, "Invalid encrypted wrapper header");
+            return;
+        }
 
         GraffitiProtocol.Frame frame;
         try {
             GraffitiProtocol.EncryptedPayload enc = GraffitiProtocol.decodeEncrypted(outer.payload());
-            byte[] innerBytes = sess.open(enc.seq(), enc.ciphertext());
+            byte[] innerBytes = sess.openWithHeader(
+                    outer.version(), outer.type(), outer.flags(), outer.requestId(), enc.seq(), enc.ciphertext());
             frame = GraffitiProtocol.decodeFrame(innerBytes);
         } catch (Exception e) {
             LOGGER.warn("E2E decryption or framing error: {}", e.getMessage());
@@ -947,41 +971,32 @@ public final class GraffitiWsClient {
             abortAndFail(gen, FailureKind.FRAME_ERROR, "Unexpected E2EResponse");
             return;
         }
+        GraffitiProtocol.E2EResponse resp;
         GraffitiE2E.Session session;
+        String actualFp;
         try {
-            GraffitiProtocol.E2EResponse resp = GraffitiProtocol.decodeE2EResponse(payload);
+            resp = GraffitiProtocol.decodeE2EResponse(payload);
             session = initiator.complete(resp.nodePubKey(), resp.serverEcdhPub(), resp.serverRandom(), resp.signature());
+            actualFp = GraffitiE2E.keyFingerprint(resp.nodePubKey());
         } catch (Exception e) {
             abortAndFail(gen, FailureKind.FRAME_ERROR, "E2E verification failed: " + e.getMessage());
             return;
         }
 
         String pinKey = target.pinKey();
+        String expectedFp = target.expectedFingerprint();
+        if (expectedFp != null && !expectedFp.isEmpty() && !expectedFp.equals(actualFp)) {
+            LOGGER.error("SECURITY WARNING: Host Ed25519 key fingerprint mismatch for {} (expected={}, actual={}, node_id={})",
+                    pinKey, expectedFp, actualFp, session.nodeId());
+            failHostKeyMismatch(gen, session.nodeId());
+            return;
+        }
+
         String actualPubB64 = session.nodePubKeyBase64();
         String pinned = config.getPinnedNodeKey(pinKey);
         if (pinned != null && !pinned.equals(actualPubB64)) {
             LOGGER.error("SECURITY WARNING: Host Ed25519 key mismatch for {} (node_id={})", pinKey, session.nodeId());
-            synchronized (lock) {
-                if (gen != connectionGeneration) {
-                    return;
-                }
-                mismatchNodeId = session.nodeId();
-                autoReconnectEligible = false;
-            }
-            WebSocket toAbort;
-            synchronized (lock) {
-                toAbort = activeSocket;
-            }
-            if (toAbort != null) {
-                toAbort.abort();
-            }
-            handleConnectFailure(gen, FailureKind.HOST_KEY_MISMATCH,
-                    GraffitiText.tr("graffiti.ws.status.host_key_mismatch", session.nodeId()));
-            synchronized (lock) {
-                if (gen == connectionGeneration) {
-                    autoReconnectEligible = false;
-                }
-            }
+            failHostKeyMismatch(gen, session.nodeId());
             return;
         }
         if (pinned == null) {
@@ -997,6 +1012,30 @@ public final class GraffitiWsClient {
             this.connectedNodeId = session.nodeId();
         }
         sendBytes(gen, GraffitiProtocol.encodeHello(nextReqId(), clientModVersion));
+    }
+
+    private void failHostKeyMismatch(int gen, String nodeId) {
+        synchronized (lock) {
+            if (gen != connectionGeneration) {
+                return;
+            }
+            mismatchNodeId = nodeId;
+            autoReconnectEligible = false;
+        }
+        WebSocket toAbort;
+        synchronized (lock) {
+            toAbort = activeSocket;
+        }
+        if (toAbort != null) {
+            toAbort.abort();
+        }
+        handleConnectFailure(gen, FailureKind.HOST_KEY_MISMATCH,
+                GraffitiText.tr("graffiti.ws.status.host_key_mismatch", nodeId));
+        synchronized (lock) {
+            if (gen == connectionGeneration) {
+                autoReconnectEligible = false;
+            }
+        }
     }
 
     private void abortAndFail(int gen, FailureKind kind, String reason) {
@@ -1016,17 +1055,27 @@ public final class GraffitiWsClient {
 
         MojangAuthenticator.SessionCredentials creds;
         CachedSession reusable = null;
+        String transcriptServerId;
         synchronized (lock) {
-            if (gen != connectionGeneration || currentCredentials == null) {
+            if (gen != connectionGeneration || currentCredentials == null || e2eSession == null) {
                 return;
             }
-            if (challenge.nodeName() != null && !challenge.nodeName().isBlank()) {
-                connectedNodeName = challenge.nodeName();
+            transcriptServerId = e2eSession.mojangServerId();
+            String nodePub = e2eSession.nodePubKeyBase64();
+            if (!transcriptServerId.equals(challenge.serverId())) {
+                LOGGER.error("SECURITY WARNING: Node sent untrusted Mojang serverId differing from E2E transcript");
+                executor.execute(() -> abortAndFail(gen, FailureKind.FRAME_ERROR,
+                        "Node sent invalid Mojang challenge serverId"));
+                return;
+            }
+            String cleanName = GraffitiE2E.sanitizeDisplayText(challenge.nodeName());
+            if (!cleanName.isBlank()) {
+                connectedNodeName = cleanName;
             }
             creds = currentCredentials;
             String pinKey = currentTarget != null ? currentTarget.pinKey() : "";
             CachedSession candidate = cachedSessions.get(pinKey);
-            if (candidate != null && candidate.isReusableFor(pinKey, creds.uuid(), nowMs)) {
+            if (candidate != null && candidate.isReusableFor(pinKey, nodePub, creds.uuid(), nowMs)) {
                 reusable = candidate;
                 usedTokenAuthInAttempt = true;
             }
@@ -1039,10 +1088,10 @@ public final class GraffitiWsClient {
             return;
         }
 
-        // Выполняем joinServer асинхронно в executor, чтобы не блокировать сокет или главный поток.
+        // Выполняем joinServer со serverId, вычисленным локально из E2E-транскрипта (защита от relay-проброса Mojang).
         CompletableFuture.runAsync(() -> {
             try {
-                authenticator.joinServer(minecraft, creds, challenge.serverId());
+                authenticator.joinServer(minecraft, creds, transcriptServerId);
                 sendBytes(gen, GraffitiProtocol.encodeAuthMojang(nextReqId(), creds.username()));
             } catch (Exception e) {
                 boolean missingToken = creds.accessToken() == null || creds.accessToken().isBlank();
@@ -1068,8 +1117,10 @@ public final class GraffitiWsClient {
                 return;
             }
             String pinKey = currentTarget != null ? currentTarget.pinKey() : "";
+            String nodePub = e2eSession != null ? e2eSession.nodePubKeyBase64() : "";
             cachedSessions.put(pinKey, new CachedSession(
                     pinKey,
+                    nodePub,
                     ack.uuid(),
                     ack.username(),
                     ack.sessionToken(),
@@ -1111,6 +1162,7 @@ public final class GraffitiWsClient {
             if (prev != null && pong.sessionExpiresAtUnixMs() > 0) {
                 cachedSessions.put(pinKey, new CachedSession(
                         prev.targetPinKey(),
+                        prev.nodePubKeyBase64(),
                         prev.uuid(),
                         prev.username(),
                         prev.token(),

@@ -35,13 +35,23 @@ class GraffitiConfigTest {
         assertEquals("wss://grfft.mooo.com:8443", cfg.getRelayUrl());
         assertEquals(GraffitiConfig.TargetKind.UNCONFIGURED, cfg.resolveTarget("play.pepeland.net").kind());
 
-        // Binding room codes per MC server resolves to /ws/room/<CODE>.
-        assertEquals("K7M4P2", cfg.setRoomCodeForServer("Play.Pepeland.NET", "k7m4p2"));
+        // Binding invite codes (CODE-FINGERPRINT) per MC server resolves to /ws/room/<CODE> with pinned fingerprint.
+        byte[] fakePub = new byte[32];
+        for (int i = 0; i < fakePub.length; i++) {
+            fakePub[i] = (byte) (i + 1);
+        }
+        String sampleInvite = dev.graffiti.net.GraffitiE2E.formatInviteCode("k7m4p2", fakePub);
+        String expectedFp = dev.graffiti.net.GraffitiE2E.keyFingerprint(fakePub);
+        assertEquals(sampleInvite, cfg.setRoomCodeForServer("Play.Pepeland.NET", sampleInvite.toLowerCase()));
         GraffitiConfig.ConnectionTarget target = cfg.resolveTarget("play.pepeland.net:25565");
         assertEquals(GraffitiConfig.TargetKind.RELAY_ROOM, target.kind());
         assertEquals("K7M4P2", target.roomCode());
+        assertEquals(expectedFp, target.expectedFingerprint());
         assertEquals("wss://grfft.mooo.com:8443/ws/room/K7M4P2", target.uri().toString());
         assertEquals("room:K7M4P2", target.pinKey());
+
+        // Bare 6-char room code without key fingerprint must be rejected cleanly.
+        assertThrows(IllegalArgumentException.class, () -> cfg.setRoomCodeForServer("Play.Pepeland.NET", "K7M4P2"));
 
         assertTrue(cfg.clearRoomCodeForServer("play.pepeland.net:25565"));
         assertEquals(GraffitiConfig.TargetKind.UNCONFIGURED, cfg.resolveTarget("play.pepeland.net").kind());

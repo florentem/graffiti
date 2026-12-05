@@ -3,6 +3,7 @@ package dev.graffiti.world;
 import dev.graffiti.config.GraffitiConfig;
 import dev.graffiti.i18n.GraffitiText;
 import dev.graffiti.mixin.BiomeManagerAccessor;
+import dev.graffiti.net.GraffitiE2E;
 import dev.graffiti.net.GraffitiProtocol;
 import dev.graffiti.net.GraffitiWsClient;
 import dev.graffiti.net.MojangAuthBridge;
@@ -931,7 +932,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         return GraffitiText.tr("graffiti.chat.reconnect_started", resolvedTarget.displayTarget());
     }
 
-    /** Привязывает 6-символьный код узла к текущему сетевому MC-серверу и сразу подключается. */
+    /** Привязывает приглашение вида CODE-FINGERPRINT к текущему сетевому MC-серверу и сразу подключается. */
     public String setRoomCodeForCurrentServer(Minecraft client, String rawCode) {
         evaluateTarget(client, client.getConnection());
         if (rawAddress == null || rawAddress.isBlank()
@@ -944,9 +945,11 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             throw new IllegalStateException(GraffitiText.tr("graffiti.cmd.code.multiplayer_required"));
         }
         String normAddr = ServerAddressUtil.normalizeForDisplay(rawAddress);
-        String code = config.setRoomCodeForServer(normAddr, rawCode);
+        String oldPin = "room:" + GraffitiE2E.parseInviteCode(rawCode).roomCode();
+        wsClient.clearCachedSession(oldPin);
+        String invite = config.setRoomCodeForServer(normAddr, rawCode);
         requestReconnect(client);
-        return code;
+        return invite;
     }
 
     /** Отвязывает код узла от текущего сетевого MC-сервера и отключает синхронизацию. */
@@ -956,6 +959,9 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         if (normAddr.isEmpty()) {
             return false;
         }
+        if (resolvedTarget != null && !resolvedTarget.pinKey().isEmpty()) {
+            wsClient.clearCachedSession(resolvedTarget.pinKey());
+        }
         boolean removed = config.clearRoomCodeForServer(normAddr);
         wsClient.disconnect(GraffitiText.tr("graffiti.ws.disconnect.reconnect"));
         connectionAttemptedForCurrentMcServer = false;
@@ -964,12 +970,21 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         return removed;
     }
 
-    /** Сбрасывает закреплённый ключ Ed25519 для текущего сервера/кода и переподключается (после смены ключа узла). */
+    public boolean isRelayInviteTargetForCurrentServer(Minecraft client) {
+        evaluateTarget(client, client.getConnection());
+        return resolvedTarget != null && resolvedTarget.kind() == GraffitiConfig.TargetKind.RELAY_ROOM;
+    }
+
+    /** Сбрасывает закреплённый ключ Ed25519 для прямого сервера и переподключается. */
     public boolean trustHostKeyForCurrentServer(Minecraft client) {
         evaluateTarget(client, client.getConnection());
         if (resolvedTarget == null || resolvedTarget.pinKey().isEmpty()) {
             return false;
         }
+        if (resolvedTarget.kind() == GraffitiConfig.TargetKind.RELAY_ROOM) {
+            return false;
+        }
+        wsClient.clearCachedSession(resolvedTarget.pinKey());
         boolean cleared = config.clearPinnedNodeKey(resolvedTarget.pinKey());
         requestReconnect(client);
         return cleared;

@@ -24,14 +24,22 @@ import (
 )
 
 const (
-	defaultRelayWriteTimeout = 10 * time.Second
-	tunnelPingInterval       = 25 * time.Second
-	tunnelReadTimeout        = 90 * time.Second
-	roomReadTimeout          = 210 * time.Second
-	clientSendQueueSize      = 64
-	tunnelSendQueueSize      = 512
-	maxIssuedNonces          = 4096
-	challengeTTL             = 60 * time.Second
+	defaultRelayWriteTimeout    = 10 * time.Second
+	tunnelPingInterval          = 25 * time.Second
+	tunnelReadTimeout           = 90 * time.Second
+	roomReadTimeout             = 210 * time.Second
+	firstFrameReadTimeout       = 5 * time.Second
+	firstFrameMaxBytes          = 4096
+	clientSendQueueSize         = 64
+	tunnelCtrlQueueSize         = 256
+	streamUploadQueueFrames     = 32
+	streamUploadQueueMaxBytes   = 2 * 1024 * 1024
+	streamUploadFramesPerSec    = 90.0
+	streamUploadFrameBurst      = 90.0
+	streamUploadBytesPerSec     = 4.0 * 1024 * 1024
+	streamUploadByteBurst       = 4.0 * 1024 * 1024
+	maxIssuedNonces             = 4096
+	challengeTTL                = 60 * time.Second
 )
 
 // OnlineTunnelStats содержит оперативную статистику подключённого узла.
@@ -144,10 +152,8 @@ func newIPRateLimiter(perMin, burst int) *ipRateLimiter {
 	}
 }
 
-func (l *ipRateLimiter) allow(ip string) bool {
-	if ip == "" {
-		ip = "unknown"
-	}
+func (l *ipRateLimiter) allow(rawIP string) bool {
+	ip := e2e.NormalizeIPLimitKey(rawIP)
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -169,6 +175,36 @@ func (l *ipRateLimiter) allow(ip string) bool {
 		l.buckets[ip] = b
 	}
 	return b.allow(now)
+}
+
+type streamLimiter struct {
+	bucket ipBucket
+}
+
+func newStreamLimiter(perSec, burst float64) *streamLimiter {
+	return &streamLimiter{
+		bucket: ipBucket{
+			tokens:    burst,
+			lastCheck: time.Now(),
+			rate:      perSec,
+			burst:     burst,
+		},
+	}
+}
+
+func (sl *streamLimiter) allowN(n float64) bool {
+	now := time.Now()
+	elapsed := now.Sub(sl.bucket.lastCheck).Seconds()
+	sl.bucket.lastCheck = now
+	sl.bucket.tokens += elapsed * sl.bucket.rate
+	if sl.bucket.tokens > sl.bucket.burst {
+		sl.bucket.tokens = sl.bucket.burst
+	}
+	if sl.bucket.tokens < n {
+		return false
+	}
+	sl.bucket.tokens -= n
+	return true
 }
 
 // Server запускает HTTP + WebSocket релей для регистрации узлов, туннелей и маршрутизации игроков по коду.
@@ -275,7 +311,7 @@ func (s *Server) PushMetaUpdate(rec NodeRecord) {
 		return
 	}
 	t.updateMeta(rec.Approved.NodeName, rec.MaxClients)
-	t.enqueue(EncodeMetaUpdate(rec.MaxClients, rec.Approved.NodeName))
+	t.enqueueCtrl(EncodeMetaUpdate(rec.MaxClients, rec.Approved.NodeName))
 }
 
 // KickNode немедленно отключает активный туннель узла (при revoke или ban).
@@ -349,6 +385,11 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, NodeStatusResponse{Error: err.Error()})
 		return
 	}
+	relayTarget, err := verifyRelayTarget(req.RelayTarget, r)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, NodeStatusResponse{Error: err.Error()})
+		return
+	}
 	if !s.nonces.consume(req.Nonce) {
 		writeJSON(w, http.StatusUnauthorized, NodeStatusResponse{Error: "invalid or expired challenge nonce"})
 		return
@@ -363,7 +404,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, NodeStatusResponse{Error: err.Error()})
 		return
 	}
-	msg := SignApplyPayload(req.Nonce, nodeID, validReg.Hash())
+	msg := SignApplyPayload(relayTarget, req.Nonce, nodeID, validReg.Hash())
 	if !e2e.VerifySignature(pubKey, msg, sig) {
 		writeJSON(w, http.StatusUnauthorized, NodeStatusResponse{Error: "invalid Ed25519 signature"})
 		return
@@ -388,6 +429,11 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 				Status:        rec.Status,
 				Error:         err.Error(),
 				RetryAfterSec: max64(1, int64(cd.RetryAfter.Seconds()+0.5)),
+			})
+		case errors.Is(err, ErrTooManyPendingIP):
+			writeJSON(w, http.StatusTooManyRequests, NodeStatusResponse{
+				NodeID: nodeID,
+				Error:  err.Error(),
 			})
 		case errors.Is(err, ErrQueueFull):
 			writeJSON(w, http.StatusServiceUnavailable, NodeStatusResponse{
@@ -443,6 +489,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, NodeStatusResponse{Error: err.Error()})
 		return
 	}
+	relayTarget, err := verifyRelayTarget(req.RelayTarget, r)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, NodeStatusResponse{Error: err.Error()})
+		return
+	}
 	if !s.nonces.consume(req.Nonce) {
 		writeJSON(w, http.StatusUnauthorized, NodeStatusResponse{Error: "invalid or expired challenge nonce"})
 		return
@@ -452,7 +503,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, NodeStatusResponse{Error: "invalid signature encoding"})
 		return
 	}
-	if !e2e.VerifySignature(pubKey, SignStatusPayload(req.Nonce, nodeID), sig) {
+	if !e2e.VerifySignature(pubKey, SignStatusPayload(relayTarget, req.Nonce, nodeID), sig) {
 		writeJSON(w, http.StatusUnauthorized, NodeStatusResponse{Error: "invalid Ed25519 signature"})
 		return
 	}
@@ -526,12 +577,17 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		s.writeTunnelErrorAndClose(ctx, conn, err.Error(), websocket.StatusPolicyViolation)
 		return
 	}
+	relayTarget, err := verifyRelayTarget(authMsg.RelayTarget, r)
+	if err != nil {
+		s.writeTunnelErrorAndClose(ctx, conn, err.Error(), websocket.StatusPolicyViolation)
+		return
+	}
 	if authMsg.Nonce != base64.StdEncoding.EncodeToString(challengeNonce[:]) {
 		s.writeTunnelErrorAndClose(ctx, conn, "tunnel nonce mismatch", websocket.StatusPolicyViolation)
 		return
 	}
 	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(authMsg.SignatureBase64))
-	if err != nil || !e2e.VerifySignature(pubKey, SignTunnelAuthPayload(challengeNonce[:], nodeID), sig) {
+	if err != nil || !e2e.VerifySignature(pubKey, SignTunnelAuthPayload(relayTarget, challengeNonce[:], nodeID), sig) {
 		s.writeTunnelErrorAndClose(ctx, conn, "invalid tunnel signature", websocket.StatusPolicyViolation)
 		return
 	}
@@ -684,7 +740,7 @@ func (s *Server) handleRoomWebSocket(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(s.cfg.MaxMessageBytes + 128)
 
 	stream.setConn(conn)
-	if !tunnel.enqueue(EncodeOpenStream(streamID, clientAddr)) {
+	if !tunnel.enqueueCtrl(EncodeOpenStream(streamID, clientAddr)) {
 		_ = conn.Close(websocket.StatusGoingAway, "host tunnel unavailable")
 		return
 	}
@@ -714,32 +770,34 @@ func (s *Server) rejectWithProtocolError(
 	_ = conn.Close(wsCode, wsReason)
 }
 
-func (s *Server) reserveClientSlot(realIP string) (int, string) {
+func (s *Server) reserveClientSlot(rawIP string) (int, string) {
+	limitKey := e2e.NormalizeIPLimitKey(rawIP)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.cfg.RelayMaxTotalClients > 0 && s.totalClients >= s.cfg.RelayMaxTotalClients {
 		return http.StatusServiceUnavailable, "relay connection capacity reached"
 	}
-	if s.cfg.RelayMaxClientsPerIP > 0 && realIP != "" && s.ipClients[realIP] >= s.cfg.RelayMaxClientsPerIP {
+	if s.cfg.RelayMaxClientsPerIP > 0 && limitKey != "" && s.ipClients[limitKey] >= s.cfg.RelayMaxClientsPerIP {
 		return http.StatusTooManyRequests, "too many concurrent connections from your IP"
 	}
 	s.totalClients++
-	if realIP != "" {
-		s.ipClients[realIP]++
+	if limitKey != "" {
+		s.ipClients[limitKey]++
 	}
 	return 0, ""
 }
 
-func (s *Server) releaseClientSlot(realIP string) {
+func (s *Server) releaseClientSlot(rawIP string) {
+	limitKey := e2e.NormalizeIPLimitKey(rawIP)
 	s.mu.Lock()
 	if s.totalClients > 0 {
 		s.totalClients--
 	}
-	if realIP != "" {
-		if n := s.ipClients[realIP]; n <= 1 {
-			delete(s.ipClients, realIP)
+	if limitKey != "" {
+		if n := s.ipClients[limitKey]; n <= 1 {
+			delete(s.ipClients, limitKey)
 		} else {
-			s.ipClients[realIP] = n - 1
+			s.ipClients[limitKey] = n - 1
 		}
 	}
 	s.mu.Unlock()
@@ -772,9 +830,14 @@ type tunnelSession struct {
 	code          string
 	connectedAtMs int64
 
-	sendCh    chan []byte
-	closeOnce sync.Once
-	cancel    context.CancelFunc
+	ctrlCh     chan []byte
+	dataWakeCh chan struct{}
+	closeOnce  sync.Once
+	cancel     context.CancelFunc
+
+	rrMu      sync.Mutex
+	rrQueue   []*roomStream
+	rrInQueue map[uint64]struct{}
 
 	mu         sync.RWMutex
 	nodeName   string
@@ -792,7 +855,9 @@ func newTunnelSession(srv *Server, conn *websocket.Conn, rec NodeRecord) *tunnel
 		nodeName:      rec.Approved.NodeName,
 		maxClients:    rec.MaxClients,
 		connectedAtMs: time.Now().UnixMilli(),
-		sendCh:        make(chan []byte, tunnelSendQueueSize),
+		ctrlCh:        make(chan []byte, tunnelCtrlQueueSize),
+		dataWakeCh:    make(chan struct{}, 1),
+		rrInQueue:     make(map[uint64]struct{}),
 		streams:       make(map[uint64]*roomStream),
 	}
 }
@@ -846,7 +911,7 @@ func (ts *tunnelSession) getStream(streamID uint64) *roomStream {
 	return rs
 }
 
-func (ts *tunnelSession) enqueue(frame []byte) bool {
+func (ts *tunnelSession) enqueueCtrl(frame []byte) bool {
 	ts.mu.RLock()
 	closed := ts.closed
 	ts.mu.RUnlock()
@@ -854,13 +919,60 @@ func (ts *tunnelSession) enqueue(frame []byte) bool {
 		return false
 	}
 	select {
-	case ts.sendCh <- frame:
+	case ts.ctrlCh <- frame:
 		return true
 	default:
-		// Перегрузка очереди туннеля: узел не справляется с потоком.
-		ts.close(websocket.StatusGoingAway, "tunnel write queue overflow")
+		ts.close(websocket.StatusGoingAway, "tunnel control queue overflow")
 		return false
 	}
+}
+
+func (ts *tunnelSession) scheduleUpload(rs *roomStream) {
+	ts.rrMu.Lock()
+	if _, ok := ts.rrInQueue[rs.streamID]; !ok {
+		ts.rrInQueue[rs.streamID] = struct{}{}
+		ts.rrQueue = append(ts.rrQueue, rs)
+	}
+	ts.rrMu.Unlock()
+	select {
+	case ts.dataWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (ts *tunnelSession) popNextUpload() ([]byte, bool) {
+	for {
+		ts.rrMu.Lock()
+		if len(ts.rrQueue) == 0 {
+			ts.rrMu.Unlock()
+			return nil, false
+		}
+		rs := ts.rrQueue[0]
+		copy(ts.rrQueue, ts.rrQueue[1:])
+		ts.rrQueue[len(ts.rrQueue)-1] = nil
+		ts.rrQueue = ts.rrQueue[:len(ts.rrQueue)-1]
+		delete(ts.rrInQueue, rs.streamID)
+		ts.rrMu.Unlock()
+
+		pkt, more, ok := rs.popUpload()
+		if ok {
+			if more {
+				ts.scheduleUpload(rs)
+			}
+			return pkt, true
+		}
+	}
+}
+
+func (ts *tunnelSession) writeTunnelBinary(ctx context.Context, pkt []byte) bool {
+	wCtx, wCancel := context.WithTimeout(ctx, defaultRelayWriteTimeout)
+	err := ts.conn.Write(wCtx, websocket.MessageBinary, pkt)
+	wCancel()
+	if err != nil {
+		ts.close(websocket.StatusInternalError, "tunnel write failed")
+		return false
+	}
+	return true
 }
 
 func (ts *tunnelSession) close(code websocket.StatusCode, reason string) {
@@ -912,17 +1024,34 @@ func (ts *tunnelSession) run(parentCtx context.Context) {
 
 func (ts *tunnelSession) writeLoop(ctx context.Context) {
 	for {
+		// Приоритетно отправляем служебные кадры управления (Ping/Pong/Open/Close/Meta).
 		select {
 		case <-ctx.Done():
 			return
-		case pkt := <-ts.sendCh:
-			wCtx, wCancel := context.WithTimeout(ctx, defaultRelayWriteTimeout)
-			err := ts.conn.Write(wCtx, websocket.MessageBinary, pkt)
-			wCancel()
-			if err != nil {
-				ts.close(websocket.StatusInternalError, "tunnel write failed")
+		case pkt := <-ts.ctrlCh:
+			if !ts.writeTunnelBinary(ctx, pkt) {
 				return
 			}
+			continue
+		default:
+		}
+
+		// Справедливый round-robin по очередям клиентских потоков (один флудер не душит других).
+		if pkt, ok := ts.popNextUpload(); ok {
+			if !ts.writeTunnelBinary(ctx, pkt) {
+				return
+			}
+			continue
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case pkt := <-ts.ctrlCh:
+			if !ts.writeTunnelBinary(ctx, pkt) {
+				return
+			}
+		case <-ts.dataWakeCh:
 		}
 	}
 }
@@ -935,7 +1064,7 @@ func (ts *tunnelSession) pingLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			ts.enqueue(EncodeTunnelFrame(0, TunnelKindPing, nil))
+			ts.enqueueCtrl(EncodeTunnelFrame(0, TunnelKindPing, nil))
 		}
 	}
 }
@@ -961,14 +1090,14 @@ func (ts *tunnelSession) readLoop(ctx context.Context) {
 
 		switch frame.Kind {
 		case TunnelKindPing:
-			ts.enqueue(EncodeTunnelFrame(0, TunnelKindPong, frame.Payload))
+			ts.enqueueCtrl(EncodeTunnelFrame(0, TunnelKindPong, frame.Payload))
 		case TunnelKindPong:
 			// keepalive ack
 		case TunnelKindData:
 			if rs := ts.getStream(frame.StreamID); rs != nil {
 				rs.enqueueData(frame.Payload)
 			} else if frame.StreamID != 0 {
-				ts.enqueue(EncodeCloseStream(frame.StreamID, uint16(websocket.StatusGoingAway), "client stream closed"))
+				ts.enqueueCtrl(EncodeCloseStream(frame.StreamID, uint16(websocket.StatusGoingAway), "client stream closed"))
 			}
 		case TunnelKindClose:
 			code, reason, err := DecodeCloseStream(frame.Payload)
@@ -999,6 +1128,10 @@ type roomStream struct {
 	sendCh    chan streamOutbound
 	closeOnce sync.Once
 
+	upMu    sync.Mutex
+	upQueue [][]byte
+	upBytes int
+
 	mu     sync.Mutex
 	conn   *websocket.Conn
 	cancel context.CancelFunc
@@ -1012,6 +1145,40 @@ func newRoomStream(srv *Server, tunnel *tunnelSession, streamID uint64) *roomStr
 		streamID: streamID,
 		sendCh:   make(chan streamOutbound, clientSendQueueSize),
 	}
+}
+
+func (rs *roomStream) enqueueUpload(frame []byte) bool {
+	rs.upMu.Lock()
+	if len(rs.upQueue) >= streamUploadQueueFrames || rs.upBytes+len(frame) > streamUploadQueueMaxBytes {
+		rs.upMu.Unlock()
+		return false
+	}
+	rs.upQueue = append(rs.upQueue, frame)
+	rs.upBytes += len(frame)
+	rs.upMu.Unlock()
+	rs.tunnel.scheduleUpload(rs)
+	return true
+}
+
+func (rs *roomStream) popUpload() (frame []byte, more bool, ok bool) {
+	rs.upMu.Lock()
+	defer rs.upMu.Unlock()
+	if len(rs.upQueue) == 0 {
+		return nil, false, false
+	}
+	frame = rs.upQueue[0]
+	copy(rs.upQueue, rs.upQueue[1:])
+	rs.upQueue[len(rs.upQueue)-1] = nil
+	rs.upQueue = rs.upQueue[:len(rs.upQueue)-1]
+	rs.upBytes -= len(frame)
+	return frame, len(rs.upQueue) > 0, true
+}
+
+func (rs *roomStream) clearUpload() {
+	rs.upMu.Lock()
+	rs.upQueue = nil
+	rs.upBytes = 0
+	rs.upMu.Unlock()
 }
 
 func (rs *roomStream) setConn(conn *websocket.Conn) {
@@ -1030,7 +1197,7 @@ func (rs *roomStream) enqueueData(payload []byte) {
 	case rs.sendCh <- streamOutbound{data: cp}:
 	default:
 		// Медленный клиент сбрасывается без блокировки всего туннеля и других игроков.
-		rs.tunnel.enqueue(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "slow client dropped"))
+		rs.tunnel.enqueueCtrl(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "slow client dropped"))
 		rs.close(websocket.StatusPolicyViolation, "slow client dropped")
 	}
 }
@@ -1050,6 +1217,7 @@ func (rs *roomStream) close(code websocket.StatusCode, reason string) {
 		cancel := rs.cancel
 		conn := rs.conn
 		rs.mu.Unlock()
+		rs.clearUpload()
 		if cancel != nil {
 			cancel()
 		}
@@ -1089,7 +1257,7 @@ func (rs *roomStream) pump(parentCtx context.Context) {
 				err := conn.Write(wCtx, websocket.MessageBinary, item.data)
 				wCancel()
 				if err != nil {
-					rs.tunnel.enqueue(EncodeCloseStream(rs.streamID, uint16(websocket.StatusGoingAway), "client write error"))
+					rs.tunnel.enqueueCtrl(EncodeCloseStream(rs.streamID, uint16(websocket.StatusGoingAway), "client write error"))
 					rs.close(websocket.StatusInternalError, "write error")
 					return
 				}
@@ -1097,30 +1265,72 @@ func (rs *roomStream) pump(parentCtx context.Context) {
 		}
 	}()
 
+	frameRL := newStreamLimiter(streamUploadFramesPerSec, streamUploadFrameBurst)
+	byteRL := newStreamLimiter(streamUploadBytesPerSec, streamUploadByteBurst)
+	firstFrame := true
 	closeSent := false
+
 	for {
-		rCtx, rCancel := context.WithTimeout(ctx, roomReadTimeout)
+		readLimitDur := roomReadTimeout
+		if firstFrame {
+			readLimitDur = firstFrameReadTimeout
+		}
+		rCtx, rCancel := context.WithTimeout(ctx, readLimitDur)
 		msgType, data, err := conn.Read(rCtx)
 		rCancel()
 		if err != nil {
 			break
 		}
 		if msgType != websocket.MessageBinary {
-			rs.tunnel.enqueue(EncodeCloseStream(rs.streamID, uint16(websocket.StatusUnsupportedData), "binary frames only"))
+			rs.tunnel.enqueueCtrl(EncodeCloseStream(rs.streamID, uint16(websocket.StatusUnsupportedData), "binary frames only"))
 			closeSent = true
 			rs.close(websocket.StatusUnsupportedData, "binary only")
 			break
 		}
-		if !rs.tunnel.enqueue(EncodeTunnelFrame(rs.streamID, TunnelKindData, data)) {
+		if firstFrame {
+			firstFrame = false
+			if len(data) > firstFrameMaxBytes {
+				rs.tunnel.enqueueCtrl(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "oversized initial handshake frame"))
+				closeSent = true
+				rs.close(websocket.StatusPolicyViolation, "oversized initial handshake frame")
+				break
+			}
+		}
+		if !frameRL.allowN(1) || !byteRL.allowN(float64(len(data))) {
+			rs.tunnel.enqueueCtrl(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "client upload rate limit exceeded"))
 			closeSent = true
+			rs.close(websocket.StatusPolicyViolation, "upload rate limit exceeded")
+			break
+		}
+		if !rs.enqueueUpload(EncodeTunnelFrame(rs.streamID, TunnelKindData, data)) {
+			rs.tunnel.enqueueCtrl(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "client upload buffer overflow"))
+			closeSent = true
+			rs.close(websocket.StatusPolicyViolation, "upload buffer overflow")
 			break
 		}
 	}
 	if !closeSent {
-		rs.tunnel.enqueue(EncodeCloseStream(rs.streamID, uint16(websocket.StatusGoingAway), "client disconnected"))
+		rs.tunnel.enqueueCtrl(EncodeCloseStream(rs.streamID, uint16(websocket.StatusGoingAway), "client disconnected"))
 	}
 	cancel()
 	wg.Wait()
+}
+
+func verifyRelayTarget(reqTarget string, r *http.Request) (string, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(reqTarget))
+	if trimmed == "" {
+		return "", errors.New("missing relay_target in signed request")
+	}
+	host := strings.ToLower(strings.TrimSpace(r.Host))
+	if host == "" {
+		return "", errors.New("missing Host header")
+	}
+	if trimmed == host ||
+		trimmed == CanonicalRelayHost(host, "wss") ||
+		trimmed == CanonicalRelayHost(host, "ws") {
+		return trimmed, nil
+	}
+	return "", fmt.Errorf("relay_target %q does not match relay host %q", trimmed, host)
 }
 
 func verifySignedRequest(pubB64, claimedNodeID string) ([]byte, string, error) {

@@ -18,11 +18,11 @@ import java.util.zip.DeflaterOutputStream;
 import java.util.zip.Inflater;
 
 /**
- * Бинарный протокол обмена с сервером Graffiti (v4, big-endian).
- * Формат заголовка: version(u16=4) | msgType(u8) | flags(u8=0) | requestId(u32).
+ * Бинарный протокол обмена с сервером Graffiti (v5, big-endian).
+ * Формат заголовка: version(u16=5) | msgType(u8) | flags(u8=0) | requestId(u32).
  */
 public final class GraffitiProtocol {
-    public static final int PROTOCOL_VERSION = 4;
+    public static final int PROTOCOL_VERSION = 5;
     public static final int HEADER_SIZE = 8;
 
     public static final int MSG_HELLO = 1;

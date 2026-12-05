@@ -60,6 +60,15 @@ func (r NodeRegistration) Hash() string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// ShortHash возвращает короткий 12-символьный префикс SHA-256 хэша анкеты для подтверждения approve.
+func (r NodeRegistration) ShortHash() string {
+	h := r.Hash()
+	if len(h) > 12 {
+		return h[:12]
+	}
+	return h
+}
+
 func writeLenPrefixed(h interface{ Write([]byte) (int, error) }, s string) {
 	var buf [4]byte
 	binary.BigEndian.PutUint32(buf[:], uint32(len(s)))
@@ -82,11 +91,49 @@ func validateTextField(name, value string, minRunes, maxRunes int, allowNewlines
 			}
 			continue
 		}
-		if unicode.IsControl(r) {
-			return fmt.Errorf("%s contains control characters", name)
+		if r == '§' || isForbiddenFormatRune(r) || unicode.IsControl(r) {
+			return fmt.Errorf("%s contains forbidden control or formatting characters", name)
 		}
 	}
 	return nil
+}
+
+func isForbiddenFormatRune(r rune) bool {
+	if r == 0x061C || r == 0xFEFF {
+		return true
+	}
+	if r >= 0x200B && r <= 0x200F {
+		return true
+	}
+	if r >= 0x202A && r <= 0x202E {
+		return true
+	}
+	if r >= 0x2066 && r <= 0x2069 {
+		return true
+	}
+	return false
+}
+
+// SanitizeDisplayText удаляет §-коды и bidi/управляющие символы из отображаемого текста.
+func SanitizeDisplayText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	skipNext := false
+	for _, r := range s {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if r == '§' {
+			skipNext = true
+			continue
+		}
+		if isForbiddenFormatRune(r) || unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // ReloadRegistration перечитывает секцию registration из config.json и переменных окружения без остановки узла.

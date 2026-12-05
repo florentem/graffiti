@@ -31,7 +31,7 @@ public final class GraffitiConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final String CONFIG_FILE_NAME = "graffiti-client.json";
     public static final int SAVED_COLOR_SLOTS = 9;
-    public static final int CURRENT_CONFIG_VERSION = 2;
+    public static final int CURRENT_CONFIG_VERSION = 3;
 
     public static final String DEFAULT_RELAY_URL = "wss://grfft.mooo.com:8443";
     private static final String LEGACY_DEFAULT_SERVER_URL = "wss://grfft.mooo.com:8443/ws";
@@ -46,6 +46,7 @@ public final class GraffitiConfig {
             TargetKind kind,
             URI uri,
             String roomCode,
+            String expectedFingerprint,
             String pinKey,
             String displayTarget) {
     }
@@ -223,7 +224,7 @@ public final class GraffitiConfig {
                     continue;
                 }
                 try {
-                    cleanCodes.put(normAddr, GraffitiE2E.normalizeRoomCode(e.getValue()));
+                    cleanCodes.put(normAddr, GraffitiE2E.parseInviteCode(e.getValue()).canonicalInvite());
                 } catch (IllegalArgumentException ignored) {
                 }
             }
@@ -355,21 +356,22 @@ public final class GraffitiConfig {
         String direct = normAddr.isEmpty() ? null : directUrls.get(normAddr);
         if (direct != null && !direct.isEmpty()) {
             URI u = parseWsUri(direct);
-            return new ConnectionTarget(TargetKind.DIRECT, u, "", "direct:" + direct, direct);
+            return new ConnectionTarget(TargetKind.DIRECT, u, "", "", "direct:" + direct, direct);
         }
-        String code = normAddr.isEmpty() ? null : serverCodes.get(normAddr);
-        if (code != null && !code.isEmpty()) {
+        String invite = normAddr.isEmpty() ? null : serverCodes.get(normAddr);
+        if (invite != null && !invite.isEmpty()) {
+            GraffitiE2E.ParsedInvite parsed = GraffitiE2E.parseInviteCode(invite);
             URI base = parsedRelayUri();
-            String roomUriStr = trimTrailingSlashes(base.toString()) + "/ws/room/" + code;
+            String roomUriStr = trimTrailingSlashes(base.toString()) + "/ws/room/" + parsed.roomCode();
             URI roomUri = URI.create(roomUriStr);
-            return new ConnectionTarget(TargetKind.RELAY_ROOM, roomUri, code, "room:" + code,
-                    code + " (" + relayUrl + ")");
+            return new ConnectionTarget(TargetKind.RELAY_ROOM, roomUri, parsed.roomCode(), parsed.fingerprint(),
+                    "room:" + parsed.roomCode(), parsed.roomCode() + " (" + relayUrl + ")");
         }
         if (!serverUrl.isEmpty()) {
             URI u = parseWsUri(serverUrl);
-            return new ConnectionTarget(TargetKind.DIRECT, u, "", "direct:" + serverUrl, serverUrl);
+            return new ConnectionTarget(TargetKind.DIRECT, u, "", "", "direct:" + serverUrl, serverUrl);
         }
-        return new ConnectionTarget(TargetKind.UNCONFIGURED, null, "", "", relayUrl);
+        return new ConnectionTarget(TargetKind.UNCONFIGURED, null, "", "", "", relayUrl);
     }
 
     public synchronized String getRoomCodeForServer(String rawOrNormalizedMcAddr) {
@@ -377,15 +379,15 @@ public final class GraffitiConfig {
         return norm.isEmpty() ? null : serverCodes.get(norm);
     }
 
-    public synchronized String setRoomCodeForServer(String rawOrNormalizedMcAddr, String rawCode) {
+    public synchronized String setRoomCodeForServer(String rawOrNormalizedMcAddr, String rawInvite) {
         String normAddr = ServerAddressUtil.normalizeForDisplay(rawOrNormalizedMcAddr);
         if (normAddr.isEmpty()) {
             throw new IllegalArgumentException("Minecraft server address is unavailable");
         }
-        String code = GraffitiE2E.normalizeRoomCode(rawCode);
-        serverCodes.put(normAddr, code);
+        String invite = GraffitiE2E.parseInviteCode(rawInvite).canonicalInvite();
+        serverCodes.put(normAddr, invite);
         saveToSource();
-        return code;
+        return invite;
     }
 
     public synchronized boolean clearRoomCodeForServer(String rawOrNormalizedMcAddr) {

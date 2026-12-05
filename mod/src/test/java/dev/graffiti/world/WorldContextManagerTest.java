@@ -188,7 +188,7 @@ class WorldContextManagerTest {
                     ServerE2E e2e = acceptServerE2E(in, out, hostId, "");
                     byte[] hello = readEncryptedFrame(in, e2e);
                     GraffitiProtocol.Frame hf = GraffitiProtocol.decodeFrame(hello);
-                    writeEncryptedFrame(out, e2e, encodeChallenge(hf.requestId(), "srv-wcm", "WCM Node"));
+                    writeEncryptedFrame(out, e2e, encodeChallenge(hf.requestId(), e2e.mojangServerId, "WCM Node"));
 
                     byte[] auth = readEncryptedFrame(in, e2e);
                     GraffitiProtocol.Frame af = GraffitiProtocol.decodeFrame(auth);
@@ -375,14 +375,16 @@ class WorldContextManagerTest {
         final SecretKeySpec recvKey;
         final byte[] sendIv;
         final byte[] recvIv;
+        final String mojangServerId;
         long sendSeq = 1L;
         long recvSeq = 1L;
 
-        ServerE2E(SecretKeySpec sendKey, SecretKeySpec recvKey, byte[] sendIv, byte[] recvIv) {
+        ServerE2E(SecretKeySpec sendKey, SecretKeySpec recvKey, byte[] sendIv, byte[] recvIv, String mojangServerId) {
             this.sendKey = sendKey;
             this.recvKey = recvKey;
             this.sendIv = sendIv;
             this.recvIv = recvIv;
+            this.mojangServerId = mojangServerId;
         }
     }
 
@@ -471,7 +473,8 @@ class WorldContextManagerTest {
                 new SecretKeySpec(okm, 32, 32, "AES"),
                 new SecretKeySpec(okm, 0, 32, "AES"),
                 Arrays.copyOfRange(okm, 68, 72),
-                Arrays.copyOfRange(okm, 64, 68));
+                Arrays.copyOfRange(okm, 64, 68),
+                GraffitiE2E.deriveMojangServerId(transcript));
     }
 
     private static byte[] readEncryptedFrame(InputStream in, ServerE2E e2e) throws Exception {
@@ -483,7 +486,14 @@ class WorldContextManagerTest {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, e2e.recvKey,
                 new GCMParameterSpec(128, ByteBuffer.allocate(12).put(e2e.recvIv).putLong(enc.seq()).array()));
-        cipher.updateAAD(ByteBuffer.allocate(9).put((byte) 1).putLong(enc.seq()).array());
+        cipher.updateAAD(ByteBuffer.allocate(17)
+                .putShort((short) outer.version())
+                .put((byte) outer.type())
+                .put((byte) outer.flags())
+                .putInt(outer.requestId())
+                .put((byte) 1)
+                .putLong(enc.seq())
+                .array());
         e2e.recvSeq++;
         return cipher.doFinal(enc.ciphertext());
     }
@@ -493,7 +503,14 @@ class WorldContextManagerTest {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, e2e.sendKey,
                 new GCMParameterSpec(128, ByteBuffer.allocate(12).put(e2e.sendIv).putLong(seq).array()));
-        cipher.updateAAD(ByteBuffer.allocate(9).put((byte) 2).putLong(seq).array());
+        cipher.updateAAD(ByteBuffer.allocate(17)
+                .putShort((short) GraffitiProtocol.PROTOCOL_VERSION)
+                .put((byte) GraffitiProtocol.MSG_ENCRYPTED)
+                .put((byte) 0)
+                .putInt(0)
+                .put((byte) 2)
+                .putLong(seq)
+                .array());
         byte[] ct = cipher.doFinal(innerPlainFrame);
         writeWsBinaryFrame(out, GraffitiProtocol.encodeEncrypted(0, seq, ct));
     }

@@ -385,4 +385,54 @@ func TestHandshakeGuardsDuplicateHelloAndAuthAttempts(t *testing.T) {
 	if _, _, err := c2.Read(ctx); err == nil {
 		t.Fatal("expected connection to close after excessive failed auth attempts")
 	}
+
+	// 3. Outer MsgEncrypted header tampering (non-zero Flags/ReqID) must disconnect cleanly & Transcript serverId binds handshake.
+	cHdr, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{"graffiti.v1"}})
+	if err != nil {
+		t.Fatalf("dial cHdr: %v", err)
+	}
+	defer cHdr.CloseNow()
+	sHdr := handshakeE2E(cHdr)
+
+	writeEnc(cHdr, sHdr, helloFrame)
+	chResp := readEnc(cHdr, sHdr)
+	if chResp.Type != protocol.MsgAuthChallenge {
+		t.Fatalf("expected MsgAuthChallenge, got %+v", chResp)
+	}
+	// Challenge ServerID matches locally derived MojangServerID from E2E transcript!
+	rd := bytes.NewReader(chResp.Payload)
+	var sidLen uint16
+	_ = binary.Read(rd, binary.BigEndian, &sidLen)
+	sidBytes := make([]byte, sidLen)
+	_, _ = rd.Read(sidBytes)
+	if string(sidBytes) != sHdr.MojangServerID() {
+		t.Fatalf("challenge ServerID %q != transcript MojangServerID %q", string(sidBytes), sHdr.MojangServerID())
+	}
+
+	seqBad, ctBad, _ := sHdr.Seal(helloFrame)
+	encBad := protocol.EncodeEncrypted(77, seqBad, ctBad) // Non-zero RequestID in outer wrapper
+	_ = cHdr.Write(ctx, websocket.MessageBinary, encBad)
+	if f := readEnc(cHdr, sHdr); f.Type != protocol.MsgError {
+		t.Fatalf("expected MsgError on tampered outer Encrypted header, got %+v", f)
+	}
+	if _, _, err := cHdr.Read(ctx); err == nil {
+		t.Fatal("expected socket close on tampered outer Encrypted header")
+	}
+}
+
+func TestHubIPv6Slash64PerIPLimit(t *testing.T) {
+	cfg := config.Default()
+	cfg.Mode = config.ModeStandalone
+	hub := NewHub(&cfg, logging.NewLogger("error"), nil, nil, nil, nil, nil, nil)
+	hub.maxClients = 10
+	hub.maxClientsPerIP = 2
+	if st, _ := hub.reserveConnSlot("2001:db8:aaaa:bbbb::1"); st != 0 {
+		t.Fatalf("slot 1 failed: %d", st)
+	}
+	if st, _ := hub.reserveConnSlot("2001:db8:aaaa:bbbb::2"); st != 0 {
+		t.Fatalf("slot 2 failed: %d", st)
+	}
+	if st, _ := hub.reserveConnSlot("2001:db8:aaaa:bbbb:1234::9"); st != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for 3rd conn from same IPv6 /64 prefix, got %d", st)
+	}
 }

@@ -107,6 +107,19 @@ func TestUtf8BomInConfigAndRegistration(t *testing.T) {
 	if _, vErr := reg.Validate(); vErr != nil {
 		t.Fatalf("ReloadRegistration failed validation: %v", vErr)
 	}
+
+	// Reject Minecraft § color formatting codes and Unicode Bidi controls.
+	badSection := NodeRegistration{NodeName: "§cEvil", Contact: "@a", Purpose: "Test ok", Audience: "Friends"}
+	if _, err := badSection.Validate(); err == nil {
+		t.Fatal("expected § formatting character in node_name to be rejected")
+	}
+	badBidi := NodeRegistration{NodeName: "Safe\u202EName", Contact: "@a", Purpose: "Test ok", Audience: "Friends"}
+	if _, err := badBidi.Validate(); err == nil {
+		t.Fatal("expected Unicode Bidi RLO in node_name to be rejected")
+	}
+	if clean := SanitizeDisplayText("§4Fake\u202EName§l!"); clean != "FakeName!" {
+		t.Fatalf("SanitizeDisplayText = %q, want %q", clean, "FakeName!")
+	}
 }
 
 func TestValidateRejectsInvalidBounds(t *testing.T) {

@@ -303,7 +303,7 @@ public final class GraffitiCommands {
             WorldContextManager manager,
             String rawCode) {
         try {
-            GraffitiE2E.normalizeRoomCode(rawCode);
+            GraffitiE2E.parseInviteCode(rawCode);
             String applied = manager.setRoomCodeForCurrentServer(source.getClient(), rawCode);
             source.sendFeedback(Component.translatable("graffiti.cmd.code.bound",
                     applied, manager.getCurrentNormalizedAddress()).withStyle(ChatFormatting.GREEN));
@@ -336,6 +336,11 @@ public final class GraffitiCommands {
     private static int trustRoomHostKey(FabricClientCommandSource source, WorldContextManager manager) {
         if (manager.getCurrentNormalizedAddress().isBlank()) {
             source.sendFeedback(Component.translatable("graffiti.cmd.code.multiplayer_required")
+                    .withStyle(ChatFormatting.RED));
+            return 1;
+        }
+        if (manager.isRelayInviteTargetForCurrentServer(source.getClient())) {
+            source.sendFeedback(Component.translatable("graffiti.cmd.code.trust_relay_disabled")
                     .withStyle(ChatFormatting.RED));
             return 1;
         }

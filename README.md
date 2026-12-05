@@ -13,9 +13,9 @@ A single `graffiti-server` binary supports three modes:
    - Stores its own `graffiti.db`, `whitelist.json`, `admins.json`, `mirrors.json`, and `node.key` (Ed25519 identity).
    - Verifies Minecraft logins directly against Mojang and handles E2E encryption (`Client <-> Node`).
 2. **`--mode=relay`** — Central public entry point (`grfft.mooo.com:8443` behind Caddy 2 TLS):
-   - Holds the relay operator's node whitelist (`relay.db`) and pending registration queue.
-   - Assigns each approved node a random **6-character room code** (`23456789ABCDEFGHJKMNPQRSTUVWXYZ`, no `0/O/1/I/L`).
-   - Routes `/ws/room/<CODE>` into the node's live tunnel and passes only a keyed `HMAC-SHA256` token of the player's IP (so node hosts never see raw player IPs while per-IP rate limits still work).
+   - Holds the relay operator's node whitelist (`relay.db`) and pending registration queue (separate quotas + per-IP `/64` limit + 72h pending TTL).
+   - Assigns each approved node a random **6-character routing code** (`23456789ABCDEFGHJKMNPQRSTUVWXYZ`, no `0/O/1/I/L`), combined with the node's own **80-bit Ed25519 key fingerprint** (`CODE-FINGERPRINT`, 24 chars total) to eliminate relay MITM even on first connect.
+   - Routes `/ws/room/<CODE>` into the node's live tunnel with per-stream rate/buffer isolation and passes only a keyed `HMAC-SHA256` token of the player's IP (IPv6 grouped by `/64`).
    - **Never decrypts client traffic.**
 3. **`--mode=standalone`** — Legacy direct WebSocket mode on `/ws` (for local development/tests without a relay).
 
@@ -51,7 +51,7 @@ No port forwarding, domain, or white IP is needed. Only outbound internet access
    ```
    *(UTF-8 BOM from Windows Notepad is automatically handled.)*
 
-4. **Wait for relay approval:** once filled, the node signs and submits your application to `wss://grfft.mooo.com:8443` (`pending` status uses lightweight HTTP polling — no open tunnel until approved). When the relay admin approves your node, the console displays your **6-character Room Code** (for example `K7M4P2`) and opens the encrypted tunnel.
+4. **Wait for relay approval:** once filled, the node signs and submits your application to `wss://grfft.mooo.com:8443` (`pending` status uses lightweight HTTP polling — no open tunnel until approved). When the relay admin approves your node, your node console displays your full **Invite Code** (for example `K7M4P2-8A9F4K2M7Q3W9P2RZ`, combining the room code with your node's own Ed25519 key fingerprint) and opens the encrypted tunnel.
 
 5. **Configure players & your Minecraft server:** type directly into the running `graffiti-server.exe` console window (or use optional RCON — see below):
    ```text
@@ -61,9 +61,9 @@ No port forwarding, domain, or white IP is needed. Only outbound internet access
    ```
    *Or from in-game chat once `PlayerOne` is whitelisted & admin:* `/graffiti whitelist add <nick>` and `/graffiti mirror add main play.example.com`.
 
-6. **Share the code with your friends:** while connected to `play.example.com` in Minecraft, each friend runs once:
+6. **Share the invite code from your node with your friends:** while connected to `play.example.com` in Minecraft, each friend runs once (the embedded fingerprint guarantees even the relay cannot MITM the first connection):
    ```text
-   /graffiti code K7M4P2
+   /graffiti code K7M4P2-8A9F4K2M7Q3W9P2RZ
    ```
 
 ### Linux / macOS (without Docker)
@@ -130,14 +130,14 @@ Environment overrides: `GRAFFITI_RCON_ENABLED=true`, `GRAFFITI_RCON_LISTEN_ADDR=
 - **Server (`server/`):** Go `1.26`, SQLite WAL (`modernc.org/sqlite`), WebSocket (`github.com/coder/websocket`), built-in `X25519` / `Ed25519` / `AES-256-GCM` E2E.
 
 ### Client Commands & Security
-- **Room code binding** (saved per normalized MC server address in `.minecraft/config/graffiti-client.json` — no hardcoded default code):
-  - `/graffiti code <CODE>` — bind a 6-character node code to the current multiplayer server & connect
-  - `/graffiti code` — show bound node & code for current server (or saved list)
-  - `/graffiti code list` — list all `MC server -> code` bindings
+- **Invite code binding** (saved per normalized MC server address in `.minecraft/config/graffiti-client.json` — no hardcoded default code):
+  - `/graffiti code <CODE-FINGERPRINT>` — bind an invite code (6-char room code + 80-bit key fingerprint) to the current multiplayer server & connect
+  - `/graffiti code` — show bound node & invite for current server (or saved list)
+  - `/graffiti code list` — list all `MC server -> invite` bindings
   - `/graffiti code clear` — unbind current server and disconnect
-  - `/graffiti code trust` — accept a changed Ed25519 host key after TOFU pin warning
+  - `/graffiti code trust` — accept a changed Ed25519 host key for direct standalone servers (`directUrls`/`serverUrl`)
 - **Diagnostics & Status:**
-  - `/whynograffiti` (`/graffiti why`) — human-readable diagnostics (shows missing room code, `Host offline`, `Unknown room code`, `Node busy`, TOFU key mismatch, whitelist, Mojang session, mirrors) + copyable report
+  - `/whynograffiti` (`/graffiti why`) — human-readable diagnostics (shows missing invite code, `Host offline`, `Unknown room code`, `Node busy`, fingerprint mismatch, whitelist, Mojang session, mirrors) + copyable report
   - `/graffiti` (`/graffiti status`), `/graffiti context`, `/graffiti reconnect`, `/graffiti reload`
 - **Mod admin commands:** `/graffiti whitelist <add|remove|list>`, `/graffiti mirror <add|remove|list>`
 - **Drawing & Editing:** press `G` (`/graffiti select`) to freeze camera and select an area; brush/eraser/eyedropper/fill tools (`1`–`5`), `Ctrl+Z/Y`, 9 saved palette slots (`savedColors`), perspective PNG templates (`G -> T`, stored in `.minecraft/config/graffiti/templates/`), author drawing edits (*Layers -> Edit*), and `/graffiti restore [list|<id>|last]` (last 10 deleted drawings in current world).
@@ -165,10 +165,10 @@ go build ./cmd/graffiti-server
 
 ## Reference Summary
 
-- **Binary Protocol v4** (`server/internal/protocol`, [`GraffitiProtocol.java`](mod/src/main/java/dev/graffiti/net/GraffitiProtocol.java), [`GraffitiE2E.java`](mod/src/main/java/dev/graffiti/net/GraffitiE2E.java)):
-  1. `MsgE2EInit` (`27`) -> `MsgE2EResponse` (`28`) with ephemeral `X25519`, signed `Ed25519` transcript bound to the room code, `HKDF-SHA256`, and TOFU key pinning on the client.
-  2. All post-handshake frames wrapped inside `MsgEncrypted` (`29`, `AES-256-GCM` with strictly monotonic `uint64 seq`); plaintext frames after E2E trigger immediate disconnect.
-  3. Mojang session auth (`MsgHello` -> `MsgAuthChallenge` carrying approved `node_name` -> `MsgAuth`/`MsgAuthAck`) runs directly on the node inside the E2E channel.
-- **Relay Console Commands (`--mode=relay`):** `node pending`, `node list [status]`, `node info <id|code>`, `node approve <id|code>`, `node reject <id|code> [reason]`, `node revoke <id|code> [reason]`, `node ban <id|code> [reason]`, `node unban <id>`, `node set-limit <id|code> <n>`, `help`, `stop`.
+- **Binary Protocol v5** (`server/internal/protocol`, [`GraffitiProtocol.java`](mod/src/main/java/dev/graffiti/net/GraffitiProtocol.java), [`GraffitiE2E.java`](mod/src/main/java/dev/graffiti/net/GraffitiE2E.java)):
+  1. `MsgE2EInit` (`27`) -> `MsgE2EResponse` (`28`) with ephemeral `X25519`, signed `Ed25519` transcript bound to the room code, `HKDF-SHA256`, and out-of-band 80-bit key fingerprint verification against `<CODE-FINGERPRINT>` (eliminating relay MITM on first connect).
+  2. All post-handshake frames wrapped inside `MsgEncrypted` (`29`, `AES-256-GCM` with strictly monotonic `uint64 seq` and full outer 8-byte header authenticated in AAD); plaintext frames after E2E trigger immediate disconnect.
+  3. Mojang session auth (`MsgHello` -> `MsgAuthChallenge` carrying verified `node_name` -> `MsgAuth`/`MsgAuthAck`) runs inside E2E with `serverId` deterministically derived by both sides from `SHA-256("graffiti-mojang-v1\x00" || transcript)[:16]` (blocking cross-server `joinServer` forwarding).
+- **Relay Console Commands (`--mode=relay`):** `node pending`, `node list [status]`, `node info <id|code>`, `node approve <id|code> [draft_hash]`, `node reject <id|code> [reason]`, `node revoke <id|code> [reason]`, `node ban <id|code> [reason]`, `node unban <id>`, `node set-limit <id|code> <n>`, `help`, `stop`.
 - **Node Console Commands (`--mode=node`):** `whitelist ...`, `admin ...`, `mirror ...`, `backend ...`, `restore ...`, `relay status`, `relay resubmit`, `help`, `stop`.
 - **Server Env Overrides:** `GRAFFITI_MODE`, `GRAFFITI_LISTEN_ADDR`, `GRAFFITI_DATA_DIR`, `GRAFFITI_CONFIG_PATH`, `GRAFFITI_DB_PATH`, `GRAFFITI_RELAY_DB_PATH`, `GRAFFITI_NODE_KEY_PATH`, `GRAFFITI_RELAY_URL`, `GRAFFITI_NODE_NAME`, `GRAFFITI_NODE_CONTACT`, `GRAFFITI_NODE_PURPOSE`, `GRAFFITI_NODE_AUDIENCE`, `GRAFFITI_WHITELIST_PATH`, `GRAFFITI_ADMINS_PATH`, `GRAFFITI_MIRRORS_PATH`, `GRAFFITI_CONTROL_SOCKET`, `GRAFFITI_LOG_LEVEL`, `GRAFFITI_TLS_ENABLED`, `GRAFFITI_TLS_CERT`, `GRAFFITI_TLS_KEY`, `GRAFFITI_RCON_ENABLED`, `GRAFFITI_RCON_LISTEN_ADDR`, `GRAFFITI_RCON_PASSWORD`.

@@ -81,13 +81,14 @@ func TestRelayStoreLifecycleApproveUpdateDiffRejectBan(t *testing.T) {
 	}
 
 	// Approve id1 using short unique prefix.
-	res, err := store.Approve(ctx, id1.NodeID[:8])
+	res, err := store.Approve(ctx, id1.NodeID[:8], "")
 	if err != nil || res.WasUpdate || res.Record.Status != relay.StatusApproved || len(res.Record.Code) != 6 {
 		t.Fatalf("Approve id1 = %+v, %v", res, err)
 	}
 	origCode := res.Record.Code
 
 	// Resubmit modified application after approval keeps approved name & code while flagging pending update.
+	// Separate update quota guarantees maxPendingQueue=2 full of pending requests doesn't block approved updates!
 	updReg := testReg("Renamed Alpha")
 	recUpd, changed, err := store.SubmitApplication(ctx, id1.PubKey, updReg, "203.0.113.1", 2, 64, 0)
 	if err != nil || !changed || !recUpd.HasPendingUpdate || recUpd.Approved.NodeName != "Alpha Node" || recUpd.Code != origCode {
@@ -100,11 +101,15 @@ func TestRelayStoreLifecycleApproveUpdateDiffRejectBan(t *testing.T) {
 		t.Fatalf("Reject update = %+v wasUpd=%v err=%v", rejUpd, wasUpd, err)
 	}
 
-	// Re-submit & approve update promotes draft -> approved and keeps exact room code.
-	if _, _, err := store.SubmitApplication(ctx, id1.PubKey, testReg("Friends Alpha"), "203.0.113.1", 2, 64, 0); err != nil {
+	// Re-submit & verify wrong draft hash rejects Approve, while right draft hash approves!
+	friendsReg := testReg("Friends Alpha")
+	if _, _, err := store.SubmitApplication(ctx, id1.PubKey, friendsReg, "203.0.113.1", 2, 64, 0); err != nil {
 		t.Fatalf("re-submit update: %v", err)
 	}
-	resUpd, err := store.Approve(ctx, id1.NodeID)
+	if _, err := store.Approve(ctx, id1.NodeID, "deadbeef"); err != relay.ErrDraftHashMismatch {
+		t.Fatalf("expected ErrDraftHashMismatch for stale draft hash, got %v", err)
+	}
+	resUpd, err := store.Approve(ctx, id1.NodeID, friendsReg.ShortHash())
 	if err != nil || !resUpd.WasUpdate || resUpd.Record.Code != origCode || resUpd.Record.Approved.NodeName != "Friends Alpha" {
 		t.Fatalf("Approve update = %+v, %v", resUpd, err)
 	}
@@ -218,7 +223,7 @@ func TestRelayEndToEndTunnelRoutingIPAnonymizationAndErrors(t *testing.T) {
 	}
 
 	// Approve on relay and immediately connect player before tunnel comes up -> ErrHostOffline!
-	approveRes, err := store.Approve(ctx, nodeID.NodeID)
+	approveRes, err := store.Approve(ctx, nodeID.NodeID, "")
 	if err != nil {
 		t.Fatalf("store.Approve: %v", err)
 	}
@@ -307,7 +312,7 @@ func TestRelayEndToEndTunnelRoutingIPAnonymizationAndErrors(t *testing.T) {
 	}
 
 	// Admin approves update -> relay pushes live meta update to tunnel!
-	appUpd, err := store.Approve(ctx, code)
+	appUpd, err := store.Approve(ctx, code, "")
 	if err != nil || !appUpd.WasUpdate {
 		t.Fatalf("approve update: %+v (%v)", appUpd, err)
 	}

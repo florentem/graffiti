@@ -157,6 +157,10 @@ func NewNodeClient(
 	return nc
 }
 
+func (nc *NodeClient) relayTargetHost() string {
+	return RelayTargetFromURL(nc.cfg.RelayURL)
+}
+
 func (nc *NodeClient) loadState() {
 	raw, err := os.ReadFile(nc.cfg.NodeStatePath)
 	if err != nil {
@@ -218,9 +222,11 @@ func (nc *NodeClient) StatusSummary() string {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Node ID: %s\n", nc.identity.NodeID)
+	fmt.Fprintf(&b, "Key Fingerprint: %s\n", nc.identity.InviteFingerprint())
 	fmt.Fprintf(&b, "Relay URL: %s\n", nc.cfg.RelayURL)
 	fmt.Fprintf(&b, "Status: %s (tunnel_online=%v, streams=%d)\n", nonEmpty(st.LastStatus, "unregistered"), online, activeStreams)
 	if st.LastCode != "" {
+		fmt.Fprintf(&b, "Invite Code: %s\n", nc.identity.InviteCode(st.LastCode))
 		fmt.Fprintf(&b, "Room Code: %s\n", st.LastCode)
 	}
 	if st.LastNodeName != "" {
@@ -267,11 +273,12 @@ func (nc *NodeClient) SubmitOrUpdate(ctx context.Context, manual bool) (string, 
 
 	switch resp.Status {
 	case StatusApproved:
+		invite := nc.identity.InviteCode(resp.Code)
 		if resp.HasPendingUpdate {
 			return fmt.Sprintf("Update application submitted for approved node [%s] (%s); old data remains active until relay admin approves.",
-				resp.Code, approvedNameOr(resp, validReg.NodeName)), nil
+				invite, approvedNameOr(resp, validReg.NodeName)), nil
 		}
-		return fmt.Sprintf("Node approved! Room Code: %s | Name: %s", resp.Code, approvedNameOr(resp, validReg.NodeName)), nil
+		return fmt.Sprintf("Node approved! Invite Code: %s | Name: %s", invite, approvedNameOr(resp, validReg.NodeName)), nil
 	case StatusPending:
 		return fmt.Sprintf("Application submitted and waiting for relay approval (node_id=%s).", nc.identity.NodeID), nil
 	default:
@@ -416,6 +423,7 @@ func (nc *NodeClient) logRegistrationState(resp NodeStatusResponse) {
 	case StatusApproved:
 		nc.log.Info("node approved by relay",
 			"node_id", nc.identity.NodeID,
+			"invite_code", nc.identity.InviteCode(resp.Code),
 			"code", resp.Code,
 			"name", approvedNameOr(resp, ""),
 			"max_clients", resp.MaxClients,
@@ -490,12 +498,14 @@ func (nc *NodeClient) sendApply(ctx context.Context, reg config.NodeRegistration
 	if err != nil {
 		return NodeStatusResponse{}, err
 	}
+	target := nc.relayTargetHost()
 	payload := ApplyRequest{
+		RelayTarget:     target,
 		NodeID:          nc.identity.NodeID,
 		PublicKeyBase64: nc.identity.PubKeyBase64(),
 		Nonce:           ch.Nonce,
 		Registration:    reg,
-		SignatureBase64: base64.StdEncoding.EncodeToString(nc.identity.Sign(SignApplyPayload(ch.Nonce, nc.identity.NodeID, reg.Hash()))),
+		SignatureBase64: base64.StdEncoding.EncodeToString(nc.identity.Sign(SignApplyPayload(target, ch.Nonce, nc.identity.NodeID, reg.Hash()))),
 	}
 	return nc.postJSON(ctx, "/relay/v1/apply", payload)
 }
@@ -505,11 +515,13 @@ func (nc *NodeClient) pollStatus(ctx context.Context) (NodeStatusResponse, error
 	if err != nil {
 		return NodeStatusResponse{}, err
 	}
+	target := nc.relayTargetHost()
 	payload := StatusRequest{
+		RelayTarget:     target,
 		NodeID:          nc.identity.NodeID,
 		PublicKeyBase64: nc.identity.PubKeyBase64(),
 		Nonce:           ch.Nonce,
-		SignatureBase64: base64.StdEncoding.EncodeToString(nc.identity.Sign(SignStatusPayload(ch.Nonce, nc.identity.NodeID))),
+		SignatureBase64: base64.StdEncoding.EncodeToString(nc.identity.Sign(SignStatusPayload(target, ch.Nonce, nc.identity.NodeID))),
 	}
 	resp, err := nc.postJSON(ctx, "/relay/v1/status", payload)
 	if err != nil && resp.Status == "unregistered" {
@@ -573,13 +585,15 @@ func (nc *NodeClient) runTunnelOnce(parentCtx context.Context) error {
 		return errors.New("invalid tunnel challenge nonce")
 	}
 
+	target := nc.relayTargetHost()
 	authMsg := TunnelAuthMsg{
 		Type:            "auth",
 		Version:         1,
+		RelayTarget:     target,
 		NodeID:          nc.identity.NodeID,
 		PublicKeyBase64: nc.identity.PubKeyBase64(),
 		Nonce:           chal.Nonce,
-		SignatureBase64: base64.StdEncoding.EncodeToString(nc.identity.Sign(SignTunnelAuthPayload(nonceBytes, nc.identity.NodeID))),
+		SignatureBase64: base64.StdEncoding.EncodeToString(nc.identity.Sign(SignTunnelAuthPayload(target, nonceBytes, nc.identity.NodeID))),
 	}
 	authBytes, _ := json.Marshal(authMsg)
 	wCtx, wCancel := context.WithTimeout(parentCtx, 10*time.Second)
@@ -616,12 +630,13 @@ func (nc *NodeClient) runTunnelOnce(parentCtx context.Context) error {
 
 	nc.log.Info("connected to Graffiti relay tunnel",
 		"node_id", nc.identity.NodeID,
+		"invite_code", nc.identity.InviteCode(ready.Code),
 		"code", ready.Code,
 		"name", ready.NodeName,
 		"max_clients", ready.MaxClients,
 	)
 
-	sendCh := make(chan []byte, tunnelSendQueueSize)
+	sendCh := make(chan []byte, 512)
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
