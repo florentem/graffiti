@@ -68,6 +68,36 @@ func (s *SessionStore) Issue(uuid string, uuidBytes [16]byte, name string) (Sess
 	if now.Sub(s.lastPruned) >= 30*time.Second || len(s.byToken) > 10000 {
 		s.pruneLocked(now)
 	}
+	if existing := s.byUUID[uuid]; len(existing) >= maxSessionsPerUUID {
+		for tok := range existing {
+			if old, ok := s.byToken[tok]; ok && (now.After(old.ExpiresAt) || now.After(old.MaxValidUntil)) {
+				s.deleteTokenLocked(tok, uuid)
+			}
+		}
+		for len(s.byUUID[uuid]) >= maxSessionsPerUUID {
+			oldestTok := ""
+			var oldestExp, oldestChecked time.Time
+			for tok := range s.byUUID[uuid] {
+				cand := s.byToken[tok]
+				if cand == nil {
+					oldestTok = tok
+					break
+				}
+				if oldestTok == "" ||
+					cand.ExpiresAt.Before(oldestExp) ||
+					(cand.ExpiresAt.Equal(oldestExp) && cand.MojangCheckedAt.Before(oldestChecked)) ||
+					(cand.ExpiresAt.Equal(oldestExp) && cand.MojangCheckedAt.Equal(oldestChecked) && tok < oldestTok) {
+					oldestTok = tok
+					oldestExp = cand.ExpiresAt
+					oldestChecked = cand.MojangCheckedAt
+				}
+			}
+			if oldestTok == "" {
+				break
+			}
+			s.deleteTokenLocked(oldestTok, uuid)
+		}
+	}
 	s.byToken[token] = sess
 	if s.byUUID[uuid] == nil {
 		s.byUUID[uuid] = make(map[string]struct{})
@@ -169,3 +199,5 @@ func GenerateServerID() (string, error) {
 	}
 	return hex.EncodeToString(b[:]), nil
 }
+
+const maxSessionsPerUUID = 8

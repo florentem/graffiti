@@ -68,23 +68,24 @@ type Client struct {
 	whitelistRL   *tokenBucket
 	mirrorRL      *tokenBucket
 
-	mu           sync.RWMutex
-	e2eDone      bool
-	e2eSess      *e2e.Session
-	protoVersion uint16
-	clientMinVer uint16
-	clientMaxVer uint16
-	helloDone    bool
-	authAttempts int
-	challengeID  string
-	challengeExp time.Time
-	authed       bool
-	uuidStr      string
-	uuidBytes    [16]byte
-	username     string
-	sessionToken string
-	world        worldCtxState
-	sub          chunkSub
+	mu              sync.RWMutex
+	e2eDone         bool
+	e2eSess         *e2e.Session
+	protoVersion    uint16
+	clientMinVer    uint16
+	clientMaxVer    uint16
+	helloDone       bool
+	authAttempts    int
+	challengeID     string
+	challengeExp    time.Time
+	authed          bool
+	preAuthReleased bool
+	uuidStr         string
+	uuidBytes       [16]byte
+	username        string
+	sessionToken    string
+	world           worldCtxState
+	sub             chunkSub
 }
 
 const (
@@ -1261,14 +1262,29 @@ func (c *Client) authenticatedName() string {
 	return c.username
 }
 
+func (c *Client) claimPreAuthRelease() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.preAuthReleased {
+		return false
+	}
+	c.preAuthReleased = true
+	return true
+}
+
 func (c *Client) setAuthenticated(sess auth.Session) {
 	c.mu.Lock()
 	c.authed = true
+	releasePreAuth := !c.preAuthReleased
+	c.preAuthReleased = true
 	c.uuidStr = sess.UUID
 	c.uuidBytes = sess.UUIDBytes
 	c.username = sess.Name
 	c.sessionToken = sess.Token
 	c.mu.Unlock()
+	if releasePreAuth && c.hub != nil {
+		c.hub.releasePreAuthSlot()
+	}
 }
 
 func (c *Client) usesAnyMirror(addrs map[string]struct{}) bool {

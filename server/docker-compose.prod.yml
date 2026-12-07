@@ -15,6 +15,11 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    mem_limit: 512m
+    pids_limit: 128
     environment:
       GRAFFITI_MODE: "relay"
       GRAFFITI_LISTEN_ADDR: "0.0.0.0:8080"
@@ -49,6 +54,11 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    mem_limit: 512m
+    pids_limit: 128
     depends_on:
       graffiti-relay:
         condition: service_healthy
@@ -61,6 +71,7 @@ services:
       GRAFFITI_RCON_ENABLED: "${GRAFFITI_RCON_ENABLED:-false}"
       GRAFFITI_RCON_LISTEN_ADDR: "${GRAFFITI_RCON_LISTEN_ADDR:-127.0.0.1:25575}"
       GRAFFITI_RCON_PASSWORD: "${GRAFFITI_RCON_PASSWORD:-}"
+      GRAFFITI_RCON_ALLOW_REMOTE: "${GRAFFITI_RCON_ALLOW_REMOTE:-false}"
     volumes:
       - graffiti_data:/data
     healthcheck:
@@ -83,6 +94,15 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    mem_limit: 256m
+    pids_limit: 128
     depends_on:
       graffiti-relay:
         condition: service_healthy

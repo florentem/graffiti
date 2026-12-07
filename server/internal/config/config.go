@@ -9,10 +9,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"graffiti-server/internal/e2e"
 )
 
 // CurrentConfigVersion задаёт актуальную версию формата config.json для автоматической миграции.
-const CurrentConfigVersion = 4
+const CurrentConfigVersion = 5
 
 // Режимы работы единого бинарника graffiti-server.
 const (
@@ -56,12 +58,16 @@ type Config struct {
 	RelayMaxPendingNodes         int              `json:"relay_max_pending_nodes"`
 	RelayMaxTotalClients         int              `json:"relay_max_total_clients"`
 	RelayMaxClientsPerIP         int              `json:"relay_max_clients_per_ip"`
+	RelayMaxClientsPerNodePerIP  int              `json:"relay_max_clients_per_node_per_ip"`
 	RelaySubmitCooldownSeconds   int              `json:"relay_submit_cooldown_seconds"`
 	RelayPollIntervalSeconds     int              `json:"relay_poll_interval_seconds"`
 	RelayForwardRealIP           bool             `json:"relay_forward_real_ip"`
+	TrustedProxies               []string         `json:"trusted_proxies"`
+	MaxPreAuthConns              int              `json:"max_pre_auth_conns"`
 	RconEnabled                  bool             `json:"rcon_enabled"`
 	RconListenAddr               string           `json:"rcon_listen_addr"`
 	RconPassword                 string           `json:"rcon_password"`
+	RconAllowRemote              bool             `json:"rcon_allow_remote"`
 	SessionTTLSeconds            int              `json:"session_ttl_seconds"`
 	SessionMaxAgeSeconds         int              `json:"session_max_age_seconds"`
 	AuthChallengeTTLSeconds      int              `json:"auth_challenge_ttl_seconds"`
@@ -111,12 +117,16 @@ func Default() Config {
 		RelayMaxPendingNodes:         100,
 		RelayMaxTotalClients:         512,
 		RelayMaxClientsPerIP:         16,
+		RelayMaxClientsPerNodePerIP:  4,
 		RelaySubmitCooldownSeconds:   300,
 		RelayPollIntervalSeconds:     30,
 		RelayForwardRealIP:           false,
+		TrustedProxies:               e2e.DefaultTrustedProxies(),
+		MaxPreAuthConns:              16,
 		RconEnabled:                  false,
 		RconListenAddr:               "127.0.0.1:25575",
 		RconPassword:                 "",
+		RconAllowRemote:              false,
 		SessionTTLSeconds:            1800,
 		SessionMaxAgeSeconds:         43200,
 		AuthChallengeTTLSeconds:      30,
@@ -274,6 +284,16 @@ func (c *Config) migrateIfNeeded() bool {
 	if c.MaxBackendsPerServer <= 0 {
 		c.MaxBackendsPerServer = def.MaxBackendsPerServer
 	}
+	// Миграция к v5 (доверенные прокси, лимит потоков на узел с одного IP, pre-auth потолок).
+	if c.ConfigVersion < 5 && c.TrustedProxies == nil {
+		c.TrustedProxies = def.TrustedProxies
+	}
+	if c.RelayMaxClientsPerNodePerIP <= 0 {
+		c.RelayMaxClientsPerNodePerIP = def.RelayMaxClientsPerNodePerIP
+	}
+	if c.MaxPreAuthConns <= 0 {
+		c.MaxPreAuthConns = def.MaxPreAuthConns
+	}
 	c.ConfigVersion = CurrentConfigVersion
 	return true
 }
@@ -390,6 +410,26 @@ func (c *Config) applyEnv() {
 	if v := os.Getenv("GRAFFITI_RCON_PASSWORD"); v != "" {
 		c.RconPassword = v
 	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_RCON_ALLOW_REMOTE")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.RconAllowRemote = b
+		}
+	}
+	if v, ok := os.LookupEnv("GRAFFITI_TRUSTED_PROXIES"); ok {
+		trimmed := strings.TrimSpace(v)
+		if strings.EqualFold(trimmed, "none") || trimmed == "-" || trimmed == "" {
+			c.TrustedProxies = []string{}
+		} else {
+			parts := strings.Split(trimmed, ",")
+			out := make([]string, 0, len(parts))
+			for _, p := range parts {
+				if tp := strings.TrimSpace(p); tp != "" {
+					out = append(out, tp)
+				}
+			}
+			c.TrustedProxies = out
+		}
+	}
 }
 
 func (c *Config) validate() error {
@@ -410,14 +450,23 @@ func (c *Config) validate() error {
 			return errors.New("relay_url must start with ws:// or wss://")
 		}
 	}
-	if c.RelayDefaultMaxClients <= 0 || c.RelayMaxPendingNodes <= 0 || c.RelayMaxTotalClients <= 0 || c.RelayMaxClientsPerIP <= 0 {
-		return errors.New("relay limits must be > 0")
+	if c.RelayDefaultMaxClients <= 0 || c.RelayMaxPendingNodes <= 0 || c.RelayMaxTotalClients <= 0 ||
+		c.RelayMaxClientsPerIP <= 0 || c.RelayMaxClientsPerNodePerIP <= 0 || c.MaxPreAuthConns <= 0 {
+		return errors.New("relay and pre-auth connection limits must be > 0")
+	}
+	if _, err := e2e.ParseTrustedProxies(c.TrustedProxies); err != nil {
+		return err
 	}
 	if c.RelaySubmitCooldownSeconds < 0 || c.RelayPollIntervalSeconds <= 0 {
 		return errors.New("invalid relay cooldown or poll interval")
 	}
-	if c.RconEnabled && strings.TrimSpace(c.RconPassword) == "" {
-		return errors.New("rcon_password must be set when rcon_enabled=true")
+	if c.RconEnabled {
+		if len(strings.TrimSpace(c.RconPassword)) < 8 {
+			return errors.New("rcon_password must be at least 8 characters when rcon_enabled=true")
+		}
+		if !c.RconAllowRemote && !e2e.IsLoopbackHost(c.RconListenAddr) {
+			return fmt.Errorf("refusing non-loopback rcon_listen_addr %q without rcon_allow_remote=true", c.RconListenAddr)
+		}
 	}
 	if c.SessionTTLSeconds <= 0 || c.SessionMaxAgeSeconds < c.SessionTTLSeconds {
 		return errors.New("invalid session_ttl_seconds / session_max_age_seconds")

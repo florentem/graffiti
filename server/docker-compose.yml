@@ -13,6 +13,11 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    mem_limit: 512m
+    pids_limit: 128
     environment:
       GRAFFITI_MODE: "${GRAFFITI_MODE:-node}"
       GRAFFITI_LISTEN_ADDR: "127.0.0.1:8080"
@@ -20,8 +25,9 @@ services:
       GRAFFITI_RELAY_URL: "${GRAFFITI_RELAY_URL:-wss://grfft.mooo.com:8443}"
       GRAFFITI_LOG_LEVEL: "${GRAFFITI_LOG_LEVEL:-info}"
       GRAFFITI_RCON_ENABLED: "${GRAFFITI_RCON_ENABLED:-false}"
-      GRAFFITI_RCON_LISTEN_ADDR: "${GRAFFITI_RCON_LISTEN_ADDR:-0.0.0.0:25575}"
+      GRAFFITI_RCON_LISTEN_ADDR: "${GRAFFITI_RCON_LISTEN_ADDR:-127.0.0.1:25575}"
       GRAFFITI_RCON_PASSWORD: "${GRAFFITI_RCON_PASSWORD:-}"
+      GRAFFITI_RCON_ALLOW_REMOTE: "${GRAFFITI_RCON_ALLOW_REMOTE:-false}"
     # Uncomment to expose RCON locally on your host if needed:
     # ports:
     #   - "127.0.0.1:25575:25575"

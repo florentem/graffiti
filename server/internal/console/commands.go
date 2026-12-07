@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +30,7 @@ type Executor struct {
 	relayStore *relay.Store
 	relaySrv   *relay.Server
 	nodeClient *relay.NodeClient
+	dataDir    string
 	stopFn     func()
 }
 
@@ -61,6 +64,11 @@ func (e *Executor) SetRelayBackend(store *relay.Store, srv *relay.Server) {
 // SetNodeClient подключает команды управления релеем в --mode=node.
 func (e *Executor) SetNodeClient(nc *relay.NodeClient) {
 	e.nodeClient = nc
+}
+
+// SetDataDir задаёт каталог данных сервера для размещения снимков по умолчанию командой backup.
+func (e *Executor) SetDataDir(dir string) {
+	e.dataDir = strings.TrimSpace(dir)
 }
 
 // Execute разбирает и выполняет одну команду, возвращая текст ответа для пользователя.
@@ -103,6 +111,8 @@ func (e *Executor) Execute(ctx context.Context, args []string) (string, error) {
 		return e.execBackend(ctx, args[1:])
 	case "restore":
 		return e.execRestore(ctx, args[1:])
+	case "backup":
+		return e.execBackup(ctx, args[1:])
 	default:
 		return "", fmt.Errorf("unknown command %q (type help)", args[0])
 	}
@@ -467,6 +477,7 @@ func (e *Executor) helpText() string {
   node ban <node_id|code> [reason...]
   node unban <node_id>
   node set-limit <node_id|code> <max_clients>
+  backup [path]
   help
   stop`)
 	}
@@ -484,7 +495,8 @@ func (e *Executor) helpText() string {
   backend rename <id> <name>
   backend merge <source_id> <target_id>
   restore [list]     (last 10 deleted drawings, all worlds)
-  restore <id>|last`
+  restore <id>|last
+  backup [path]`
 	if e.nodeClient != nil {
 		base += `
   relay status
@@ -493,6 +505,60 @@ func (e *Executor) helpText() string {
 	return strings.TrimSpace(base + `
   help
   stop`)
+}
+
+func (e *Executor) execBackup(ctx context.Context, args []string) (string, error) {
+	if len(args) > 1 {
+		return "", errors.New("usage: backup [path]")
+	}
+	prefix := ""
+	switch {
+	case e.relayStore != nil:
+		prefix = "relay"
+	case e.store != nil:
+		prefix = "graffiti"
+	default:
+		return "", errors.New("backup requires an initialized database store")
+	}
+
+	destPath := ""
+	if len(args) == 1 {
+		destPath = strings.TrimSpace(args[0])
+	} else {
+		if e.dataDir == "" {
+			return "", errors.New("usage: backup <path> (data_dir is not configured)")
+		}
+		backupsDir := filepath.Join(e.dataDir, "backups")
+		stamp := time.Now().UTC().Format("20060102-150405")
+		destPath = filepath.Join(backupsDir, fmt.Sprintf("%s-%s.db", prefix, stamp))
+		if _, err := os.Stat(destPath); err == nil {
+			for i := 2; i < 1000; i++ {
+				cand := filepath.Join(backupsDir, fmt.Sprintf("%s-%s-%d.db", prefix, stamp, i))
+				if _, cErr := os.Stat(cand); errors.Is(cErr, os.ErrNotExist) {
+					destPath = cand
+					break
+				}
+			}
+		}
+	}
+
+	absPath, err := filepath.Abs(destPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve backup path: %w", err)
+	}
+	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	if e.relayStore != nil {
+		if err := e.relayStore.BackupTo(opCtx, absPath); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Relay database hot backup written to %s", absPath), nil
+	}
+	if err := e.store.BackupTo(opCtx, absPath); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Node database hot backup written to %s", absPath), nil
 }
 
 // execRestore — журнал удалений по всем мирам и восстановление с правами администратора.

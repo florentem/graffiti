@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -237,6 +236,7 @@ type Server struct {
 	httpRL           *ipRateLimiter
 	unknownCodeProbe *ipRateLimiter
 	roomConnectRL    *ipRateLimiter
+	trustedProxies   *e2e.TrustedProxies
 
 	mu            sync.RWMutex
 	tunnelsByNode map[string]*tunnelSession
@@ -249,6 +249,17 @@ type Server struct {
 
 // NewServer собирает HTTP/WS релей поверх relay.Store.
 func NewServer(cfg *config.Config, log *slog.Logger, store *Store) *Server {
+	var trusted *e2e.TrustedProxies
+	if cfg != nil {
+		if tp, err := e2e.ParseTrustedProxies(cfg.TrustedProxies); err == nil {
+			trusted = tp
+		} else if log != nil {
+			log.Warn("invalid trusted_proxies configuration; disabling proxy header trust", "err", err)
+		}
+	}
+	if trusted == nil && cfg != nil && cfg.TrustedProxies == nil {
+		trusted, _ = e2e.ParseTrustedProxies(e2e.DefaultTrustedProxies())
+	}
 	s := &Server{
 		cfg:              cfg,
 		log:              log,
@@ -257,6 +268,7 @@ func NewServer(cfg *config.Config, log *slog.Logger, store *Store) *Server {
 		httpRL:           newIPRateLimiter(30, 10),
 		unknownCodeProbe: newIPRateLimiter(20, 8),
 		roomConnectRL:    newIPRateLimiter(30, 12),
+		trustedProxies:   trusted,
 		tunnelsByNode:    make(map[string]*tunnelSession),
 		tunnelsByCode:    make(map[string]*tunnelSession),
 		ipClients:        make(map[string]int),
@@ -369,7 +381,7 @@ func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	ip := resolveRemoteAddr(r)
+	ip := e2e.ResolveRemoteAddr(r, s.trustedProxies)
 	if !s.httpRL.allow(ip) {
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return
@@ -390,7 +402,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	ip := resolveRemoteAddr(r)
+	ip := e2e.ResolveRemoteAddr(r, s.trustedProxies)
 	if !s.httpRL.allow(ip) {
 		writeJSON(w, http.StatusTooManyRequests, NodeStatusResponse{Error: "rate limit exceeded"})
 		return
@@ -494,7 +506,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	ip := resolveRemoteAddr(r)
+	ip := e2e.ResolveRemoteAddr(r, s.trustedProxies)
 	if !s.httpRL.allow(ip) {
 		writeJSON(w, http.StatusTooManyRequests, NodeStatusResponse{Error: "rate limit exceeded"})
 		return
@@ -546,7 +558,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
-	ip := resolveRemoteAddr(r)
+	ip := e2e.ResolveRemoteAddr(r, s.trustedProxies)
 	if !s.httpRL.allow(ip) {
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return
@@ -689,7 +701,7 @@ func (s *Server) handleMissingRoomCode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRoomWebSocket(w http.ResponseWriter, r *http.Request) {
-	realIP := resolveRemoteAddr(r)
+	realIP := e2e.ResolveRemoteAddr(r, s.trustedProxies)
 	// Проверка бюджета промахов ДО поиска кода: после исчерпания 429 блокируется и перебор существующего кода.
 	if !s.unknownCodeProbe.hasBudget(realIP) {
 		http.Error(w, "too many invalid room code attempts", http.StatusTooManyRequests)
@@ -753,7 +765,18 @@ func (s *Server) handleRoomWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	streamID := s.nextStreamID.Add(1)
 	stream := newRoomStream(s, tunnel, streamID)
-	if !tunnel.attachStream(stream) {
+	ipLimitKey := e2e.NormalizeIPLimitKey(realIP)
+	maxPerNodeIP := s.cfg.RelayMaxClientsPerNodePerIP
+	if maxPerNodeIP <= 0 {
+		maxPerNodeIP = 4
+	}
+	if attached, perIPLimited := tunnel.attachStream(stream, ipLimitKey, maxPerNodeIP); !attached {
+		if perIPLimited {
+			s.rejectWithProtocolError(w, r, protocol.ErrRateLimited,
+				fmt.Sprintf("too many concurrent connections from your IP to node %s", normCode),
+				websocket.StatusPolicyViolation, "per-node ip limit")
+			return
+		}
 		s.rejectWithProtocolError(w, r, protocol.ErrNodeBusy,
 			fmt.Sprintf("node %s reached max concurrent players limit", normCode),
 			websocket.StatusTryAgainLater, "node busy")
@@ -879,6 +902,7 @@ type tunnelSession struct {
 	nodeName   string
 	maxClients int
 	streams    map[uint64]*roomStream
+	ipStreams  map[string]int
 	closed     bool
 }
 
@@ -895,6 +919,7 @@ func newTunnelSession(srv *Server, conn *websocket.Conn, rec NodeRecord) *tunnel
 		dataWakeCh:    make(chan struct{}, 1),
 		rrInQueue:     make(map[uint64]struct{}),
 		streams:       make(map[uint64]*roomStream),
+		ipStreams:     make(map[string]int),
 	}
 }
 
@@ -921,22 +946,37 @@ func (ts *tunnelSession) stats() OnlineTunnelStats {
 	}
 }
 
-func (ts *tunnelSession) attachStream(rs *roomStream) bool {
+func (ts *tunnelSession) attachStream(rs *roomStream, ipKey string, maxPerNodePerIP int) (attached bool, perIPLimited bool) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	if ts.closed {
-		return false
+		return false, false
+	}
+	if maxPerNodePerIP > 0 && ipKey != "" && ts.ipStreams[ipKey] >= maxPerNodePerIP {
+		return false, true
 	}
 	if ts.maxClients > 0 && len(ts.streams) >= ts.maxClients {
-		return false
+		return false, false
+	}
+	rs.ipKey = ipKey
+	if ipKey != "" {
+		ts.ipStreams[ipKey]++
 	}
 	ts.streams[rs.streamID] = rs
-	return true
+	return true, false
 }
 
 func (ts *tunnelSession) detachStream(streamID uint64) {
 	ts.mu.Lock()
+	rs := ts.streams[streamID]
 	delete(ts.streams, streamID)
+	if rs != nil && rs.ipKey != "" {
+		if n := ts.ipStreams[rs.ipKey]; n <= 1 {
+			delete(ts.ipStreams, rs.ipKey)
+		} else {
+			ts.ipStreams[rs.ipKey] = n - 1
+		}
+	}
 	ts.mu.Unlock()
 }
 
@@ -1193,6 +1233,7 @@ type roomStream struct {
 	server    *Server
 	tunnel    *tunnelSession
 	streamID  uint64
+	ipKey     string
 	sendCh    chan streamOutbound
 	closeOnce sync.Once
 
@@ -1489,60 +1530,6 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-func resolveRemoteAddr(r *http.Request) string {
-	peerAddr, peerOK := parseAddrHost(r.RemoteAddr)
-	if !peerOK {
-		return strings.TrimSpace(r.RemoteAddr)
-	}
-	if isTrustedProxyAddr(peerAddr) {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			parts := strings.Split(xff, ",")
-			var fallback netip.Addr
-			for i := len(parts) - 1; i >= 0; i-- {
-				addr, ok := parseAddrHost(parts[i])
-				if !ok {
-					continue
-				}
-				if !fallback.IsValid() {
-					fallback = addr
-				}
-				if !isTrustedProxyAddr(addr) {
-					return addr.String()
-				}
-			}
-			if fallback.IsValid() {
-				return fallback.String()
-			}
-		}
-		if xri := r.Header.Get("X-Real-IP"); xri != "" {
-			if addr, ok := parseAddrHost(xri); ok {
-				return addr.String()
-			}
-		}
-	}
-	return peerAddr.String()
-}
-
-func parseAddrHost(raw string) (netip.Addr, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return netip.Addr{}, false
-	}
-	if host, _, err := net.SplitHostPort(trimmed); err == nil {
-		trimmed = host
-	}
-	trimmed = strings.TrimPrefix(strings.TrimSuffix(trimmed, "]"), "[")
-	addr, err := netip.ParseAddr(trimmed)
-	if err != nil {
-		return netip.Addr{}, false
-	}
-	return addr.Unmap(), true
-}
-
-func isTrustedProxyAddr(addr netip.Addr) bool {
-	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
 }
 
 func max64(a, b int64) int64 {

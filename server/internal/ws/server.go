@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -46,18 +45,21 @@ type Hub struct {
 
 	maxClients      int
 	maxClientsPerIP int
+	maxPreAuthConns int
 	preAuthTimeout  time.Duration
 	idleReadTimeout time.Duration
+	trustedProxies  *e2e.TrustedProxies
 
 	nodeMu   sync.RWMutex
 	nodeCode string
 	nodeName string
 
-	mu          sync.RWMutex
-	clients     map[*Client]struct{}
-	activeConns int
-	ipConns     map[string]int
-	connectRL   map[string]*ipConnBucket
+	mu           sync.RWMutex
+	clients      map[*Client]struct{}
+	activeConns  int
+	preAuthConns int
+	ipConns      map[string]int
+	connectRL    map[string]*ipConnBucket
 }
 
 type ipConnBucket struct {
@@ -105,6 +107,22 @@ func NewHub(
 		}
 	}
 
+	maxPreAuth := 16
+	var trusted *e2e.TrustedProxies
+	if cfg != nil {
+		if cfg.MaxPreAuthConns > 0 {
+			maxPreAuth = cfg.MaxPreAuthConns
+		}
+		if tp, err := e2e.ParseTrustedProxies(cfg.TrustedProxies); err == nil {
+			trusted = tp
+		} else if log != nil {
+			log.Warn("invalid trusted_proxies configuration; disabling proxy header trust", "err", err)
+		}
+	}
+	if trusted == nil && cfg != nil && cfg.TrustedProxies == nil {
+		trusted, _ = e2e.ParseTrustedProxies(e2e.DefaultTrustedProxies())
+	}
+
 	h := &Hub{
 		cfg:             cfg,
 		log:             log,
@@ -117,8 +135,10 @@ func NewHub(
 		identity:        id,
 		maxClients:      defaultMaxClients,
 		maxClientsPerIP: defaultMaxClientsPerIP,
+		maxPreAuthConns: maxPreAuth,
 		preAuthTimeout:  defaultPreAuthTimeout,
 		idleReadTimeout: defaultIdleReadTimeout,
+		trustedProxies:  trusted,
 		nodeName:        initNodeName,
 		clients:         make(map[*Client]struct{}),
 		ipConns:         make(map[string]int),
@@ -494,9 +514,9 @@ func (h *Hub) ServeStream(ctx context.Context, conn FrameConn, clientAddr string
 		_ = conn.Close(websocket.StatusTryAgainLater, msg)
 		return
 	}
-	defer h.releaseConnSlot(clientAddr)
-
 	client := newClient(h, conn, clientAddr)
+	defer h.releaseConnSlot(clientAddr, client)
+
 	h.addClient(client)
 	defer h.removeClient(client)
 
@@ -504,7 +524,7 @@ func (h *Hub) ServeStream(ctx context.Context, conn FrameConn, clientAddr string
 }
 
 func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
-	clientIP := resolveRemoteAddr(r)
+	clientIP := e2e.ResolveRemoteAddr(r, h.trustedProxies)
 	if !h.allowConnectRate(clientIP) {
 		http.Error(w, "too many connection attempts from your IP", http.StatusTooManyRequests)
 		return
@@ -514,19 +534,20 @@ func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, msg, status)
 		return
 	}
-	defer h.releaseConnSlot(clientIP)
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		Subprotocols:       []string{"graffiti.v1"},
 		InsecureSkipVerify: true, // Non-browser Java clients may send arbitrary or empty Origin headers.
 	})
 	if err != nil {
+		h.releaseConnSlot(clientIP, nil)
 		h.log.Debug("WebSocket accept error", "remote", clientIP, "err", err)
 		return
 	}
 	conn.SetReadLimit(h.cfg.MaxMessageBytes + 128)
 
 	client := newClient(h, newWSFrameConn(conn), clientIP)
+	defer h.releaseConnSlot(clientIP, client)
 	h.addClient(client)
 	defer h.removeClient(client)
 
@@ -571,21 +592,37 @@ func (h *Hub) reserveConnSlot(clientIP string) (int, string) {
 	if h.maxClients > 0 && h.activeConns >= h.maxClients {
 		return http.StatusServiceUnavailable, "server connection limit reached"
 	}
+	if h.maxPreAuthConns > 0 && h.preAuthConns >= h.maxPreAuthConns {
+		return http.StatusServiceUnavailable, "too many unauthenticated handshakes in progress"
+	}
 	if h.maxClientsPerIP > 0 && limitKey != "" && h.ipConns[limitKey] >= h.maxClientsPerIP {
 		return http.StatusTooManyRequests, "too many concurrent connections from your IP"
 	}
 	h.activeConns++
+	h.preAuthConns++
 	if limitKey != "" {
 		h.ipConns[limitKey]++
 	}
 	return 0, ""
 }
 
-func (h *Hub) releaseConnSlot(clientIP string) {
+func (h *Hub) releasePreAuthSlot() {
+	h.mu.Lock()
+	if h.preAuthConns > 0 {
+		h.preAuthConns--
+	}
+	h.mu.Unlock()
+}
+
+func (h *Hub) releaseConnSlot(clientIP string, client *Client) {
+	stillPreAuth := client == nil || client.claimPreAuthRelease()
 	limitKey := e2e.NormalizeIPLimitKey(clientIP)
 	h.mu.Lock()
 	if h.activeConns > 0 {
 		h.activeConns--
+	}
+	if stillPreAuth && h.preAuthConns > 0 {
+		h.preAuthConns--
 	}
 	if limitKey != "" {
 		if n := h.ipConns[limitKey]; n <= 1 {
@@ -595,60 +632,6 @@ func (h *Hub) releaseConnSlot(clientIP string) {
 		}
 	}
 	h.mu.Unlock()
-}
-
-func resolveRemoteAddr(r *http.Request) string {
-	peerAddr, peerOK := parseAddrHost(r.RemoteAddr)
-	if !peerOK {
-		return strings.TrimSpace(r.RemoteAddr)
-	}
-	if isTrustedProxyAddr(peerAddr) {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			parts := strings.Split(xff, ",")
-			var fallback netip.Addr
-			for i := len(parts) - 1; i >= 0; i-- {
-				addr, ok := parseAddrHost(parts[i])
-				if !ok {
-					continue
-				}
-				if !fallback.IsValid() {
-					fallback = addr
-				}
-				if !isTrustedProxyAddr(addr) {
-					return addr.String()
-				}
-			}
-			if fallback.IsValid() {
-				return fallback.String()
-			}
-		}
-		if xri := r.Header.Get("X-Real-IP"); xri != "" {
-			if addr, ok := parseAddrHost(xri); ok {
-				return addr.String()
-			}
-		}
-	}
-	return peerAddr.String()
-}
-
-func parseAddrHost(raw string) (netip.Addr, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return netip.Addr{}, false
-	}
-	if host, _, err := net.SplitHostPort(trimmed); err == nil {
-		trimmed = host
-	}
-	trimmed = strings.TrimPrefix(strings.TrimSuffix(trimmed, "]"), "[")
-	addr, err := netip.ParseAddr(trimmed)
-	if err != nil {
-		return netip.Addr{}, false
-	}
-	return addr.Unmap(), true
-}
-
-func isTrustedProxyAddr(addr netip.Addr) bool {
-	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
 }
 
 func (h *Hub) addClient(c *Client) {

@@ -105,6 +105,9 @@ func readStringSlice(rd *reader, maxCount, maxElemLen int, label string) ([]stri
 	if cnt > maxCount {
 		return nil, fmt.Errorf("%s count exceeds limit (%d > %d)", label, cnt, maxCount)
 	}
+	if cnt > rd.remaining()/2 {
+		return nil, ErrTruncated
+	}
 	out := make([]string, 0, cnt)
 	for i := 0; i < cnt; i++ {
 		s, err := rd.readString(maxElemLen)
@@ -201,6 +204,9 @@ func DecodeWhitelistAck(payload []byte) (WhitelistAckMsg, error) {
 	cnt := int(cntU16)
 	if cnt > maxWhitelistAckCnt {
 		return WhitelistAckMsg{}, fmt.Errorf("whitelist entry count exceeds limit (%d > %d)", cnt, maxWhitelistAckCnt)
+	}
+	if cnt > rd.remaining()/18 {
+		return WhitelistAckMsg{}, ErrTruncated
 	}
 	entries := make([]WhitelistEntryWire, 0, cnt)
 	for i := 0; i < cnt; i++ {
@@ -329,6 +335,9 @@ func DecodeMirrorAck(payload []byte) (MirrorAckMsg, error) {
 	srvCnt := int(srvCntU16)
 	if srvCnt > maxMirrorAckSrvCnt {
 		return MirrorAckMsg{}, fmt.Errorf("mirror server count exceeds limit (%d > %d)", srvCnt, maxMirrorAckSrvCnt)
+	}
+	if srvCnt > rd.remaining()/4 {
+		return MirrorAckMsg{}, ErrTruncated
 	}
 	servers := make([]MirrorServerWire, 0, srvCnt)
 	for i := 0; i < srvCnt; i++ {

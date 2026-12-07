@@ -214,6 +214,7 @@ func runRelayMode(ctx context.Context, stop context.CancelFunc, cfg *config.Conf
 
 	exec := console.NewExecutor(nil, nil, nil, nil, nil, nil, stop)
 	exec.SetRelayBackend(relayStore, relaySrv)
+	exec.SetDataDir(cfg.DataDir)
 
 	return serveConsoleAndWait(ctx, cfg, exec, log, func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -296,6 +297,7 @@ func runNodeOrStandaloneMode(
 	}
 
 	exec := console.NewExecutor(whitelist, admins, mirrorsStore, store, mojangClient, hub, stop)
+	exec.SetDataDir(cfg.DataDir)
 
 	if cfg.DeletedRetentionDays > 0 {
 		retentionMs := int64(cfg.DeletedRetentionDays) * 24 * 3600 * 1000
@@ -386,7 +388,7 @@ func serveConsoleAndWait(
 
 	var rconSrv *console.RconServer
 	if cfg.RconEnabled {
-		rconSrv, err = console.StartRconServer(ctx, cfg.RconListenAddr, cfg.RconPassword, exec, log)
+		rconSrv, err = console.StartRconServer(ctx, cfg.RconListenAddr, cfg.RconPassword, cfg.RconAllowRemote, exec, log)
 		if err != nil {
 			log.Error("failed to start RCON server", "err", err)
 			if ctlSrv != nil {

@@ -979,3 +979,83 @@ func TestRelayUpdatePushSplitUnderFullHubTunnel(t *testing.T) {
 		t.Fatalf("expected relay tunnel still online after near-limit Create/UpdatePush, stats=%+v", srv.OnlineStats())
 	}
 }
+
+func TestRelayPerNodePerIPLimitPreventsSlotExhaustion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	store, srv, httpSrv := newTestRelay(t, func(c *config.Config) {
+		c.RelayMaxClientsPerIP = 16
+		c.RelayMaxClientsPerNodePerIP = 2
+	})
+	wsURL := "ws" + strings.TrimPrefix(httpSrv.URL, "http")
+
+	nodeCfg := config.Default()
+	nodeCfg.Mode = config.ModeNode
+	nodeCfg.DataDir = t.TempDir()
+	nodeCfg.RelayURL = wsURL
+	nodeCfg.RelayPollIntervalSeconds = 1
+	nodeCfg.NodeStatePath = nodeCfg.DataDir + "/node_state.json"
+	nodeCfg.Registration = testReg("PerNodeIP Cap Node")
+	id, _ := e2e.GenerateEphemeralIdentity()
+	_, _, _ = store.SubmitApplication(ctx, id.PubKey, nodeCfg.Registration, "198.51.100.80", 10, 64, 0)
+	appRes, _ := store.Approve(ctx, id.NodeID, "")
+	code := appRes.Record.Code
+
+	nc := relay.NewNodeClient(&nodeCfg, "", id, logging.NewLogger("error"),
+		func(sCtx context.Context, vs *relay.VirtualStream) {
+			<-sCtx.Done()
+		}, nil)
+	ncCtx, ncCancel := context.WithCancel(ctx)
+	defer ncCancel()
+	go nc.Run(ncCtx)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && len(srv.OnlineStats()) == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Open 2 streams from IP1 -> allowed; 3rd from IP1 must fail with ErrRateLimited before filling node slots (10).
+	c1, _, err := websocket.Dial(ctx, wsURL+"/ws/room/"+code, &websocket.DialOptions{
+		Subprotocols: []string{"graffiti.v1"},
+		HTTPHeader:   map[string][]string{"X-Forwarded-For": {"198.51.100.1"}},
+	})
+	if err != nil {
+		t.Fatalf("dial c1: %v", err)
+	}
+	defer c1.CloseNow()
+	c2, _, err := websocket.Dial(ctx, wsURL+"/ws/room/"+code, &websocket.DialOptions{
+		Subprotocols: []string{"graffiti.v1"},
+		HTTPHeader:   map[string][]string{"X-Forwarded-For": {"198.51.100.1"}},
+	})
+	if err != nil {
+		t.Fatalf("dial c2: %v", err)
+	}
+	defer c2.CloseNow()
+
+	c3, _, err := websocket.Dial(ctx, wsURL+"/ws/room/"+code, &websocket.DialOptions{
+		Subprotocols: []string{"graffiti.v1"},
+		HTTPHeader:   map[string][]string{"X-Forwarded-For": {"198.51.100.1"}},
+	})
+	if err == nil {
+		defer c3.CloseNow()
+		_, errBytes, rErr := c3.Read(ctx)
+		if rErr != nil {
+			t.Fatalf("expected ErrRateLimited frame on 3rd conn from same IP, got read err %v", rErr)
+		}
+		f, _ := protocol.DecodeFrame(errBytes)
+		if f.Type != protocol.MsgError {
+			t.Fatalf("expected MsgError on per-node per-IP rejection, got %+v", f)
+		}
+	}
+
+	// Distinct IP2 must STILL be able to connect cleanly because node slots are NOT exhausted!
+	c4, _, err := websocket.Dial(ctx, wsURL+"/ws/room/"+code, &websocket.DialOptions{
+		Subprotocols: []string{"graffiti.v1"},
+		HTTPHeader:   map[string][]string{"X-Forwarded-For": {"198.51.100.2"}},
+	})
+	if err != nil {
+		t.Fatalf("distinct IP2 blocked despite per-node IP limit: %v", err)
+	}
+	_ = c4.CloseNow()
+}

@@ -51,18 +51,28 @@ graffiti-server ctl relay resubmit
 ```
 
 ### 3. Optional RCON on Node
-Set in `config.json` (`rcon_enabled`, `rcon_listen_addr`, `rcon_password`) or environment variables:
+Set in `config.json` (`rcon_enabled`, `rcon_listen_addr`, `rcon_password`, `rcon_allow_remote`) or environment variables:
 - `GRAFFITI_RCON_ENABLED=true`
 - `GRAFFITI_RCON_LISTEN_ADDR=127.0.0.1:25575`
-- `GRAFFITI_RCON_PASSWORD=strong-secret`
+- `GRAFFITI_RCON_PASSWORD=strong-secret` *(minimum 8 characters)*
+- `GRAFFITI_RCON_ALLOW_REMOTE=false` *(non-loopback bind addresses require explicit `true`)*
 
-### 4. Backups (`data/graffiti.db` & `data/node.key`)
+Failed authentication attempts enforce a `250ms` delay and cross-reconnect per-IP exponential cooldown (`2s`–`32s`).
+
+### 4. Backups (`data/graffiti.db` & `data/node.key`) & Key Rotation
 Keep regular backups of your `data/` directory:
 - `data/node.key`: your node's Ed25519 private key (`node_id` and invite fingerprint).
 - `data/graffiti.db`: SQLite WAL database holding drawings and world context bindings.
 - `data/config.json`, `data/whitelist.json`, `data/admins.json`, `data/mirrors.json`: node config and ACLs.
 
-Always stop the node gracefully (`stop` / `Ctrl+C` / `docker compose stop`) before copying `data/` (or include `graffiti.db-wal` and `graffiti.db-shm` if snapshotting), and store `node.key` securely off-host.
+- **Hot online SQLite backup (no downtime):** run `graffiti-server ctl backup [path]` (or `backup [path]` via stdin/RCON) to create a consistent point-in-time snapshot using SQLite `VACUUM INTO` (written to `data/backups/graffiti-YYYYMMDD-HHMMSS.db` by default with `0600` permissions), and copy `node.key` + `*.json` alongside it.
+- **Cold backup:** stop the node gracefully (`stop` / `Ctrl+C` / `docker compose stop`) before copying `data/`. Store `node.key` securely off-host.
+
+**If `node.key` is lost or compromised (Key Rotation):**
+1. Ask the relay administrator to revoke the leaked `node_id` (`node revoke <node_id_or_code> "key compromised"`) so the attacker cannot hijack your old room code.
+2. Stop the node and move/delete only `data/node.key` *(keep `data/graffiti.db`, `config.json`, `whitelist.json`, `admins.json`, and `mirrors.json` intact — all existing drawings and ACLs remain preserved)*.
+3. Restart `graffiti-server` to generate a new Ed25519 identity (`data/node.key`) and submit a new application from `data/config.json`.
+4. Once approved on the relay, share the new `CODE-FINGERPRINT` invite code so players bind the new key via `/graffiti code <NEW-CODE-FINGERPRINT>`.
 
 ---
 
@@ -106,6 +116,14 @@ docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ct
 docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl node revoke <node_id_or_code> "reason"
 docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl node ban <node_id_or_code> "reason"
 ```
+
+### Relay Backups (`relay.db`) & Reverse Proxy Trust (`trusted_proxies`)
+
+- **Critical relay state (`relay.db`):** holds approved/banned nodes, assigned room codes, audit history, and the `hmac_secret` used to pseudonymize client IPs.
+  - **Hot backup (no downtime):** run `docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl backup` (uses SQLite `VACUUM INTO` to write a clean snapshot to `/data/backups/relay-YYYYMMDD-HHMMSS.db` with `0600` permissions), or specify an explicit path (`ctl backup /data/backups/manual.db`). Copy snapshots off-host to encrypted backup storage.
+  - **Cold backup:** `docker compose -f docker-compose.prod.yml stop graffiti-relay`, copy the `relay_data` volume contents (`relay.db`), then start again.
+- **Reverse-proxy trust (`trusted_proxies` / `GRAFFITI_TRUSTED_PROXIES`):** `X-Forwarded-For` and `X-Real-IP` headers are honored **only** when the TCP connection originates from a configured CIDR (`127.0.0.1/32`, `::1/128`, `172.16.0.0/12` by default for loopback + Docker bridge Caddy). If deploying behind another proxy or disabling proxies entirely (`[]`), configure `trusted_proxies` accordingly so untrusted peers cannot spoof rate-limit IPs.
+- **Privacy boundary:** While E2E (`Client <-> Node`) prevents the relay from reading decrypted frames or pixel contents, the relay operator still sees source IP addresses (before HMAC hashing), public node registration fields, room codes, connection timestamps, and encrypted byte counts.
 
 ---
 

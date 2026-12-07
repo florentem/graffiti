@@ -38,10 +38,18 @@ type Client struct {
 	sessionBaseURL string
 	apiBaseURL     string
 	cacheTTL       time.Duration
+	sem            chan struct{}
 
 	mu           sync.RWMutex
 	profileCache map[string]cachedProfile
+	negCache     map[string]time.Time
 }
+
+const (
+	maxConcurrentRequests   = 16
+	negativeCacheTTL        = 15 * time.Second
+	maxNegativeCacheEntries = 1024
+)
 
 // NewClient создаёт клиент Mojang API с заданными URL и TTL кэша профилей.
 func NewClient(sessionBaseURL, apiBaseURL string, cacheTTL time.Duration) *Client {
@@ -52,7 +60,9 @@ func NewClient(sessionBaseURL, apiBaseURL string, cacheTTL time.Duration) *Clien
 		sessionBaseURL: strings.TrimRight(sessionBaseURL, "/"),
 		apiBaseURL:     strings.TrimRight(apiBaseURL, "/"),
 		cacheTTL:       cacheTTL,
+		sem:            make(chan struct{}, maxConcurrentRequests),
 		profileCache:   make(map[string]cachedProfile),
+		negCache:       make(map[string]time.Time),
 	}
 }
 
@@ -77,10 +87,17 @@ func (c *Client) LookupUUID(ctx context.Context, username string) (Profile, erro
 		}
 		c.mu.RUnlock()
 	}
+	negKey := "uuid:" + key
+	if c.hasNegativeCache(negKey) {
+		return Profile{}, ErrNotFound
+	}
 
 	endpoint := fmt.Sprintf("%s/users/profiles/minecraft/%s", c.apiBaseURL, url.PathEscape(name))
 	prof, err := c.fetchProfile(ctx, endpoint)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			c.putNegativeCache(negKey)
+		}
 		return Profile{}, err
 	}
 
@@ -115,12 +132,82 @@ func (c *Client) HasJoined(ctx context.Context, username, serverID string) (Prof
 	if name == "" || serverID == "" {
 		return Profile{}, errors.New("empty username or serverId")
 	}
+	negKey := "joined:" + strings.ToLower(name) + ":" + serverID
+	if c.hasNegativeCache(negKey) {
+		return Profile{}, ErrNotFound
+	}
 	endpoint := fmt.Sprintf("%s/session/minecraft/hasJoined?username=%s&serverId=%s",
 		c.sessionBaseURL,
 		url.QueryEscape(name),
 		url.QueryEscape(serverID),
 	)
-	return c.fetchProfile(ctx, endpoint)
+	prof, err := c.fetchProfile(ctx, endpoint)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			c.putNegativeCache(negKey)
+		}
+		return Profile{}, err
+	}
+	return prof, nil
+}
+
+func (c *Client) hasNegativeCache(key string) bool {
+	now := time.Now()
+	c.mu.RLock()
+	exp, ok := c.negCache[key]
+	c.mu.RUnlock()
+	return ok && now.Before(exp)
+}
+
+func (c *Client) putNegativeCache(key string) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.negCache == nil {
+		c.negCache = make(map[string]time.Time)
+	}
+	if len(c.negCache) >= maxNegativeCacheEntries {
+		for k, exp := range c.negCache {
+			if !now.Before(exp) {
+				delete(c.negCache, k)
+			}
+		}
+		for k := range c.negCache {
+			if len(c.negCache) < maxNegativeCacheEntries {
+				break
+			}
+			delete(c.negCache, k)
+		}
+	}
+	c.negCache[key] = now.Add(negativeCacheTTL)
+}
+
+func (c *Client) doBoundedGET(ctx context.Context, endpoint string) (int, http.Header, []byte, error) {
+	if c.sem != nil {
+		select {
+		case c.sem <- struct{}{}:
+			defer func() { <-c.sem }()
+		case <-ctx.Done():
+			return 0, nil, nil, ctx.Err()
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "graffiti-server/1.0")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return 0, nil, nil, readErr
+	}
+	return resp.StatusCode, resp.Header, body, nil
 }
 
 func (c *Client) fetchProfile(ctx context.Context, endpoint string) (Profile, error) {
@@ -128,15 +215,11 @@ func (c *Client) fetchProfile(ctx context.Context, endpoint string) (Profile, er
 	backoff := 300 * time.Millisecond
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		statusCode, headers, body, err := c.doBoundedGET(ctx, endpoint)
 		if err != nil {
-			return Profile{}, err
-		}
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", "graffiti-server/1.0")
-
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
+			if ctx.Err() != nil {
+				return Profile{}, ctx.Err()
+			}
 			if attempt == maxAttempts {
 				return Profile{}, fmt.Errorf("Mojang API request failed: %w", err)
 			}
@@ -147,29 +230,16 @@ func (c *Client) fetchProfile(ctx context.Context, endpoint string) (Profile, er
 			continue
 		}
 
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			if attempt == maxAttempts {
-				return Profile{}, readErr
-			}
-			if err := sleepCtx(ctx, backoff); err != nil {
-				return Profile{}, err
-			}
-			backoff *= 2
-			continue
-		}
-
-		if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound {
+		if statusCode == http.StatusNoContent || statusCode == http.StatusNotFound {
 			return Profile{}, ErrNotFound
 		}
 
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		if statusCode == http.StatusTooManyRequests || statusCode >= 500 {
 			if attempt == maxAttempts {
-				return Profile{}, fmt.Errorf("Mojang API returned HTTP %d", resp.StatusCode)
+				return Profile{}, fmt.Errorf("Mojang API returned HTTP %d", statusCode)
 			}
 			wait := backoff
-			if ra := resp.Header.Get("Retry-After"); ra != "" {
+			if ra := headers.Get("Retry-After"); ra != "" {
 				if secs, convErr := strconv.Atoi(ra); convErr == nil && secs > 0 && secs <= 15 {
 					wait = time.Duration(secs) * time.Second
 				}
@@ -181,8 +251,8 @@ func (c *Client) fetchProfile(ctx context.Context, endpoint string) (Profile, er
 			continue
 		}
 
-		if resp.StatusCode != http.StatusOK {
-			return Profile{}, fmt.Errorf("unexpected Mojang API status: HTTP %d", resp.StatusCode)
+		if statusCode != http.StatusOK {
+			return Profile{}, fmt.Errorf("unexpected Mojang API status: HTTP %d", statusCode)
 		}
 
 		var mr mojangResponse

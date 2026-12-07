@@ -144,6 +144,14 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// BackupTo создаёт консистентный hot-снимок relay.db через VACUUM INTO.
+func (s *Store) BackupTo(ctx context.Context, destPath string) error {
+	if s == nil {
+		return errors.New("relay store is nil")
+	}
+	return e2e.BackupSQLite(ctx, s.db, destPath)
+}
+
 // HMACSecret возвращает копию 32-байтного секрета релея для HMAC-хэширования IP клиентов.
 func (s *Store) HMACSecret() []byte {
 	out := make([]byte, len(s.hmacSecret))

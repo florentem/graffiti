@@ -3,8 +3,10 @@ package mojang
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -44,5 +46,73 @@ func TestMojangRetryAndCache(t *testing.T) {
 	}
 	if hits.Load() != 2 {
 		t.Fatalf("ожидалось попадание в кэш, но hits=%d", hits.Load())
+	}
+}
+
+func TestMojangNegativeCacheAndConcurrencySemaphore(t *testing.T) {
+	var hits atomic.Int32
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+
+		hits.Add(1)
+		if r.URL.Path == "/session/minecraft/hasJoined" && r.URL.Query().Get("username") == "Missing" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.URL.Path == "/users/profiles/minecraft/NoSuchUser" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, srv.URL, time.Minute)
+
+	// Negative cache for HasJoined (204 No Content).
+	if _, err := c.HasJoined(context.Background(), "Missing", "srv-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	if _, err := c.HasJoined(context.Background(), "missing", "srv-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected cached ErrNotFound, got %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected HasJoined negative cache hit (1 HTTP request), got %d", hits.Load())
+	}
+
+	// Negative cache for LookupUUID (404 Not Found).
+	if _, err := c.LookupUUID(context.Background(), "NoSuchUser"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	if _, err := c.LookupUUID(context.Background(), "nosuchuser"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected cached ErrNotFound, got %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected LookupUUID negative cache hit (total 2 HTTP requests), got %d", hits.Load())
+	}
+
+	// Concurrency semaphore cap (32 concurrent distinct HasJoined requests <= maxConcurrentRequests).
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, _ = c.HasJoined(context.Background(), "Player", string(rune('a'+idx))+"-sid")
+		}(i)
+	}
+	wg.Wait()
+	if maxInFlight.Load() > maxConcurrentRequests {
+		t.Fatalf("max concurrent Mojang HTTP calls exceeded %d: got %d", maxConcurrentRequests, maxInFlight.Load())
 	}
 }

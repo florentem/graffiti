@@ -498,6 +498,9 @@ func readFingerprints(rd *reader, maxFingerprints int) ([]storage.ChunkFingerpri
 	if int(cnt) > maxFingerprints {
 		return nil, fmt.Errorf("fingerprint count %d exceeds limit %d", cnt, maxFingerprints)
 	}
+	if int(cnt) > rd.remaining()/16 {
+		return nil, ErrTruncated
+	}
 	fps := make([]storage.ChunkFingerprint, cnt)
 	for i := 0; i < int(cnt); i++ {
 		cx, err := rd.readI32()
@@ -567,6 +570,10 @@ func readLayers(rd *reader, maxLayers int) ([]storage.LayerInput, error) {
 	}
 	if cnt == 0 || int(cnt) > maxLayers {
 		return nil, fmt.Errorf("invalid layer count %d (max %d)", cnt, maxLayers)
+	}
+	const minLayerWireBytes = 33 + storage.QuadVertsSize
+	if int(cnt) > rd.remaining()/minLayerWireBytes {
+		return nil, ErrTruncated
 	}
 	layers := make([]storage.LayerInput, cnt)
 	for i := 0; i < int(cnt); i++ {

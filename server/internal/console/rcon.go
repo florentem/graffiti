@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"graffiti-server/internal/e2e"
 )
 
 const (
@@ -21,13 +22,26 @@ const (
 	rconPacketAuthResponse int32 = 2
 	rconPacketRespValue    int32 = 0
 
-	rconMinPacketLen = 10
-	rconMaxPacketLen = 4096
-	rconMaxBodyChunk = 3800
-	rconMaxConns     = 8
-	rconReadTimeout  = 2 * time.Minute
-	rconWriteTimeout = 10 * time.Second
+	rconMinPacketLen   = 10
+	rconMaxPacketLen   = 4096
+	rconMaxBodyChunk   = 3800
+	rconMaxConns       = 8
+	rconReadTimeout    = 2 * time.Minute
+	rconWriteTimeout   = 10 * time.Second
+	rconMinPasswordLen = 8
+	rconSoftFailures   = 3
+	rconFailDelay      = 250 * time.Millisecond
+	rconBaseCooldown   = 2 * time.Second
+	rconMaxCooldown    = 32 * time.Second
+	rconFailTTL        = 15 * time.Minute
+	rconMaxFailIPs     = 1024
 )
+
+type rconAuthAttempt struct {
+	failures     int
+	blockedUntil time.Time
+	lastFailedAt time.Time
+}
 
 // RconServer предоставляет стандартный Minecraft/Source RCON-интерфейс поверх Executor.
 type RconServer struct {
@@ -40,23 +54,30 @@ type RconServer struct {
 	conns  map[net.Conn]struct{}
 	closed bool
 	wg     sync.WaitGroup
+
+	authMu    sync.Mutex
+	authFails map[string]rconAuthAttempt
 }
 
 // StartRconServer запускает TCP-сервер RCON на указанном адресе.
-func StartRconServer(ctx context.Context, listenAddr, password string, exec *Executor, log *slog.Logger) (*RconServer, error) {
-	if strings.TrimSpace(password) == "" {
-		return nil, errors.New("rcon password cannot be empty")
+func StartRconServer(ctx context.Context, listenAddr, password string, allowRemote bool, exec *Executor, log *slog.Logger) (*RconServer, error) {
+	if len(strings.TrimSpace(password)) < rconMinPasswordLen {
+		return nil, fmt.Errorf("rcon password must be at least %d characters", rconMinPasswordLen)
+	}
+	if !allowRemote && !e2e.IsLoopbackHost(listenAddr) {
+		return nil, fmt.Errorf("rcon listen address %q is non-loopback; enable rcon_allow_remote to expose RCON remotely", listenAddr)
 	}
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return nil, fmt.Errorf("rcon listen %s: %w", listenAddr, err)
 	}
 	rs := &RconServer{
-		ln:       ln,
-		exec:     exec,
-		passHash: sha256.Sum256([]byte(password)),
-		log:      log,
-		conns:    make(map[net.Conn]struct{}),
+		ln:        ln,
+		exec:      exec,
+		passHash:  sha256.Sum256([]byte(password)),
+		log:       log,
+		conns:     make(map[net.Conn]struct{}),
+		authFails: make(map[string]rconAuthAttempt),
 	}
 	log.Info("RCON server started", "addr", ln.Addr().String())
 	rs.wg.Add(1)
@@ -114,6 +135,13 @@ func (rs *RconServer) acceptLoop(ctx context.Context) {
 			continue
 		}
 
+		ipKey := rconIPKey(conn.RemoteAddr())
+		if rem := rs.authBlockedFor(ipKey, time.Now()); rem > 0 {
+			rs.log.Warn("RCON connection blocked by auth cooldown", "remote", conn.RemoteAddr().String(), "retry_in", rem.Round(time.Millisecond))
+			_ = conn.Close()
+			continue
+		}
+
 		rs.mu.Lock()
 		if rs.closed || len(rs.conns) >= rconMaxConns {
 			rs.mu.Unlock()
@@ -140,6 +168,7 @@ func (rs *RconServer) acceptLoop(ctx context.Context) {
 func (rs *RconServer) handleConn(ctx context.Context, conn net.Conn) {
 	authed := false
 	failedAuth := 0
+	ipKey := rconIPKey(conn.RemoteAddr())
 
 	for {
 		if ctx.Err() != nil {
@@ -153,18 +182,28 @@ func (rs *RconServer) handleConn(ctx context.Context, conn net.Conn) {
 
 		switch pType {
 		case rconPacketAuth:
+			if rem := rs.authBlockedFor(ipKey, time.Now()); rem > 0 {
+				_ = writeRconPacket(conn, -1, rconPacketAuthResponse, "")
+				rs.log.Warn("RCON auth rejected during cooldown", "remote", conn.RemoteAddr().String(), "retry_in", rem.Round(time.Millisecond))
+				return
+			}
 			candHash := sha256.Sum256([]byte(body))
 			if subtle.ConstantTimeCompare(candHash[:], rs.passHash[:]) == 1 {
 				authed = true
 				failedAuth = 0
+				rs.clearAuthFailures(ipKey)
 				if writeRconPacket(conn, reqID, rconPacketAuthResponse, "") != nil {
 					return
 				}
 			} else {
 				failedAuth++
+				if !sleepRconCtx(ctx, rconFailDelay) {
+					return
+				}
+				_, blockedFor := rs.recordAuthFailure(ipKey, time.Now())
 				_ = writeRconPacket(conn, -1, rconPacketAuthResponse, "")
-				if failedAuth >= 3 {
-					rs.log.Warn("RCON client disconnected after failed auth", "remote", conn.RemoteAddr().String())
+				if failedAuth >= 3 || blockedFor > 0 {
+					rs.log.Warn("RCON client disconnected after failed auth", "remote", conn.RemoteAddr().String(), "cooldown", blockedFor.Round(time.Millisecond))
 					return
 				}
 			}
@@ -195,6 +234,94 @@ func (rs *RconServer) handleConn(ctx context.Context, conn net.Conn) {
 				return
 			}
 		}
+	}
+}
+
+func rconIPKey(addr net.Addr) string {
+	if addr == nil {
+		return "unknown"
+	}
+	if parsed, ok := e2e.ParseAddrHost(addr.String()); ok {
+		return e2e.NormalizeIPLimitKey(parsed.String())
+	}
+	return e2e.NormalizeIPLimitKey(addr.String())
+}
+
+func (rs *RconServer) authBlockedFor(ipKey string, now time.Time) time.Duration {
+	rs.authMu.Lock()
+	defer rs.authMu.Unlock()
+	entry, ok := rs.authFails[ipKey]
+	if !ok {
+		return 0
+	}
+	if !entry.blockedUntil.IsZero() && now.Before(entry.blockedUntil) {
+		return entry.blockedUntil.Sub(now)
+	}
+	if now.Sub(entry.lastFailedAt) >= rconFailTTL {
+		delete(rs.authFails, ipKey)
+	}
+	return 0
+}
+
+func (rs *RconServer) recordAuthFailure(ipKey string, now time.Time) (int, time.Duration) {
+	rs.authMu.Lock()
+	defer rs.authMu.Unlock()
+
+	if len(rs.authFails) >= rconMaxFailIPs {
+		for k, v := range rs.authFails {
+			if (v.blockedUntil.IsZero() || !now.Before(v.blockedUntil)) && now.Sub(v.lastFailedAt) >= rconFailTTL {
+				delete(rs.authFails, k)
+			}
+		}
+		if len(rs.authFails) >= rconMaxFailIPs {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, v := range rs.authFails {
+				if oldestKey == "" || v.lastFailedAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = v.lastFailedAt
+				}
+			}
+			if oldestKey != "" {
+				delete(rs.authFails, oldestKey)
+			}
+		}
+	}
+
+	entry := rs.authFails[ipKey]
+	if !entry.lastFailedAt.IsZero() && now.Sub(entry.lastFailedAt) >= rconFailTTL && (entry.blockedUntil.IsZero() || !now.Before(entry.blockedUntil)) {
+		entry = rconAuthAttempt{}
+	}
+	entry.failures++
+	entry.lastFailedAt = now
+
+	var cooldown time.Duration
+	if entry.failures >= rconSoftFailures {
+		shift := min(entry.failures-rconSoftFailures, 4)
+		cooldown = min(rconBaseCooldown<<shift, rconMaxCooldown)
+		entry.blockedUntil = now.Add(cooldown)
+	}
+	rs.authFails[ipKey] = entry
+	return entry.failures, cooldown
+}
+
+func (rs *RconServer) clearAuthFailures(ipKey string) {
+	rs.authMu.Lock()
+	delete(rs.authFails, ipKey)
+	rs.authMu.Unlock()
+}
+
+func sleepRconCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
 	}
 }
 

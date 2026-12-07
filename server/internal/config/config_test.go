@@ -41,13 +41,16 @@ func TestLoadOrCreateMigratesLegacyConfig(t *testing.T) {
 	}
 
 	// Повторная загрузка при актуальном CurrentConfigVersion не должна затирать ручные правки админа.
-	v4JSON := `{
-  "config_version": 4,
+	v5JSON := `{
+  "config_version": 5,
   "mode": "relay",
   "min_texel_resolution": 2,
   "max_texel_resolution": 64,
   "fingerprint_rate_per_min": 90,
   "fingerprint_burst": 15,
+  "trusted_proxies": [],
+  "relay_max_clients_per_node_per_ip": 6,
+  "max_pre_auth_conns": 20,
   "max_bytes_per_player": 1048576,
   "max_deleted_drawings_per_player": 12,
   "max_deleted_bytes_per_player": 524288,
@@ -58,16 +61,17 @@ func TestLoadOrCreateMigratesLegacyConfig(t *testing.T) {
   "max_backends_per_server": 32
 }
 `
-	if err := os.WriteFile(cfgPath, []byte(v4JSON), 0o600); err != nil {
-		t.Fatalf("WriteFile v4 config: %v", err)
+	if err := os.WriteFile(cfgPath, []byte(v5JSON), 0o600); err != nil {
+		t.Fatalf("WriteFile v5 config: %v", err)
 	}
 	reloaded, err := LoadOrCreate(cfgPath)
 	if err != nil {
-		t.Fatalf("LoadOrCreate v4: %v", err)
+		t.Fatalf("LoadOrCreate v5: %v", err)
 	}
 	if reloaded.MinTexelResolution != 2 || reloaded.FingerprintRatePerMin != 90 || reloaded.FingerprintBurst != 15 || reloaded.Mode != ModeRelay ||
-		reloaded.MaxBytesPerPlayer != 1048576 || reloaded.MaxLayersPerBlock != 16 || reloaded.FingerprintConsensusPlayers != 3 {
-		t.Fatalf("ручные настройки v4 перезаписаны при загрузке: %+v", reloaded)
+		reloaded.MaxBytesPerPlayer != 1048576 || reloaded.MaxLayersPerBlock != 16 || reloaded.FingerprintConsensusPlayers != 3 ||
+		len(reloaded.TrustedProxies) != 0 || reloaded.RelayMaxClientsPerNodePerIP != 6 || reloaded.MaxPreAuthConns != 20 {
+		t.Fatalf("ручные настройки v5 перезаписаны при загрузке: %+v", reloaded)
 	}
 }
 
@@ -143,6 +147,15 @@ func TestValidateRejectsInvalidBounds(t *testing.T) {
 		{name: "overflow uint16 fingerprints", mutate: func(c *Config) { c.MaxFingerprintsPerMsg = 65536 }},
 		{name: "invalid mode", mutate: func(c *Config) { c.Mode = "bogus" }},
 		{name: "rcon missing password", mutate: func(c *Config) { c.RconEnabled = true; c.RconPassword = "" }},
+		{name: "rcon short password", mutate: func(c *Config) { c.RconEnabled = true; c.RconPassword = "short" }},
+		{name: "rcon non-loopback without allow remote", mutate: func(c *Config) {
+			c.RconEnabled = true
+			c.RconPassword = "longpassword1"
+			c.RconListenAddr = "0.0.0.0:25575"
+		}},
+		{name: "invalid trusted proxy cidr", mutate: func(c *Config) { c.TrustedProxies = []string{"not-an-ip"} }},
+		{name: "zero max pre auth conns", mutate: func(c *Config) { c.MaxPreAuthConns = 0 }},
+		{name: "zero per node per ip", mutate: func(c *Config) { c.RelayMaxClientsPerNodePerIP = 0 }},
 		{name: "zero max bytes per player", mutate: func(c *Config) { c.MaxBytesPerPlayer = 0 }},
 		{name: "zero max layers per block", mutate: func(c *Config) { c.MaxLayersPerBlock = 0 }},
 		{name: "zero max snapshot bytes", mutate: func(c *Config) { c.MaxSnapshotBytesPerSubscribe = 0 }},

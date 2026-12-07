@@ -52,6 +52,7 @@ func TestControlSocketCommands(t *testing.T) {
 	mj := mojang.NewClient(cfg.MojangSessionBaseURL, cfg.MojangAPIBaseURL, 0)
 	hub := ws.NewHub(&cfg, log, st, wl, admins, sess, mr, mj)
 	exec := NewExecutor(wl, admins, mr, st, mj, hub, cancel)
+	exec.SetDataDir(cfg.DataDir)
 
 	cs, err := StartControlServer(ctx, cfg.ControlSocketPath, exec, log)
 	if err != nil {
@@ -76,7 +77,35 @@ func TestControlSocketCommands(t *testing.T) {
 	}
 
 	out, err = SendControlCommand(cfg.ControlSocketPath, []string{"help"})
-	if err != nil || !strings.Contains(out, "whitelist add") || !strings.Contains(out, "admin add") {
+	if err != nil || !strings.Contains(out, "whitelist add") || !strings.Contains(out, "admin add") || !strings.Contains(out, "backup [path]") {
 		t.Fatalf("ctl help: out=%q err=%v", out, err)
+	}
+
+	if _, err := st.ResolveWorldContext(ctx, storage.WorldContextRequest{
+		ServerName:  "pepeland",
+		DimensionID: "minecraft:overworld",
+	}); err != nil {
+		t.Fatalf("ResolveWorldContext: %v", err)
+	}
+
+	backupOut, err := SendControlCommand(cfg.ControlSocketPath, []string{"backup"})
+	if err != nil || !strings.Contains(backupOut, filepath.Join(cfg.DataDir, "backups")) {
+		t.Fatalf("ctl default backup: out=%q err=%v", backupOut, err)
+	}
+
+	snapPath := filepath.Join(cfg.DataDir, "node-snapshot.db")
+	snapOut, err := SendControlCommand(cfg.ControlSocketPath, []string{"backup", snapPath})
+	if err != nil || !strings.Contains(snapOut, snapPath) {
+		t.Fatalf("ctl explicit backup: out=%q err=%v", snapOut, err)
+	}
+
+	snapStore, err := storage.Open(ctx, snapPath)
+	if err != nil {
+		t.Fatalf("storage.Open backup snapshot: %v", err)
+	}
+	defer func() { _ = snapStore.Close() }()
+	backends, err := snapStore.ListBackends(ctx, "pepeland")
+	if err != nil || len(backends) != 1 {
+		t.Fatalf("expected 1 backend in backed-up DB, got %d (%v)", len(backends), err)
 	}
 }

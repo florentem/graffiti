@@ -15,7 +15,7 @@ func TestRconServerAuthAndCommandExecution(t *testing.T) {
 	defer cancel()
 
 	exec := NewExecutor(nil, nil, nil, nil, nil, nil, cancel)
-	rconSrv, err := StartRconServer(ctx, "127.0.0.1:0", "hunter2", exec, logging.NewLogger("error"))
+	rconSrv, err := StartRconServer(ctx, "127.0.0.1:0", "hunter2-strong", false, exec, logging.NewLogger("error"))
 	if err != nil {
 		t.Fatalf("StartRconServer: %v", err)
 	}
@@ -51,7 +51,7 @@ func TestRconServerAuthAndCommandExecution(t *testing.T) {
 		t.Fatalf("expected auth fail reqID=-1, got id=%d type=%d err=%v", id, pType, err)
 	}
 
-	if err := writeRconPacket(conn2, 11, rconPacketAuth, "hunter2"); err != nil {
+	if err := writeRconPacket(conn2, 11, rconPacketAuth, "hunter2-strong"); err != nil {
 		t.Fatalf("write valid auth: %v", err)
 	}
 	id, pType, _, err = readRconPacket(conn2)
@@ -65,5 +65,67 @@ func TestRconServerAuthAndCommandExecution(t *testing.T) {
 	id, pType, body, err = readRconPacket(conn2)
 	if err != nil || id != 12 || pType != rconPacketRespValue || !strings.Contains(body, "Available commands:") {
 		t.Fatalf("unexpected help output: id=%d type=%d body=%q err=%v", id, pType, body, err)
+	}
+}
+
+func TestRconServerSecurityAndPerIPCooldown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	exec := NewExecutor(nil, nil, nil, nil, nil, nil, cancel)
+	if _, err := StartRconServer(ctx, "127.0.0.1:0", "short77", false, exec, logging.NewLogger("error")); err == nil {
+		t.Fatal("expected short RCON password to be rejected")
+	}
+	if _, err := StartRconServer(ctx, "0.0.0.0:25575", "strong-password-1", false, exec, logging.NewLogger("error")); err == nil {
+		t.Fatal("expected non-loopback RCON listen without allowRemote to be rejected")
+	}
+
+	rconSrv, err := StartRconServer(ctx, "127.0.0.1:0", "strong-password-1", false, exec, logging.NewLogger("error"))
+	if err != nil {
+		t.Fatalf("StartRconServer: %v", err)
+	}
+	defer rconSrv.Close()
+
+	// Fail twice on conn1 and disconnect before hitting per-connection limit 3,
+	// then fail once more on conn2 to verify cross-reconnect IP brute-force cooldown.
+	conn1, err := net.DialTimeout("tcp", rconSrv.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("Dial RCON 1: %v", err)
+	}
+	for i := int32(1); i <= 2; i++ {
+		if err := writeRconPacket(conn1, i, rconPacketAuth, "bad-pass"); err != nil {
+			_ = conn1.Close()
+			t.Fatalf("write bad auth %d: %v", i, err)
+		}
+		if id, _, _, err := readRconPacket(conn1); err != nil || id != -1 {
+			_ = conn1.Close()
+			t.Fatalf("expected auth fail %d, got id=%d err=%v", i, id, err)
+		}
+	}
+	_ = conn1.Close()
+
+	conn2, err := net.DialTimeout("tcp", rconSrv.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("Dial RCON 2: %v", err)
+	}
+	if err := writeRconPacket(conn2, 3, rconPacketAuth, "bad-pass"); err != nil {
+		_ = conn2.Close()
+		t.Fatalf("write bad auth 3: %v", err)
+	}
+	if id, _, _, err := readRconPacket(conn2); err != nil || id != -1 {
+		_ = conn2.Close()
+		t.Fatalf("expected auth fail 3, got id=%d err=%v", id, err)
+	}
+	_ = conn2.Close()
+
+	// Immediate reconnect from the same IP should be dropped during cooldown even with right password.
+	conn3, err := net.DialTimeout("tcp", rconSrv.Addr(), 2*time.Second)
+	if err == nil {
+		defer conn3.Close()
+		_ = conn3.SetDeadline(time.Now().Add(2 * time.Second))
+		_ = writeRconPacket(conn3, 4, rconPacketAuth, "strong-password-1")
+		if _, _, _, readErr := readRconPacket(conn3); readErr == nil {
+			t.Fatal("expected immediate reconnect from cooled-down IP to fail")
+		}
 	}
 }

@@ -15,8 +15,8 @@ A single `graffiti-server` binary supports three modes:
 2. **`--mode=relay`** — Central public entry point (`grfft.mooo.com:8443` behind Caddy 2 TLS):
    - Holds the relay operator's node whitelist (`relay.db`) and pending registration queue (separate quotas + per-IP `/64` limit + 72h pending TTL).
    - Assigns each approved node a random **6-character routing code** (`23456789ABCDEFGHJKMNPQRSTUVWXYZ`, no `0/O/1/I/L`), combined with the node's own **80-bit Ed25519 key fingerprint** (`CODE-FINGERPRINT`, 24 chars total) to eliminate relay MITM even on first connect.
-   - Routes `/ws/room/<CODE>` into the node's live tunnel with per-stream rate/buffer isolation and passes only a keyed `HMAC-SHA256` token of the player's IP (IPv6 grouped by `/64`).
-   - **Never decrypts client traffic.**
+   - Routes `/ws/room/<CODE>` into the node's live tunnel with per-stream rate/buffer isolation (`4` pre-auth/per-IP limits) and passes only a keyed `HMAC-SHA256` token of the player's IP (IPv6 grouped by `/64`).
+   - **Never decrypts client traffic or drawing contents.** *(Operational metadata remains visible to the relay: client/node IP addresses before HMAC hashing, public node registration fields, room codes, connection timestamps, and encrypted traffic volume/timing.)*
 3. **`--mode=standalone`** — Legacy direct WebSocket mode on `/ws` (for local development/tests without a relay).
 
 ---
@@ -96,7 +96,9 @@ Editing `registration` in `config.json` alone never silently changes approved da
 
 Back up your entire `data/` folder regularly — especially **`data/node.key`** (defines your `node_id` and invite fingerprint; losing it forces players to rebind a new invite code) and **`data/graffiti.db`** (contains all drawings and world bindings), alongside `data/config.json`, `data/whitelist.json`, `data/admins.json`, and `data/mirrors.json`.
 
-- **Clean backup procedure:** stop the node (`stop` or `Ctrl+C`) so SQLite flushes `-wal`/`-shm` into `graffiti.db`, then copy the whole `data/` directory.
+- **Hot online SQLite backup (zero downtime):** run `backup [path]` in the node terminal (or `./graffiti-server ctl backup [path]`) to create a consistent WAL snapshot via SQLite `VACUUM INTO` (`data/backups/graffiti-YYYYMMDD-HHMMSS.db` by default, `0600` permissions). Include static files (`node.key`, `config.json`, `*.json`) in your backup archive as well.
+- **Clean cold backup procedure:** stop the node (`stop` or `Ctrl+C`) so SQLite flushes `-wal`/`-shm` into `graffiti.db`, then copy the whole `data/` directory.
+- **Compromised `node.key` rotation:** ask the relay operator to revoke the leaked `node_id` (`node revoke ...`), stop your node, remove old `data/node.key` (keeping `data/graffiti.db` and `*.json`), restart to generate a fresh `node.key` & re-submit your application, then distribute the new `CODE-FINGERPRINT` invite once approved (details in [`server/DEPLOY.md`](server/DEPLOY.md)).
 - **Built-in disk & anti-griefing limits (`config.json`):** `max_bytes_per_player` (`32 MiB`, counting active + retained deleted drawings), `max_deleted_drawings_per_player` (`50`), `max_deleted_bytes_per_player` (`16 MiB`), `deleted_retention_days` (`14`, automatically purged at startup and periodically), `max_layers_per_block` (`24`), `max_snapshot_bytes_per_subscribe` (`64 MiB`), and server-side canonical zlib recompression.
 
 ### With Docker Compose
@@ -126,14 +128,14 @@ Nodes (and standalone servers) support the standard Minecraft/Source TCP RCON pr
 "rcon_password": "choose-a-strong-password"
 ```
 
-Environment overrides: `GRAFFITI_RCON_ENABLED=true`, `GRAFFITI_RCON_LISTEN_ADDR=127.0.0.1:25575`, `GRAFFITI_RCON_PASSWORD=...`. Any standard RCON client can execute `whitelist`, `admin`, `mirror`, `backend`, `restore`, and `relay <status|resubmit>`.
+Environment overrides: `GRAFFITI_RCON_ENABLED=true`, `GRAFFITI_RCON_LISTEN_ADDR=127.0.0.1:25575`, `GRAFFITI_RCON_PASSWORD=...`, `GRAFFITI_RCON_ALLOW_REMOTE=false`. Passwords must be at least 8 characters, non-loopback RCON addresses are rejected unless `rcon_allow_remote` is explicitly `true`, and failed auth attempts trigger per-IP backoff across reconnects. Any standard RCON client can execute `whitelist`, `admin`, `mirror`, `backend`, `restore`, `backup`, and `relay <status|resubmit>`.
 
 ---
 
 ## Player Mod Reference (`mod/`)
 
 ### Layout & Stack
-- **Client mod (`mod/`):** Minecraft `26.3`, Java `25`, Fabric Loader `>=0.20.1`, Fabric API `0.166.2+26.3`, Fabric Loom `1.19-SNAPSHOT`, MIT.
+- **Client mod (`mod/`):** Minecraft `26.3`, Java `25`, Fabric Loader `>=0.20.1`, Fabric API `0.166.2+26.3`, Fabric Loom `1.19.7`, MIT.
 - **Server (`server/`):** Go `1.26`, SQLite WAL (`modernc.org/sqlite`), WebSocket (`github.com/coder/websocket`), built-in `X25519` / `Ed25519` / `AES-256-GCM` E2E.
 
 ### Client Commands & Security
@@ -176,6 +178,6 @@ go build ./cmd/graffiti-server
   1. `MsgE2EInit` (`27`) -> `MsgE2EResponse` (`28`) with min/max protocol version negotiation (`5..6`, verified inside E2E `MsgHello` / `MsgAuthChallenge` against downgrade), ephemeral `X25519`, signed `Ed25519` transcript bound to the room code, `HKDF-SHA256`, and out-of-band 80-bit key fingerprint verification against `<CODE-FINGERPRINT>` (eliminating relay MITM on first connect).
   2. All post-handshake frames wrapped inside `MsgEncrypted` (`29`, `AES-256-GCM` with strictly monotonic `uint64 seq` and full outer 8-byte header authenticated in AAD); plaintext frames after E2E trigger immediate disconnect; large `Snapshot` and `UpdatePush` broadcasts are automatically split below `MaxMessageBytes` with relay per-stream credit flow control and byte caps.
   3. Mojang session auth (`MsgHello` -> `MsgAuthChallenge` carrying verified `node_name` -> `MsgAuth`/`MsgAuthAck`) runs inside E2E with `serverId` deterministically derived by both sides from `SHA-256("graffiti-mojang-v1\x00" || transcript)[:16]` (blocking cross-server `joinServer` forwarding).
-- **Relay Console Commands (`--mode=relay`):** `node pending`, `node list [status]`, `node info <id|code>`, `node approve <id|code> [draft_hash]`, `node reject <id|code> [reason]`, `node revoke <id|code> [reason]`, `node ban <id|code> [reason]`, `node unban <id>`, `node set-limit <id|code> <n>`, `help`, `stop`.
-- **Node Console Commands (`--mode=node`):** `whitelist ...`, `admin ...`, `mirror ...`, `backend ...`, `restore ...`, `relay status`, `relay resubmit`, `help`, `stop`.
+- **Relay Console Commands (`--mode=relay`):** `node pending`, `node list [status]`, `node info <id|code>`, `node approve <id|code> [draft_hash]`, `node reject <id|code> [reason]`, `node revoke <id|code> [reason]`, `node ban <id|code> [reason]`, `node unban <id>`, `node set-limit <id|code> <n>`, `backup [path]`, `help`, `stop`.
+- **Node Console Commands (`--mode=node`):** `whitelist ...`, `admin ...`, `mirror ...`, `backend ...`, `restore ...`, `backup [path]`, `relay status`, `relay resubmit`, `help`, `stop`.
 - **Server Env Overrides:** `GRAFFITI_MODE`, `GRAFFITI_LISTEN_ADDR`, `GRAFFITI_DATA_DIR`, `GRAFFITI_CONFIG_PATH`, `GRAFFITI_DB_PATH`, `GRAFFITI_RELAY_DB_PATH`, `GRAFFITI_NODE_KEY_PATH`, `GRAFFITI_RELAY_URL`, `GRAFFITI_NODE_NAME`, `GRAFFITI_NODE_CONTACT`, `GRAFFITI_NODE_PURPOSE`, `GRAFFITI_NODE_AUDIENCE`, `GRAFFITI_WHITELIST_PATH`, `GRAFFITI_ADMINS_PATH`, `GRAFFITI_MIRRORS_PATH`, `GRAFFITI_CONTROL_SOCKET`, `GRAFFITI_LOG_LEVEL`, `GRAFFITI_TLS_ENABLED`, `GRAFFITI_TLS_CERT`, `GRAFFITI_TLS_KEY`, `GRAFFITI_RCON_ENABLED`, `GRAFFITI_RCON_LISTEN_ADDR`, `GRAFFITI_RCON_PASSWORD`.

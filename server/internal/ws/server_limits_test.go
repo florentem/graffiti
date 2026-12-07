@@ -47,12 +47,20 @@ func TestResolveRemoteAddr(t *testing.T) {
 			want: "203.0.113.5",
 		},
 		{
-			name:       "docker private proxy strips downstream proxy hops",
+			name:       "docker bridge proxy strips untrusted downstream private IP unless configured",
 			remoteAddr: "172.18.0.2:55555",
 			headers: map[string]string{
 				"X-Forwarded-For": "203.0.113.42, 10.0.0.3",
 			},
-			want: "203.0.113.42",
+			want: "10.0.0.3",
+		},
+		{
+			name:       "non-trusted 192.168 private peer cannot spoof XFF by default",
+			remoteAddr: "192.168.1.50:55555",
+			headers: map[string]string{
+				"X-Forwarded-For": "203.0.113.42",
+			},
+			want: "192.168.1.50",
 		},
 		{
 			name:       "trusted proxy falls back to X-Real-IP",
@@ -64,6 +72,10 @@ func TestResolveRemoteAddr(t *testing.T) {
 		},
 	}
 
+	trusted, err := e2e.ParseTrustedProxies(e2e.DefaultTrustedProxies())
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/ws", nil)
@@ -71,11 +83,52 @@ func TestResolveRemoteAddr(t *testing.T) {
 			for k, v := range tc.headers {
 				req.Header.Set(k, v)
 			}
-			got := resolveRemoteAddr(req)
+			got := e2e.ResolveRemoteAddr(req, trusted)
 			if got != tc.want {
-				t.Fatalf("resolveRemoteAddr() = %q, want %q", got, tc.want)
+				t.Fatalf("ResolveRemoteAddr() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+
+	// Custom CIDR allows stripping 10.0.0.0/8 downstream hops too; nil trusted ignores all headers.
+	customTrusted, err := e2e.ParseTrustedProxies([]string{"172.16.0.0/12", "10.0.0.0/8"})
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies custom: %v", err)
+	}
+	reqCustom := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	reqCustom.RemoteAddr = "172.18.0.2:55555"
+	reqCustom.Header.Set("X-Forwarded-For", "203.0.113.42, 10.0.0.3")
+	if got := e2e.ResolveRemoteAddr(reqCustom, customTrusted); got != "203.0.113.42" {
+		t.Fatalf("custom trusted ResolveRemoteAddr = %q, want 203.0.113.42", got)
+	}
+	if got := e2e.ResolveRemoteAddr(reqCustom, nil); got != "172.18.0.2" {
+		t.Fatalf("nil trusted ResolveRemoteAddr = %q, want 172.18.0.2", got)
+	}
+}
+
+func TestPreAuthSlotCapDoesNotBlockAuthenticatedSlots(t *testing.T) {
+	cfg := config.Default()
+	cfg.Mode = config.ModeStandalone
+	cfg.MaxPreAuthConns = 2
+	hub := NewHub(&cfg, logging.NewLogger("error"), nil, nil, nil, nil, nil, nil)
+	hub.maxClients = 10
+	hub.maxClientsPerIP = 4
+
+	if st, _ := hub.reserveConnSlot("203.0.113.1"); st != 0 {
+		t.Fatalf("preauth 1 failed: %d", st)
+	}
+	cAuthed := newClient(hub, nil, "203.0.113.1")
+	cAuthed.setAuthenticated(auth.Session{UUID: "u1", Name: "Alex"}) // releases pre-auth slot!
+
+	if st, _ := hub.reserveConnSlot("203.0.113.2"); st != 0 {
+		t.Fatalf("preauth 2 failed: %d", st)
+	}
+	if st, _ := hub.reserveConnSlot("203.0.113.3"); st != 0 {
+		t.Fatalf("preauth 3 failed: %d", st)
+	}
+	// 3rd simultaneous unauthenticated handshake must be rejected at cap=2 while total activeConns=3 < maxClients=10!
+	if st, _ := hub.reserveConnSlot("203.0.113.4"); st != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for 3rd concurrent unauthenticated handshake, got %d", st)
 	}
 }
 

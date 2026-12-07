@@ -46,3 +46,43 @@ func TestSessionTTLAndMaxAgeCap(t *testing.T) {
 		t.Fatal("токен должен быть отозван после RevokeUUID")
 	}
 }
+
+func TestSessionStorePerUUIDTokenCap(t *testing.T) {
+	store := NewSessionStore(30*time.Minute, 12*time.Hour)
+	var ub [16]byte
+	ub[0] = 7
+	uuid := "33333333-3333-3333-3333-333333333333"
+
+	issued := make([]Session, 0, maxSessionsPerUUID+2)
+	base := time.Now()
+	for i := 0; i < maxSessionsPerUUID+2; i++ {
+		sess, err := store.Issue(uuid, ub, "Steve")
+		if err != nil {
+			t.Fatalf("Issue %d: %v", i, err)
+		}
+		store.mu.Lock()
+		ptr := store.byToken[sess.Token]
+		ptr.MojangCheckedAt = base.Add(time.Duration(i) * time.Second)
+		ptr.ExpiresAt = base.Add(30*time.Minute + time.Duration(i)*time.Second)
+		store.mu.Unlock()
+		issued = append(issued, sess)
+	}
+
+	store.mu.Lock()
+	count := len(store.byUUID[uuid])
+	store.mu.Unlock()
+	if count != maxSessionsPerUUID {
+		t.Fatalf("expected %d active sessions for UUID, got %d", maxSessionsPerUUID, count)
+	}
+
+	// Oldest two sessions should have been evicted; remaining newest 8 stay valid.
+	for i, sess := range issued {
+		_, ok := store.ValidateAndRefresh(uuid, sess.Token)
+		if i < 2 && ok {
+			t.Fatalf("expected oldest session %d to be evicted", i)
+		}
+		if i >= 2 && !ok {
+			t.Fatalf("expected newer session %d to remain valid", i)
+		}
+	}
+}

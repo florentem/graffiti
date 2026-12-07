@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 
 	_ "modernc.org/sqlite"
+
+	"graffiti-server/internal/e2e"
 )
 
 // Store оборачивает подключение к SQLite и предоставляет операции хранения граффити и бэкендов.
@@ -65,4 +67,12 @@ func (s *Store) Close() error {
 	}
 	_, _ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
 	return s.db.Close()
+}
+
+// BackupTo создаёт консистентный hot-снимок SQLite-базы узла через VACUUM INTO.
+func (s *Store) BackupTo(ctx context.Context, destPath string) error {
+	if s == nil {
+		return fmt.Errorf("storage store is nil")
+	}
+	return e2e.BackupSQLite(ctx, s.db, destPath)
 }

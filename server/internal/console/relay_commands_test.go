@@ -1,6 +1,7 @@
 package console
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
 	"strings"
@@ -32,7 +33,7 @@ func TestRelayConsoleCommands(t *testing.T) {
 	exec.SetRelayBackend(st, srv)
 
 	helpOut, err := exec.Execute(ctx, []string{"help"})
-	if err != nil || !strings.Contains(helpOut, "node pending") || strings.Contains(helpOut, "whitelist add") {
+	if err != nil || !strings.Contains(helpOut, "node pending") || !strings.Contains(helpOut, "backup [path]") || strings.Contains(helpOut, "whitelist add") {
 		t.Fatalf("unexpected relay help output: %q (%v)", helpOut, err)
 	}
 
@@ -112,5 +113,32 @@ func TestRelayConsoleCommands(t *testing.T) {
 	}
 	if _, err := exec.Execute(ctx, []string{"node", "unban", id.NodeID}); err != nil {
 		t.Fatalf("node unban: %v", err)
+	}
+
+	exec.SetDataDir(cfg.DataDir)
+	customBackup := filepath.Join(cfg.DataDir, "custom-relay-backup.db")
+	backupOut, err := exec.Execute(ctx, []string{"backup", customBackup})
+	if err != nil || !strings.Contains(backupOut, customBackup) {
+		t.Fatalf("relay explicit backup = %q (%v)", backupOut, err)
+	}
+	if _, err := exec.Execute(ctx, []string{"backup", customBackup}); err == nil {
+		t.Fatal("expected duplicate explicit backup destination to fail")
+	}
+
+	autoBackupOut, err := exec.Execute(ctx, []string{"backup"})
+	if err != nil || !strings.Contains(autoBackupOut, filepath.Join(cfg.DataDir, "backups")) {
+		t.Fatalf("relay default backup = %q (%v)", autoBackupOut, err)
+	}
+
+	reopened, err := relay.OpenStore(ctx, customBackup)
+	if err != nil {
+		t.Fatalf("reopen relay backup: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if !bytes.Equal(st.HMACSecret(), reopened.HMACSecret()) {
+		t.Fatal("expected HMACSecret to survive relay hot backup")
+	}
+	if _, ok, err := reopened.GetByNodeID(ctx, id.NodeID); err != nil || !ok {
+		t.Fatalf("expected node %s in relay backup, ok=%v err=%v", id.NodeID, ok, err)
 	}
 }
