@@ -847,6 +847,14 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                 activateLevel(client, client.level, activeConnection, true);
             }
         }
+        if (!syncEnabled && syncDisabledKind == SyncDisabledKind.NO_ROOM_CODE
+                && client.player != null && !rawAddress.isEmpty()
+                && config.consumeLegacyCodeChatNotice(rawAddress)) {
+            client.player.sendSystemMessage(Component.translatable(
+                    "graffiti.chat.legacy_code_removed",
+                    ServerAddressUtil.normalizeForDisplay(rawAddress))
+                    .withStyle(ChatFormatting.YELLOW));
+        }
         if (!syncEnabled || activeLevel == null) {
             return;
         }
@@ -1196,7 +1204,9 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             if (target.kind() == GraffitiConfig.TargetKind.UNCONFIGURED) {
                 syncEnabled = false;
                 syncDisabledKind = SyncDisabledKind.NO_ROOM_CODE;
-                disabledReason = GraffitiText.tr("graffiti.sync.no_room_code");
+                disabledReason = config.hasClearedLegacyCodeForServer(norm)
+                        ? GraffitiText.tr("graffiti.sync.legacy_code_removed")
+                        : GraffitiText.tr("graffiti.sync.no_room_code");
                 rawAddress = raw;
                 return;
             }

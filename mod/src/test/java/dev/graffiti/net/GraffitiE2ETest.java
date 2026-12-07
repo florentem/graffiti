@@ -165,4 +165,37 @@ class GraffitiE2ETest {
         assertEquals("node ack", new String(cliSess.open(1L, ct), StandardCharsets.UTF_8));
         assertThrows(Exception.class, () -> cliSess.open(1L, ct));
     }
+
+    @Test
+    void matchesServerDeterministicTestVectors() throws Exception {
+        byte[] nodePub = new byte[32];
+        byte[] clientEcdh = new byte[32];
+        byte[] serverEcdh = new byte[32];
+        for (int i = 0; i < 32; i++) {
+            nodePub[i] = (byte) (0x10 + i);
+            clientEcdh[i] = (byte) (0x30 + i);
+            serverEcdh[i] = (byte) (0x60 + i);
+        }
+        byte[] clientRnd = new byte[16];
+        byte[] serverRnd = new byte[16];
+        for (int i = 0; i < 16; i++) {
+            clientRnd[i] = (byte) (0x50 + i);
+            serverRnd[i] = (byte) (0x80 + i);
+        }
+
+        assertEquals("89c7460452eddff119fea041", GraffitiE2E.deriveNodeId(nodePub));
+        assertEquals("2WRKEZ588GKQCD6XG", GraffitiE2E.keyFingerprint(nodePub));
+        assertEquals("K7M4P2-2WRKEZ588GKQCD6XG", GraffitiE2E.formatInviteCode("K7M4P2", nodePub));
+
+        byte[] transcript = GraffitiE2E.handshakeTranscript(
+                nodePub, clientEcdh, clientRnd, serverEcdh, serverRnd, "K7M4P2");
+        byte[] sha = MessageDigest.getInstance("SHA-256").digest(transcript);
+        StringBuilder hex = new StringBuilder(64);
+        for (byte b : sha) {
+            hex.append(Character.forDigit((b >>> 4) & 0xF, 16));
+            hex.append(Character.forDigit(b & 0xF, 16));
+        }
+        assertEquals("2c723a3443a841c7786df51f29160bd0e727922eca13b208e43b508d078597e2", hex.toString());
+        assertEquals("b83bac5041f476946d8fe1a2cb877a1d", GraffitiE2E.deriveMojangServerId(transcript));
+    }
 }

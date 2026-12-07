@@ -21,7 +21,9 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Конфигурация клиентского мода Graffiti (сохраняется в config/graffiti-client.json).
@@ -123,6 +125,8 @@ public final class GraffitiConfig {
     private int[] savedColors = new int[SAVED_COLOR_SLOTS];
 
     private transient Path sourcePath;
+    private transient Set<String> legacyRemovedCodeServers;
+    private transient Set<String> legacyChatNoticedServers;
 
     /**
      * Загружает конфигурацию из директории config Fabric или создаёт файл по умолчанию.
@@ -194,6 +198,24 @@ public final class GraffitiConfig {
         this.panelPosY = loaded.panelPosY;
         this.savedColors = loaded.savedColors;
         this.sourcePath = path;
+        this.legacyRemovedCodeServers = loaded.legacyRemovedCodeServers != null
+                ? new LinkedHashSet<>(loaded.legacyRemovedCodeServers)
+                : new LinkedHashSet<>();
+        this.legacyChatNoticedServers = new LinkedHashSet<>();
+    }
+
+    private Set<String> ensureLegacyRemovedSet() {
+        if (legacyRemovedCodeServers == null) {
+            legacyRemovedCodeServers = new LinkedHashSet<>();
+        }
+        return legacyRemovedCodeServers;
+    }
+
+    private Set<String> ensureLegacyNoticedSet() {
+        if (legacyChatNoticedServers == null) {
+            legacyChatNoticedServers = new LinkedHashSet<>();
+        }
+        return legacyChatNoticedServers;
     }
 
     /**
@@ -216,6 +238,7 @@ public final class GraffitiConfig {
         }
         configVersion = CURRENT_CONFIG_VERSION;
 
+        Set<String> removedLegacy = ensureLegacyRemovedSet();
         Map<String, String> cleanCodes = new LinkedHashMap<>();
         if (serverCodes != null) {
             for (Map.Entry<String, String> e : serverCodes.entrySet()) {
@@ -225,7 +248,12 @@ public final class GraffitiConfig {
                 }
                 try {
                     cleanCodes.put(normAddr, GraffitiE2E.parseInviteCode(e.getValue()).canonicalInvite());
+                    removedLegacy.remove(normAddr);
                 } catch (IllegalArgumentException ignored) {
+                    if (GraffitiE2E.isValidRoomCode(e.getValue())) {
+                        removedLegacy.add(normAddr);
+                        LOGGER.warn("Removed legacy 6-character code for {} (no key fingerprint); ask node owner for CODE-FINGERPRINT invite", normAddr);
+                    }
                 }
             }
         }
@@ -386,8 +414,23 @@ public final class GraffitiConfig {
         }
         String invite = GraffitiE2E.parseInviteCode(rawInvite).canonicalInvite();
         serverCodes.put(normAddr, invite);
+        ensureLegacyRemovedSet().remove(normAddr);
+        ensureLegacyNoticedSet().remove(normAddr);
         saveToSource();
         return invite;
+    }
+
+    public synchronized boolean hasClearedLegacyCodeForServer(String rawOrNormalizedMcAddr) {
+        String normAddr = ServerAddressUtil.normalizeForDisplay(rawOrNormalizedMcAddr);
+        return !normAddr.isEmpty() && ensureLegacyRemovedSet().contains(normAddr);
+    }
+
+    public synchronized boolean consumeLegacyCodeChatNotice(String rawOrNormalizedMcAddr) {
+        String normAddr = ServerAddressUtil.normalizeForDisplay(rawOrNormalizedMcAddr);
+        if (normAddr.isEmpty() || !ensureLegacyRemovedSet().contains(normAddr)) {
+            return false;
+        }
+        return ensureLegacyNoticedSet().add(normAddr);
     }
 
     public synchronized boolean clearRoomCodeForServer(String rawOrNormalizedMcAddr) {

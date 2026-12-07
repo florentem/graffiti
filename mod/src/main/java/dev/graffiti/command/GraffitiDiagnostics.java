@@ -102,8 +102,13 @@ public final class GraffitiDiagnostics {
             switch (snap.syncDisabledKind()) {
                 case NO_ROOM_CODE -> {
                     code = DiagnosisCode.NO_ROOM_CODE;
-                    reason = Component.translatable("graffiti.cmd.why.reason.no_room_code");
-                    hint = Component.translatable("graffiti.cmd.why.hint.no_room_code", keyLabel);
+                    if (config.hasClearedLegacyCodeForServer(snap.normalizedAddress())) {
+                        reason = Component.translatable("graffiti.cmd.why.reason.legacy_code_removed");
+                        hint = Component.translatable("graffiti.cmd.why.hint.legacy_code_removed");
+                    } else {
+                        reason = Component.translatable("graffiti.cmd.why.reason.no_room_code");
+                        hint = Component.translatable("graffiti.cmd.why.hint.no_room_code", keyLabel);
+                    }
                     statusColor = ChatFormatting.YELLOW;
                 }
                 case SINGLEPLAYER -> {

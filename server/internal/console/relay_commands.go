@@ -42,10 +42,10 @@ func (e *Executor) execNode(ctx context.Context, args []string) (string, error) 
 				fmt.Fprintf(&b, "      audience: %q -> %q\n", rec.Approved.Audience, rec.Draft.Audience)
 			} else {
 				fmt.Fprintf(&b, "  - [NEW] %s (hash=%s, submitted=%s, ip=%s)\n", rec.NodeID, shortHash, submittedAt, rec.DraftIP)
-				fmt.Fprintf(&b, "      name:     %s\n", rec.Draft.NodeName)
-				fmt.Fprintf(&b, "      contact:  %s\n", rec.Draft.Contact)
-				fmt.Fprintf(&b, "      purpose:  %s\n", rec.Draft.Purpose)
-				fmt.Fprintf(&b, "      audience: %s\n", rec.Draft.Audience)
+				fmt.Fprintf(&b, "      name:     %q\n", rec.Draft.NodeName)
+				fmt.Fprintf(&b, "      contact:  %q\n", rec.Draft.Contact)
+				fmt.Fprintf(&b, "      purpose:  %q\n", rec.Draft.Purpose)
+				fmt.Fprintf(&b, "      audience: %q\n", rec.Draft.Audience)
 			}
 			fmt.Fprintf(&b, "      approve:  node approve %s %s\n", rec.NodeID, shortHash)
 		}

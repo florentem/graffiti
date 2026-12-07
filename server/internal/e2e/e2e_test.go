@@ -2,6 +2,8 @@ package e2e
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -177,5 +179,40 @@ func TestE2ESessionEncryptDecryptAndRejectTamper(t *testing.T) {
 	// Sanity check HKDF testability: zeroed EC scalar fails
 	if _, err := newSessionFromSharedSecret(true, make([]byte, 32), id.PubKey, ci.ClientEcdhPub, ci.ClientRandom, srvEcdhPub, srvRnd, ""); err == nil {
 		t.Fatal("expected all-zero shared secret rejection")
+	}
+}
+
+func TestCrossLanguageDeterministicVectors(t *testing.T) {
+	nodePub := make([]byte, 32)
+	clientEcdh := make([]byte, 32)
+	serverEcdh := make([]byte, 32)
+	for i := 0; i < 32; i++ {
+		nodePub[i] = byte(0x10 + i)
+		clientEcdh[i] = byte(0x30 + i)
+		serverEcdh[i] = byte(0x60 + i)
+	}
+	clientRnd := make([]byte, 16)
+	serverRnd := make([]byte, 16)
+	for i := 0; i < 16; i++ {
+		clientRnd[i] = byte(0x50 + i)
+		serverRnd[i] = byte(0x80 + i)
+	}
+
+	if got := DeriveNodeID(nodePub); got != "89c7460452eddff119fea041" {
+		t.Fatalf("DeriveNodeID = %q", got)
+	}
+	if fp, err := KeyFingerprint(nodePub); err != nil || fp != "2WRKEZ588GKQCD6XG" {
+		t.Fatalf("KeyFingerprint = %q, %v", fp, err)
+	}
+	if inv, err := FormatInviteCode("K7M4P2", nodePub); err != nil || inv != "K7M4P2-2WRKEZ588GKQCD6XG" {
+		t.Fatalf("FormatInviteCode = %q, %v", inv, err)
+	}
+	transcript := HandshakeTranscript(nodePub, clientEcdh, clientRnd, serverEcdh, serverRnd, "K7M4P2")
+	sum := sha256.Sum256(transcript)
+	if hex.EncodeToString(sum[:]) != "2c723a3443a841c7786df51f29160bd0e727922eca13b208e43b508d078597e2" {
+		t.Fatalf("Transcript SHA-256 = %x", sum[:])
+	}
+	if got := DeriveMojangServerID(transcript); got != "b83bac5041f476946d8fe1a2cb877a1d" {
+		t.Fatalf("DeriveMojangServerID = %q", got)
 	}
 }

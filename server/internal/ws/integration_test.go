@@ -37,9 +37,9 @@ type mockMojang struct {
 func newMockMojang() *mockMojang {
 	return &mockMojang{
 		users: map[string]string{
-			"alex":    "11111111111111111111111111111111",
-			"steve":   "22222222222222222222222222222222",
-			"pirate":  "33333333333333333333333333333333",
+			"alex":   "11111111111111111111111111111111",
+			"steve":  "22222222222222222222222222222222",
+			"pirate": "33333333333333333333333333333333",
 		},
 		joined: make(map[string]string),
 	}
@@ -140,10 +140,18 @@ func dialE2E(t *testing.T, ctx context.Context, wsURL, roomCode string) *e2eTest
 	if err != nil {
 		t.Fatalf("NewClientInitiator: %v", err)
 	}
+	initFrame := protocol.EncodeE2EInit(1, protocol.E2EInitMsg{
+		RoomCode:   roomCode,
+		MinVersion: protocol.ProtocolMinVersion,
+		MaxVersion: protocol.ProtocolVersion,
+	})
+	_ = initFrame // build via ci keys below
 	initPayload := encodeTestPayload(func(b *bytes.Buffer) {
 		b.Write(ci.ClientEcdhPub)
 		b.Write(ci.ClientRandom)
 		writeStr(b, roomCode)
+		_ = binary.Write(b, binary.BigEndian, protocol.ProtocolMinVersion)
+		_ = binary.Write(b, binary.BigEndian, protocol.ProtocolVersion)
 	})
 	if err := conn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgE2EInit, 1, initPayload)); err != nil {
 		t.Fatalf("send E2EInit: %v", err)
@@ -153,7 +161,7 @@ func dialE2E(t *testing.T, ctx context.Context, wsURL, roomCode string) *e2eTest
 		t.Fatalf("read E2EResponse: %v", err)
 	}
 	rf, err := protocol.DecodeFrame(rawResp)
-	if err != nil || rf.Type != protocol.MsgE2EResponse || len(rf.Payload) != 32+32+16+64 {
+	if err != nil || rf.Type != protocol.MsgE2EResponse || len(rf.Payload) != 32+32+16+64+6 {
 		t.Fatalf("expected MsgE2EResponse, got %+v err=%v", rf, err)
 	}
 	nodePub := rf.Payload[0:32]
@@ -165,6 +173,14 @@ func dialE2E(t *testing.T, ctx context.Context, wsURL, roomCode string) *e2eTest
 		t.Fatalf("ci.Complete: %v", err)
 	}
 	return &e2eTestConn{raw: conn, sess: sess}
+}
+
+func testHelloPayload() []byte {
+	return encodeTestPayload(func(b *bytes.Buffer) {
+		writeStr(b, "0.1.0-test")
+		_ = binary.Write(b, binary.BigEndian, protocol.ProtocolMinVersion)
+		_ = binary.Write(b, binary.BigEndian, protocol.ProtocolVersion)
+	})
 }
 
 func readFrame(t *testing.T, ctx context.Context, conn *e2eTestConn) protocol.Frame {
@@ -199,7 +215,7 @@ func authPlayer(t *testing.T, ctx context.Context, wsURL string, mj *mockMojang,
 	t.Helper()
 	conn := dialE2E(t, ctx, wsURL, "")
 
-	helloPayload := encodeTestPayload(func(b *bytes.Buffer) { writeStr(b, "0.1.0-test") })
+	helloPayload := testHelloPayload()
 	if err := conn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgHello, 1, helloPayload)); err != nil {
 		t.Fatalf("send Hello: %v", err)
 	}
@@ -323,8 +339,7 @@ func TestEndToEndAuthContextSyncAndRevoke(t *testing.T) {
 
 	// 1. Пират / игрок не из whitelist не проходит.
 	pirateConn := dialE2E(t, ctx, wsURL, "")
-	_ = pirateConn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgHello, 1,
-		encodeTestPayload(func(b *bytes.Buffer) { writeStr(b, "0.1.0") })))
+	_ = pirateConn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgHello, 1, testHelloPayload()))
 	pCh := readFrame(t, ctx, pirateConn)
 	rd := bytes.NewReader(pCh.Payload)
 	pSrvID := readStr(rd)
@@ -359,8 +374,7 @@ func TestEndToEndAuthContextSyncAndRevoke(t *testing.T) {
 
 	// Проверка реконнекта по токену сессии (для Alex).
 	reconn := dialE2E(t, ctx, wsURL, "")
-	_ = reconn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgHello, 1,
-		encodeTestPayload(func(b *bytes.Buffer) { writeStr(b, "0.1.0") })))
+	_ = reconn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgHello, 1, testHelloPayload()))
 	_ = readFrame(t, ctx, reconn)
 	_ = reconn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgAuth, 2,
 		encodeTestPayload(func(b *bytes.Buffer) {
@@ -505,7 +519,7 @@ func TestEndToEndAuthContextSyncAndRevoke(t *testing.T) {
 	}
 	var secondDrawingID int64
 	_ = binary.Read(bytes.NewReader(cAck2.Payload), binary.BigEndian, &secondDrawingID)
-	_ = readFrame(t, ctx, alexConn) // UpdatePush
+	_ = readFrame(t, ctx, alexConn)  // UpdatePush
 	_ = readFrame(t, ctx, steveConn) // UpdatePush
 
 	// Выдаём Steve права администратора вживую -> Steve получает MsgRoleUpdate{IsAdmin: true} без перезахода.

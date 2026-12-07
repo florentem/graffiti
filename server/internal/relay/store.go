@@ -49,26 +49,26 @@ func (e *CooldownError) Error() string {
 
 // NodeRecord представляет полную запись узла в relay.db.
 type NodeRecord struct {
-	NodeID            string
-	PublicKey         []byte
-	Status            string
-	Code              string
-	Approved          config.NodeRegistration
-	ApprovedAtMs      int64
-	ApprovedIP        string
-	Draft             config.NodeRegistration
-	DraftHash         string
-	DraftSubmittedMs  int64
-	DraftIP           string
-	HasPendingUpdate  bool
-	RejectReason      string
-	BanReason         string
-	MaxClients        int
-	LastSubmitAtMs    int64
-	LastRejectedAtMs  int64
-	LastSeenAtMs      int64
-	CreatedAtMs       int64
-	UpdatedAtMs       int64
+	NodeID           string
+	PublicKey        []byte
+	Status           string
+	Code             string
+	Approved         config.NodeRegistration
+	ApprovedAtMs     int64
+	ApprovedIP       string
+	Draft            config.NodeRegistration
+	DraftHash        string
+	DraftSubmittedMs int64
+	DraftIP          string
+	HasPendingUpdate bool
+	RejectReason     string
+	BanReason        string
+	MaxClients       int
+	LastSubmitAtMs   int64
+	LastRejectedAtMs int64
+	LastSeenAtMs     int64
+	CreatedAtMs      int64
+	UpdatedAtMs      int64
 }
 
 // AuditEntry — одна строка истории событий узла в таблице node_audit.

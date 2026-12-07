@@ -57,7 +57,18 @@ type Hub struct {
 	clients     map[*Client]struct{}
 	activeConns int
 	ipConns     map[string]int
+	connectRL   map[string]*ipConnBucket
 }
+
+type ipConnBucket struct {
+	tokens    float64
+	lastCheck time.Time
+}
+
+const (
+	hubConnectRatePerMin = 60.0
+	hubConnectBurst      = 24.0
+)
 
 // NewHub creates the graffiti WebSocket server.
 func NewHub(
@@ -111,6 +122,7 @@ func NewHub(
 		nodeName:        initNodeName,
 		clients:         make(map[*Client]struct{}),
 		ipConns:         make(map[string]int),
+		connectRL:       make(map[string]*ipConnBucket),
 	}
 
 	mux := http.NewServeMux()
@@ -282,10 +294,13 @@ func (h *Hub) BroadcastDrawing(serverID, backendID int64, dimensionID string, st
 		return
 	}
 
+	maxCount, maxBytes := snapshotBatchLimits(h.cfg)
 	for _, c := range h.snapshotClients() {
 		filtered := c.filterSubscribedLayers(serverID, backendID, dimensionID, stored, wireLayers)
 		if len(filtered) > 0 {
-			c.enqueue(protocol.EncodeUpdatePush(protocol.UpdatePushMsg{Layers: filtered}))
+			for _, batch := range packWireLayerBatches(filtered, maxCount, maxBytes) {
+				c.enqueue(protocol.EncodeUpdatePush(protocol.UpdatePushMsg{Layers: batch}))
+			}
 		}
 	}
 }
@@ -311,15 +326,76 @@ func (h *Hub) BroadcastEdit(serverID, backendID int64, dimensionID string, drawi
 			wireLayers = append(wireLayers, wl)
 		}
 	}
+	maxCount, maxBytes := snapshotBatchLimits(h.cfg)
 	for _, c := range h.snapshotClients() {
 		if !c.matchesWorld(serverID, backendID, dimensionID) {
 			continue
 		}
 		c.enqueue(deleteFrame)
 		if filtered := c.filterSubscribedLayers(serverID, backendID, dimensionID, stored, wireLayers); len(filtered) > 0 {
-			c.enqueue(protocol.EncodeUpdatePush(protocol.UpdatePushMsg{Layers: filtered}))
+			for _, batch := range packWireLayerBatches(filtered, maxCount, maxBytes) {
+				c.enqueue(protocol.EncodeUpdatePush(protocol.UpdatePushMsg{Layers: batch}))
+			}
 		}
 	}
+}
+
+func wireLayerSize(wl protocol.WireLayer) int {
+	return wireLayerBaseOverhead + len(wl.AuthorName) + len(wl.Texels)
+}
+
+func snapshotBatchLimits(cfg *config.Config) (int, int) {
+	maxCount := 512
+	if cfg != nil && cfg.MaxSnapshotsPerMessage > 0 {
+		maxCount = cfg.MaxSnapshotsPerMessage
+	}
+	maxBytes := maxSnapshotBatchBytes
+	if cfg != nil && cfg.MaxMessageBytes > 0 {
+		if half := int(cfg.MaxMessageBytes / 2); half >= 4096 && half < maxBytes {
+			maxBytes = half
+		}
+		safeCap := int(cfg.MaxMessageBytes) - 4096
+		if safeCap < 1024 {
+			safeCap = max(512, int(cfg.MaxMessageBytes)/2)
+		}
+		if safeCap < maxBytes {
+			maxBytes = safeCap
+		}
+	}
+	return maxCount, maxBytes
+}
+
+func packWireLayerBatches(wireLayers []protocol.WireLayer, maxCount, maxBytes int) [][]protocol.WireLayer {
+	if maxCount <= 0 {
+		maxCount = 512
+	}
+	if maxBytes <= 0 {
+		maxBytes = maxSnapshotBatchBytes
+	}
+	if len(wireLayers) == 0 {
+		return [][]protocol.WireLayer{nil}
+	}
+
+	var batches [][]protocol.WireLayer
+	var current []protocol.WireLayer
+	currentBytes := 0
+	for _, wl := range wireLayers {
+		estBytes := wireLayerSize(wl)
+		if len(current) > 0 && (len(current) >= maxCount || currentBytes+estBytes > maxBytes) {
+			batches = append(batches, current)
+			current = nil
+			currentBytes = 0
+		}
+		current = append(current, wl)
+		currentBytes += estBytes
+	}
+	if len(current) > 0 {
+		batches = append(batches, current)
+	}
+	if len(batches) == 0 {
+		return [][]protocol.WireLayer{nil}
+	}
+	return batches
 }
 
 // RestoreLogLimit — сколько последних удалений показывать в журнале.
@@ -343,7 +419,9 @@ func (h *Hub) ListDeleted(ctx context.Context, f storage.DeletedFilter) ([]stora
 func (h *Hub) RestoreDrawing(ctx context.Context, p storage.RestoreDrawingParams) (storage.RestoreDrawingResult, error) {
 	p.MaxDrawingsPerPlayer = h.cfg.MaxDrawingsPerPlayer
 	p.MaxTexelsPerPlayer = h.cfg.MaxTexelsPerPlayer
+	p.MaxBytesPerPlayer = h.cfg.MaxBytesPerPlayer
 	p.MaxLayersPerFace = h.cfg.MaxLayersPerFace
+	p.MaxLayersPerBlock = h.cfg.MaxLayersPerBlock
 	res, err := h.store.RestoreDrawing(ctx, p)
 	if err != nil {
 		return res, err
@@ -427,6 +505,10 @@ func (h *Hub) ServeStream(ctx context.Context, conn FrameConn, clientAddr string
 
 func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	clientIP := resolveRemoteAddr(r)
+	if !h.allowConnectRate(clientIP) {
+		http.Error(w, "too many connection attempts from your IP", http.StatusTooManyRequests)
+		return
+	}
 	if status, msg := h.reserveConnSlot(clientIP); status != 0 {
 		h.log.Warn("WebSocket connection rejected by limit", "remote", clientIP, "status", status, "reason", msg)
 		http.Error(w, msg, status)
@@ -449,6 +531,37 @@ func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	defer h.removeClient(client)
 
 	client.run(r.Context())
+}
+
+func (h *Hub) allowConnectRate(clientIP string) bool {
+	key := e2e.NormalizeIPLimitKey(clientIP)
+	now := time.Now()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.connectRL) > 4096 {
+		for k, v := range h.connectRL {
+			if now.Sub(v.lastCheck) > 10*time.Minute {
+				delete(h.connectRL, k)
+			}
+		}
+	}
+	b, ok := h.connectRL[key]
+	if !ok {
+		b = &ipConnBucket{tokens: hubConnectBurst, lastCheck: now}
+		h.connectRL[key] = b
+	} else {
+		elapsed := now.Sub(b.lastCheck).Seconds()
+		b.lastCheck = now
+		b.tokens += elapsed * (hubConnectRatePerMin / 60.0)
+		if b.tokens > hubConnectBurst {
+			b.tokens = hubConnectBurst
+		}
+	}
+	if b.tokens < 1.0 {
+		return false
+	}
+	b.tokens -= 1.0
+	return true
 }
 
 func (h *Hub) reserveConnSlot(clientIP string) (int, string) {

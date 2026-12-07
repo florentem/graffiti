@@ -22,19 +22,82 @@ import (
 	"graffiti-server/internal/e2e"
 )
 
+const streamInitialCreditWindow = 32
+
 // VirtualStream представляет один входящий поток игрока, мультиплексированный внутри WSS-туннеля.
 type VirtualStream struct {
 	StreamID   uint64
 	ClientAddr string
 	client     *NodeClient
+	tunnelCtx  context.Context
 
-	recvCh    chan []byte
-	closeOnce sync.Once
-	closedCh  chan struct{}
+	recvCh       chan []byte
+	closeOnce    sync.Once
+	closedCh     chan struct{}
+	creditMu     sync.Mutex
+	credits      int
+	creditWakeCh chan struct{}
 
 	mu          sync.Mutex
 	closeStatus uint16
 	closeReason string
+}
+
+func (vs *VirtualStream) addCredits(delta uint32) {
+	if delta == 0 {
+		return
+	}
+	vs.creditMu.Lock()
+	vs.credits += int(delta)
+	if vs.credits > streamInitialCreditWindow*4 {
+		vs.credits = streamInitialCreditWindow * 4
+	}
+	vs.creditMu.Unlock()
+	if vs.creditWakeCh != nil {
+		select {
+		case vs.creditWakeCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (vs *VirtualStream) acquireCredit(ctx context.Context) error {
+	for {
+		select {
+		case <-vs.closedCh:
+			return errors.New("stream closed")
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		if vs.tunnelCtx != nil {
+			if err := vs.tunnelCtx.Err(); err != nil {
+				return errors.New("tunnel closed")
+			}
+		}
+
+		vs.creditMu.Lock()
+		if vs.credits > 0 {
+			vs.credits--
+			vs.creditMu.Unlock()
+			return nil
+		}
+		vs.creditMu.Unlock()
+
+		var tunnelDone <-chan struct{}
+		if vs.tunnelCtx != nil {
+			tunnelDone = vs.tunnelCtx.Done()
+		}
+		select {
+		case <-vs.closedCh:
+			return errors.New("stream closed")
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tunnelDone:
+			return errors.New("tunnel closed")
+		case <-vs.creditWakeCh:
+		}
+	}
 }
 
 func (vs *VirtualStream) deliverData(data []byte) {
@@ -64,14 +127,10 @@ func (vs *VirtualStream) ReadFrame(ctx context.Context) ([]byte, error) {
 }
 
 func (vs *VirtualStream) WriteFrame(ctx context.Context, data []byte) error {
-	select {
-	case <-vs.closedCh:
-		return errors.New("stream closed")
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
+	if err := vs.acquireCredit(ctx); err != nil {
+		return err
 	}
-	if !vs.client.enqueueTunnel(EncodeTunnelFrame(vs.StreamID, TunnelKindData, data)) {
+	if !vs.client.enqueueTunnelCtx(ctx, vs.closedCh, EncodeTunnelFrame(vs.StreamID, TunnelKindData, data)) {
 		return errors.New("tunnel unavailable")
 	}
 	return nil
@@ -80,7 +139,7 @@ func (vs *VirtualStream) WriteFrame(ctx context.Context, data []byte) error {
 func (vs *VirtualStream) Close(wsCode uint16, reason string) error {
 	vs.closeLocalOnly(wsCode, reason)
 	vs.client.detachStream(vs.StreamID)
-	vs.client.enqueueTunnel(EncodeCloseStream(vs.StreamID, wsCode, reason))
+	vs.client.enqueueCtrl(EncodeCloseStream(vs.StreamID, wsCode, reason))
 	return nil
 }
 
@@ -96,13 +155,13 @@ func (vs *VirtualStream) closeLocalOnly(wsCode uint16, reason string) {
 
 // NodeStateFile хранит локально сохранённый статус заявки и хэш последней отправленной анкеты.
 type NodeStateFile struct {
-	SubmittedHash  string `json:"submitted_hash"`
-	LastStatus     string `json:"last_status"`
-	LastCode       string `json:"last_code"`
-	LastNodeName   string `json:"last_node_name"`
-	RejectReason   string `json:"reject_reason,omitempty"`
-	BanReason      string `json:"ban_reason,omitempty"`
-	MaxClients     int    `json:"max_clients,omitempty"`
+	SubmittedHash string `json:"submitted_hash"`
+	LastStatus    string `json:"last_status"`
+	LastCode      string `json:"last_code"`
+	LastNodeName  string `json:"last_node_name"`
+	RejectReason  string `json:"reject_reason,omitempty"`
+	BanReason     string `json:"ban_reason,omitempty"`
+	MaxClients    int    `json:"max_clients,omitempty"`
 }
 
 // NodeMetadataUpdate описывает актуальное состояние одобренного узла.
@@ -127,6 +186,7 @@ type NodeClient struct {
 	state         NodeStateFile
 	tunnelOnline  bool
 	activeTunnel  *websocket.Conn
+	ctrlCh        chan []byte
 	sendCh        chan []byte
 	streams       map[uint64]*VirtualStream
 	warnedDirty   bool
@@ -636,6 +696,7 @@ func (nc *NodeClient) runTunnelOnce(parentCtx context.Context) error {
 		"max_clients", ready.MaxClients,
 	)
 
+	ctrlCh := make(chan []byte, tunnelCtrlQueueSize)
 	sendCh := make(chan []byte, 512)
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
@@ -643,6 +704,7 @@ func (nc *NodeClient) runTunnelOnce(parentCtx context.Context) error {
 	nc.mu.Lock()
 	nc.tunnelOnline = true
 	nc.activeTunnel = conn
+	nc.ctrlCh = ctrlCh
 	nc.sendCh = sendCh
 	nc.mu.Unlock()
 
@@ -650,6 +712,7 @@ func (nc *NodeClient) runTunnelOnce(parentCtx context.Context) error {
 		nc.mu.Lock()
 		nc.tunnelOnline = false
 		nc.activeTunnel = nil
+		nc.ctrlCh = nil
 		nc.sendCh = nil
 		active := make([]*VirtualStream, 0, len(nc.streams))
 		for _, vs := range nc.streams {
@@ -666,11 +729,11 @@ func (nc *NodeClient) runTunnelOnce(parentCtx context.Context) error {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		nc.tunnelWriteLoop(ctx, cancel, conn, sendCh)
+		nc.tunnelWriteLoop(ctx, cancel, conn, ctrlCh, sendCh)
 	}()
 	go func() {
 		defer wg.Done()
-		nc.tunnelPingLoop(ctx, cancel, sendCh)
+		nc.tunnelPingLoop(ctx, ctrlCh)
 	}()
 
 	readErr := nc.tunnelReadLoop(ctx, conn)
@@ -679,24 +742,46 @@ func (nc *NodeClient) runTunnelOnce(parentCtx context.Context) error {
 	return readErr
 }
 
-func (nc *NodeClient) tunnelWriteLoop(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn, sendCh <-chan []byte) {
+func (nc *NodeClient) tunnelWriteLoop(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn, ctrlCh, sendCh <-chan []byte) {
+	writeFrame := func(frame []byte) bool {
+		wCtx, wCancel := context.WithTimeout(ctx, defaultRelayWriteTimeout)
+		err := conn.Write(wCtx, websocket.MessageBinary, frame)
+		wCancel()
+		if err != nil {
+			cancel()
+			return false
+		}
+		return true
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case frame := <-ctrlCh:
+			if !writeFrame(frame) {
+				return
+			}
+			continue
+		default:
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case frame := <-ctrlCh:
+			if !writeFrame(frame) {
+				return
+			}
 		case frame := <-sendCh:
-			wCtx, wCancel := context.WithTimeout(ctx, defaultRelayWriteTimeout)
-			err := conn.Write(wCtx, websocket.MessageBinary, frame)
-			wCancel()
-			if err != nil {
-				cancel()
+			if !writeFrame(frame) {
 				return
 			}
 		}
 	}
 }
 
-func (nc *NodeClient) tunnelPingLoop(ctx context.Context, cancel context.CancelFunc, sendCh chan<- []byte) {
+func (nc *NodeClient) tunnelPingLoop(ctx context.Context, ctrlCh chan<- []byte) {
 	ticker := time.NewTicker(tunnelPingInterval)
 	defer ticker.Stop()
 	for {
@@ -704,13 +789,10 @@ func (nc *NodeClient) tunnelPingLoop(ctx context.Context, cancel context.CancelF
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// Не рвём туннель из-за переполнения служебного канала на одном тике — отваливается только по read timeout.
 			select {
-			case sendCh <- EncodeTunnelFrame(0, TunnelKindPing, nil):
-			case <-ctx.Done():
-				return
+			case ctrlCh <- EncodeTunnelFrame(0, TunnelKindPing, nil):
 			default:
-				cancel()
-				return
 			}
 		}
 	}
@@ -734,7 +816,7 @@ func (nc *NodeClient) tunnelReadLoop(ctx context.Context, conn *websocket.Conn) 
 
 		switch frame.Kind {
 		case TunnelKindPing:
-			nc.enqueueTunnel(EncodeTunnelFrame(0, TunnelKindPong, frame.Payload))
+			nc.enqueueCtrl(EncodeTunnelFrame(0, TunnelKindPong, frame.Payload))
 		case TunnelKindPong:
 		case TunnelKindMeta:
 			maxClients, nodeName, err := DecodeMetaUpdate(frame.Payload)
@@ -751,21 +833,34 @@ func (nc *NodeClient) tunnelReadLoop(ctx context.Context, conn *websocket.Conn) 
 		case TunnelKindOpen:
 			clientAddr, err := DecodeOpenStream(frame.Payload)
 			if err != nil {
-				nc.enqueueTunnel(EncodeCloseStream(frame.StreamID, uint16(websocket.StatusProtocolError), "malformed open"))
+				nc.enqueueCtrl(EncodeCloseStream(frame.StreamID, uint16(websocket.StatusProtocolError), "malformed open"))
 				continue
 			}
 			vs := &VirtualStream{
-				StreamID:   frame.StreamID,
-				ClientAddr: clientAddr,
-				client:     nc,
-				recvCh:     make(chan []byte, 64),
-				closedCh:   make(chan struct{}),
+				StreamID:     frame.StreamID,
+				ClientAddr:   clientAddr,
+				client:       nc,
+				tunnelCtx:    ctx,
+				recvCh:       make(chan []byte, 64),
+				closedCh:     make(chan struct{}),
+				credits:      streamInitialCreditWindow,
+				creditWakeCh: make(chan struct{}, 1),
 			}
 			nc.mu.Lock()
 			nc.streams[frame.StreamID] = vs
 			nc.mu.Unlock()
 			if nc.onStream != nil {
 				go nc.onStream(ctx, vs)
+			}
+		case TunnelKindCredit:
+			delta, err := DecodeStreamCredit(frame.Payload)
+			if err == nil && delta > 0 {
+				nc.mu.RLock()
+				vs := nc.streams[frame.StreamID]
+				nc.mu.RUnlock()
+				if vs != nil {
+					vs.addCredits(delta)
+				}
 			}
 		case TunnelKindData:
 			nc.mu.RLock()
@@ -774,7 +869,7 @@ func (nc *NodeClient) tunnelReadLoop(ctx context.Context, conn *websocket.Conn) 
 			if vs != nil {
 				vs.deliverData(frame.Payload)
 			} else if frame.StreamID != 0 {
-				nc.enqueueTunnel(EncodeCloseStream(frame.StreamID, uint16(websocket.StatusGoingAway), "unknown stream"))
+				nc.enqueueCtrl(EncodeCloseStream(frame.StreamID, uint16(websocket.StatusGoingAway), "unknown stream"))
 			}
 		case TunnelKindClose:
 			code, reason, err := DecodeCloseStream(frame.Payload)
@@ -798,7 +893,23 @@ func (nc *NodeClient) detachStream(streamID uint64) *VirtualStream {
 	return vs
 }
 
-func (nc *NodeClient) enqueueTunnel(frame []byte) bool {
+func (nc *NodeClient) enqueueCtrl(frame []byte) bool {
+	nc.mu.RLock()
+	ch := nc.ctrlCh
+	online := nc.tunnelOnline
+	nc.mu.RUnlock()
+	if !online || ch == nil {
+		return false
+	}
+	select {
+	case ch <- frame:
+		return true
+	default:
+		return false
+	}
+}
+
+func (nc *NodeClient) enqueueTunnelCtx(ctx context.Context, closedCh <-chan struct{}, frame []byte) bool {
 	nc.mu.RLock()
 	ch := nc.sendCh
 	online := nc.tunnelOnline
@@ -809,7 +920,9 @@ func (nc *NodeClient) enqueueTunnel(frame []byte) bool {
 	select {
 	case ch <- frame:
 		return true
-	default:
+	case <-closedCh:
+		return false
+	case <-ctx.Done():
 		return false
 	}
 }

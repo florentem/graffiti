@@ -128,4 +128,28 @@ class GraffitiConfigTest {
         assertEquals(0, reloaded.getSavedColor(1), "цвет вне палитры из файла отбрасывается");
         assertEquals(0, reloaded.getSavedColor(8), "короткий массив дополняется до 9 слотов");
     }
+
+    @Test
+    void tracksWarningNoticeWhenRemovingLegacyBare6CharCodes() throws Exception {
+        Path cfgPath = tempDir.resolve("legacy-codes.json");
+        Files.writeString(cfgPath, """
+                {
+                  "configVersion": 2,
+                  "serverCodes": {
+                    "play.legacy.mc:25565": "K7M4P2"
+                  }
+                }
+                """);
+        GraffitiConfig cfg = GraffitiConfig.loadOrCreate(cfgPath);
+        assertNull(cfg.getRoomCodeForServer("play.legacy.mc:25565"));
+        assertTrue(cfg.hasClearedLegacyCodeForServer("play.legacy.mc:25565"));
+        assertTrue(cfg.consumeLegacyCodeChatNotice("play.legacy.mc:25565"));
+        assertFalse(cfg.consumeLegacyCodeChatNotice("play.legacy.mc:25565"), "chat notice fires only once");
+        assertTrue(cfg.hasClearedLegacyCodeForServer("play.legacy.mc:25565"), "diagnostic flag remains until new invite is bound");
+
+        byte[] pub = new byte[32];
+        pub[0] = 7;
+        cfg.setRoomCodeForServer("play.legacy.mc", dev.graffiti.net.GraffitiE2E.formatInviteCode("K7M4P2", pub));
+        assertFalse(cfg.hasClearedLegacyCodeForServer("play.legacy.mc:25565"));
+    }
 }

@@ -294,10 +294,14 @@ class GraffitiProtocolTest {
     }
 
     @Test
-    void rejectsTruncatedAndWrongVersionFrames() {
+    void rejectsTruncatedAndWrongVersionFrames() throws Exception {
         assertThrows(IOException.class, () -> GraffitiProtocol.decodeFrame(new byte[]{0, 5, 1}));
-        assertThrows(IOException.class, () -> GraffitiProtocol.decodeFrame(new byte[]{0, (byte) (GraffitiProtocol.PROTOCOL_VERSION - 1), 1, 0, 0, 0, 0, 1}));
-        assertThrows(IOException.class, () -> GraffitiProtocol.decodeFrame(new byte[]{0, (byte) (GraffitiProtocol.PROTOCOL_VERSION + 1), 1, 0, 0, 0, 0, 1}));
+        assertThrows(IOException.class, () -> GraffitiProtocol.decodeFrame(new byte[]{0, (byte) (GraffitiProtocol.PROTOCOL_MIN_VERSION - 1), 1, 0, 0, 0, 0, 1}));
+        assertThrows(IOException.class, () -> GraffitiProtocol.decodeFrame(new byte[]{0, (byte) (GraffitiProtocol.PROTOCOL_MAX_VERSION + 1), 1, 0, 0, 0, 0, 1}));
+
+        GraffitiProtocol.Frame v5 = GraffitiProtocol.decodeFrame(
+                new byte[]{0, (byte) GraffitiProtocol.PROTOCOL_MIN_VERSION, 1, 0, 0, 0, 0, 9});
+        assertEquals(GraffitiProtocol.PROTOCOL_MIN_VERSION, v5.version());
     }
 
     private static void writeUtf(DataOutputStream out, String s) throws IOException {
@@ -355,5 +359,22 @@ class GraffitiProtocolTest {
         assertEquals("Admin", e.deletedByName());
         assertEquals(-5, e.centerZ());
         assertEquals(3, e.sizeX());
+    }
+
+    @Test
+    void protocolMinMaxNegotiationRoundTrip() throws Exception {
+        byte[] init = GraffitiProtocol.encodeE2EInit(7, new byte[32], new byte[16], "K7M4P2");
+        GraffitiProtocol.Frame initFrame = GraffitiProtocol.decodeFrame(init);
+        assertEquals(GraffitiProtocol.PROTOCOL_MAX_VERSION, initFrame.version());
+        java.nio.ByteBuffer body = java.nio.ByteBuffer.wrap(initFrame.payload());
+        body.position(32 + 16);
+        int codeLen = Short.toUnsignedInt(body.getShort());
+        body.position(body.position() + codeLen);
+        assertEquals(GraffitiProtocol.PROTOCOL_MIN_VERSION, Short.toUnsignedInt(body.getShort()));
+        assertEquals(GraffitiProtocol.PROTOCOL_MAX_VERSION, Short.toUnsignedInt(body.getShort()));
+
+        byte[] stamped = GraffitiProtocol.withFrameVersion(5, GraffitiProtocol.encodeHelloWithRange(1, "0.4.1", 5, 5, 5));
+        GraffitiProtocol.Frame f5 = GraffitiProtocol.decodeFrame(stamped);
+        assertEquals(5, f5.version());
     }
 }

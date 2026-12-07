@@ -404,6 +404,10 @@ class WorldContextManagerTest {
         p.get(codeBytes);
         String roomCode = new String(codeBytes, StandardCharsets.UTF_8);
         assertEquals(expectedRoomCode, roomCode);
+        if (f.version() >= 6) {
+            p.getShort();
+            p.getShort();
+        }
 
         byte[] nodePubSpki = hostId.getPublic().getEncoded();
         byte[] nodePubRaw = Arrays.copyOfRange(nodePubSpki, ED25519_SPKI_PREFIX.length, nodePubSpki.length);
@@ -430,6 +434,11 @@ class WorldContextManagerTest {
         dos.write(srvEcdhRaw);
         dos.write(srvRnd);
         dos.write(sig);
+        if (GraffitiProtocol.PROTOCOL_VERSION >= 6) {
+            dos.writeShort(GraffitiProtocol.PROTOCOL_VERSION);
+            dos.writeShort(GraffitiProtocol.PROTOCOL_MIN_VERSION);
+            dos.writeShort(GraffitiProtocol.PROTOCOL_MAX_VERSION);
+        }
         dos.flush();
         writeWsBinaryFrame(out, respOut.toByteArray());
 
@@ -529,6 +538,10 @@ class WorldContextManagerTest {
         byte[] nameBytes = nodeName.getBytes(StandardCharsets.UTF_8);
         out.writeShort(nameBytes.length);
         out.write(nameBytes);
+        if (GraffitiProtocol.PROTOCOL_VERSION >= 6) {
+            out.writeShort(GraffitiProtocol.PROTOCOL_MIN_VERSION);
+            out.writeShort(GraffitiProtocol.PROTOCOL_MAX_VERSION);
+        }
         return b.toByteArray();
     }
 

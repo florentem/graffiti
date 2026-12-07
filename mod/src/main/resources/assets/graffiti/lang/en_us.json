@@ -56,6 +56,7 @@
   "graffiti.sync.lan": "Local LAN game is not synced",
   "graffiti.sync.empty_address": "Server address is unavailable",
   "graffiti.sync.no_room_code": "No Graffiti node code bound for this server",
+  "graffiti.sync.legacy_code_removed": "Old 6-character code replaced — get new CODE-FINGERPRINT invite",
   "graffiti.sync.not_authenticated": "Not connected to Graffiti server",
   "graffiti.sync.server_not_configured": "Graffiti is not enabled on this server",
   "graffiti.sync.not_whitelisted": "You are not on the Graffiti whitelist",
@@ -173,6 +174,7 @@
   "graffiti.cmd.why.role_cap_player": "your own drawings",
   "graffiti.cmd.why.reason.config_invalid": "Invalid relayUrl/serverUrl in config/graffiti-client.json (%s)",
   "graffiti.cmd.why.reason.no_room_code": "No Graffiti node code is configured for this Minecraft server",
+  "graffiti.cmd.why.reason.legacy_code_removed": "Old 6-character code without key fingerprint was removed by v5 security update",
   "graffiti.cmd.why.reason.singleplayer": "You are in singleplayer mode — server sync is disabled",
   "graffiti.cmd.why.reason.realms": "Minecraft Realms is not supported for Graffiti server sync",
   "graffiti.cmd.why.reason.lan": "Local LAN worlds are not synced to the Graffiti server",
@@ -197,6 +199,7 @@
   "graffiti.cmd.why.reason.ok": "Graffiti sync is active and ready!",
   "graffiti.cmd.why.hint.config_invalid": "Fix relayUrl (wss://...) in config/graffiti-client.json, then run /graffiti reload and /graffiti reconnect",
   "graffiti.cmd.why.hint.no_room_code": "Run /graffiti code <CODE-FINGERPRINT> to bind a node to this server (or press %s for local-only drawing)",
+  "graffiti.cmd.why.hint.legacy_code_removed": "Get the updated full invite (CODE-FINGERPRINT) from the node host and run /graffiti code <CODE-FINGERPRINT>",
   "graffiti.cmd.why.hint.singleplayer": "Press %s to paint locally for this session (not saved to a remote server)",
   "graffiti.cmd.why.hint.multiplayer_only": "Graffiti sync only works on multiplayer servers (local drawing still works for this session)",
   "graffiti.cmd.why.hint.no_server": "Join a multiplayer server and run /whynograffiti again",
@@ -375,5 +378,6 @@
   "graffiti.cmd.code.invalid": "[Graffiti] Invalid invite code: %s",
   "graffiti.cmd.code.cleared": "[Graffiti] Unbound invite code for %s",
   "graffiti.cmd.code.trusted": "[Graffiti] Cleared pinned host key — reconnecting...",
-  "graffiti.cmd.code.trust_relay_disabled": "[Graffiti] Relay rooms are verified by key fingerprint in the invite code. Get the updated invite from the owner and run /graffiti code <CODE-FINGERPRINT>"
+  "graffiti.cmd.code.trust_relay_disabled": "[Graffiti] Relay rooms are verified by key fingerprint in the invite code. Get the updated invite from the owner and run /graffiti code <CODE-FINGERPRINT>",
+  "graffiti.chat.legacy_code_removed": "[Graffiti] Your old 6-character code for %s no longer works after the v5 security update — get a new invite (CODE-FINGERPRINT) from the node owner and run /graffiti code <CODE-FINGERPRINT>"
 }

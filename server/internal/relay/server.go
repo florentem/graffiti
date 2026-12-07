@@ -24,22 +24,24 @@ import (
 )
 
 const (
-	defaultRelayWriteTimeout    = 10 * time.Second
-	tunnelPingInterval          = 25 * time.Second
-	tunnelReadTimeout           = 90 * time.Second
-	roomReadTimeout             = 210 * time.Second
-	firstFrameReadTimeout       = 5 * time.Second
-	firstFrameMaxBytes          = 4096
-	clientSendQueueSize         = 64
-	tunnelCtrlQueueSize         = 256
-	streamUploadQueueFrames     = 32
-	streamUploadQueueMaxBytes   = 2 * 1024 * 1024
-	streamUploadFramesPerSec    = 90.0
-	streamUploadFrameBurst      = 90.0
-	streamUploadBytesPerSec     = 4.0 * 1024 * 1024
-	streamUploadByteBurst       = 4.0 * 1024 * 1024
-	maxIssuedNonces             = 4096
-	challengeTTL                = 60 * time.Second
+	defaultRelayWriteTimeout  = 10 * time.Second
+	tunnelPingInterval        = 25 * time.Second
+	tunnelReadTimeout         = 90 * time.Second
+	roomReadTimeout           = 210 * time.Second
+	firstFrameReadTimeout     = 5 * time.Second
+	firstFrameMaxBytes        = 4096
+	clientSendQueueSize       = 96
+	maxStreamOutboundBytes    = 24 * 1024 * 1024
+	streamCreditBatch         = 8
+	tunnelCtrlQueueSize       = 256
+	streamUploadQueueFrames   = 32
+	streamUploadQueueMaxBytes = 2 * 1024 * 1024
+	streamUploadFramesPerSec  = 90.0
+	streamUploadFrameBurst    = 90.0
+	streamUploadBytesPerSec   = 4.0 * 1024 * 1024
+	streamUploadByteBurst     = 4.0 * 1024 * 1024
+	maxIssuedNonces           = 4096
+	challengeTTL              = 60 * time.Second
 )
 
 // OnlineTunnelStats содержит оперативную статистику подключённого узла.
@@ -152,6 +154,23 @@ func newIPRateLimiter(perMin, burst int) *ipRateLimiter {
 	}
 }
 
+func (l *ipRateLimiter) hasBudget(rawIP string) bool {
+	ip := e2e.NormalizeIPLimitKey(rawIP)
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b, ok := l.buckets[ip]
+	if !ok {
+		return l.burst >= 1.0
+	}
+	elapsed := now.Sub(b.lastCheck).Seconds()
+	tokens := b.tokens + elapsed*b.rate
+	if tokens > b.burst {
+		tokens = b.burst
+	}
+	return tokens >= 1.0
+}
+
 func (l *ipRateLimiter) allow(rawIP string) bool {
 	ip := e2e.NormalizeIPLimitKey(rawIP)
 	now := time.Now()
@@ -217,6 +236,7 @@ type Server struct {
 	nonces           *nonceStore
 	httpRL           *ipRateLimiter
 	unknownCodeProbe *ipRateLimiter
+	roomConnectRL    *ipRateLimiter
 
 	mu            sync.RWMutex
 	tunnelsByNode map[string]*tunnelSession
@@ -236,6 +256,7 @@ func NewServer(cfg *config.Config, log *slog.Logger, store *Store) *Server {
 		nonces:           newNonceStore(),
 		httpRL:           newIPRateLimiter(30, 10),
 		unknownCodeProbe: newIPRateLimiter(20, 8),
+		roomConnectRL:    newIPRateLimiter(30, 12),
 		tunnelsByNode:    make(map[string]*tunnelSession),
 		tunnelsByCode:    make(map[string]*tunnelSession),
 		ipClients:        make(map[string]int),
@@ -669,6 +690,12 @@ func (s *Server) handleMissingRoomCode(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRoomWebSocket(w http.ResponseWriter, r *http.Request) {
 	realIP := resolveRemoteAddr(r)
+	// Проверка бюджета промахов ДО поиска кода: после исчерпания 429 блокируется и перебор существующего кода.
+	if !s.unknownCodeProbe.hasBudget(realIP) {
+		http.Error(w, "too many invalid room code attempts", http.StatusTooManyRequests)
+		return
+	}
+
 	rawCode := r.PathValue("code")
 	normCode, err := e2e.NormalizeRoomCode(rawCode)
 	if err != nil {
@@ -695,6 +722,11 @@ func (s *Server) handleRoomWebSocket(w http.ResponseWriter, r *http.Request) {
 		s.rejectWithProtocolError(w, r, protocol.ErrUnknownRoomCode,
 			fmt.Sprintf("room code %s not found", normCode),
 			websocket.StatusPolicyViolation, "unknown room code")
+		return
+	}
+
+	if !s.roomConnectRL.allow(realIP) {
+		http.Error(w, "too many connection attempts from your IP", http.StatusTooManyRequests)
 		return
 	}
 
@@ -740,8 +772,12 @@ func (s *Server) handleRoomWebSocket(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(s.cfg.MaxMessageBytes + 128)
 
 	stream.setConn(conn)
-	if !tunnel.enqueueCtrl(EncodeOpenStream(streamID, clientAddr)) {
-		_ = conn.Close(websocket.StatusGoingAway, "host tunnel unavailable")
+	if !tunnel.tryEnqueueOpenCtrl(EncodeOpenStream(streamID, clientAddr)) {
+		frame := protocol.EncodeError(0, protocol.ErrNodeBusy, "host tunnel control queue busy")
+		wCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		_ = conn.Write(wCtx, websocket.MessageBinary, frame)
+		cancel()
+		_ = conn.Close(websocket.StatusTryAgainLater, "tunnel busy")
 		return
 	}
 
@@ -923,6 +959,38 @@ func (ts *tunnelSession) enqueueCtrl(frame []byte) bool {
 		return true
 	default:
 		ts.close(websocket.StatusGoingAway, "tunnel control queue overflow")
+		return false
+	}
+}
+
+// tryEnqueueOpenCtrl ставит OpenStream без убийства туннеля при перегрузке служебного канала:
+// отказываем только новому подключению, не роняя действующих игроков.
+func (ts *tunnelSession) tryEnqueueOpenCtrl(frame []byte) bool {
+	ts.mu.RLock()
+	closed := ts.closed
+	ts.mu.RUnlock()
+	if closed || len(ts.ctrlCh) >= cap(ts.ctrlCh)*3/4 {
+		return false
+	}
+	select {
+	case ts.ctrlCh <- frame:
+		return true
+	default:
+		return false
+	}
+}
+
+func (ts *tunnelSession) tryEnqueueCtrlNonFatal(frame []byte) bool {
+	ts.mu.RLock()
+	closed := ts.closed
+	ts.mu.RUnlock()
+	if closed {
+		return false
+	}
+	select {
+	case ts.ctrlCh <- frame:
+		return true
+	default:
 		return false
 	}
 }
@@ -1128,6 +1196,10 @@ type roomStream struct {
 	sendCh    chan streamOutbound
 	closeOnce sync.Once
 
+	outMu       sync.Mutex
+	outBytes    int
+	nodeCredits int
+
 	upMu    sync.Mutex
 	upQueue [][]byte
 	upBytes int
@@ -1140,10 +1212,11 @@ type roomStream struct {
 
 func newRoomStream(srv *Server, tunnel *tunnelSession, streamID uint64) *roomStream {
 	return &roomStream{
-		server:   srv,
-		tunnel:   tunnel,
-		streamID: streamID,
-		sendCh:   make(chan streamOutbound, clientSendQueueSize),
+		server:      srv,
+		tunnel:      tunnel,
+		streamID:    streamID,
+		sendCh:      make(chan streamOutbound, clientSendQueueSize),
+		nodeCredits: streamInitialCreditWindow,
 	}
 }
 
@@ -1192,10 +1265,31 @@ func (rs *roomStream) setConn(conn *websocket.Conn) {
 }
 
 func (rs *roomStream) enqueueData(payload []byte) {
+	rs.outMu.Lock()
+	if rs.nodeCredits <= 0 {
+		rs.outMu.Unlock()
+		rs.tunnel.tryEnqueueCtrlNonFatal(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "stream flow control violated"))
+		rs.close(websocket.StatusPolicyViolation, "stream flow control violated")
+		return
+	}
+	if rs.outBytes+len(payload) > maxStreamOutboundBytes {
+		rs.outMu.Unlock()
+		rs.tunnel.tryEnqueueCtrlNonFatal(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "stream outbound byte limit exceeded"))
+		rs.close(websocket.StatusPolicyViolation, "stream outbound byte limit exceeded")
+		return
+	}
+	rs.nodeCredits--
+	rs.outBytes += len(payload)
+	rs.outMu.Unlock()
+
 	cp := append([]byte(nil), payload...)
 	select {
 	case rs.sendCh <- streamOutbound{data: cp}:
 	default:
+		rs.outMu.Lock()
+		rs.outBytes -= len(cp)
+		rs.nodeCredits++
+		rs.outMu.Unlock()
 		// Медленный клиент сбрасывается без блокировки всего туннеля и других игроков.
 		rs.tunnel.enqueueCtrl(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "slow client dropped"))
 		rs.close(websocket.StatusPolicyViolation, "slow client dropped")
@@ -1244,6 +1338,7 @@ func (rs *roomStream) pump(parentCtx context.Context) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		unacked := 0
 		for {
 			select {
 			case <-ctx.Done():
@@ -1253,13 +1348,36 @@ func (rs *roomStream) pump(parentCtx context.Context) {
 					rs.close(item.closeCode, item.reason)
 					return
 				}
+				rs.outMu.Lock()
+				rs.outBytes -= len(item.data)
+				if rs.outBytes < 0 {
+					rs.outBytes = 0
+				}
+				rs.outMu.Unlock()
 				wCtx, wCancel := context.WithTimeout(ctx, defaultRelayWriteTimeout)
 				err := conn.Write(wCtx, websocket.MessageBinary, item.data)
 				wCancel()
 				if err != nil {
-					rs.tunnel.enqueueCtrl(EncodeCloseStream(rs.streamID, uint16(websocket.StatusGoingAway), "client write error"))
+					rs.tunnel.tryEnqueueCtrlNonFatal(EncodeCloseStream(rs.streamID, uint16(websocket.StatusGoingAway), "client write error"))
 					rs.close(websocket.StatusInternalError, "write error")
 					return
+				}
+				unacked++
+				if unacked >= streamCreditBatch || len(rs.sendCh) == 0 {
+					granted := unacked
+					rs.outMu.Lock()
+					rs.nodeCredits += granted
+					if rs.nodeCredits > streamInitialCreditWindow*4 {
+						rs.nodeCredits = streamInitialCreditWindow * 4
+					}
+					rs.outMu.Unlock()
+					if rs.tunnel.tryEnqueueCtrlNonFatal(EncodeStreamCredit(rs.streamID, uint32(granted))) {
+						unacked = 0
+					} else {
+						rs.outMu.Lock()
+						rs.nodeCredits -= granted
+						rs.outMu.Unlock()
+					}
 				}
 			}
 		}

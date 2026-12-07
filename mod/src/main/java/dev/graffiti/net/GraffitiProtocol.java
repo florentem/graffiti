@@ -18,11 +18,13 @@ import java.util.zip.DeflaterOutputStream;
 import java.util.zip.Inflater;
 
 /**
- * Бинарный протокол обмена с сервером Graffiti (v5, big-endian).
- * Формат заголовка: version(u16=5) | msgType(u8) | flags(u8=0) | requestId(u32).
+ * Бинарный протокол обмена с сервером Graffiti (v5..v6, big-endian).
+ * Формат заголовка: version(u16) | msgType(u8) | flags(u8=0) | requestId(u32).
  */
 public final class GraffitiProtocol {
-    public static final int PROTOCOL_VERSION = 5;
+    public static final int PROTOCOL_MIN_VERSION = 5;
+    public static final int PROTOCOL_MAX_VERSION = 6;
+    public static final int PROTOCOL_VERSION = PROTOCOL_MAX_VERSION;
     public static final int HEADER_SIZE = 8;
 
     public static final int MSG_HELLO = 1;
@@ -94,10 +96,28 @@ public final class GraffitiProtocol {
     public record ChunkFingerprint(int chunkX, int chunkZ, long hash) {
     }
 
-    public record AuthChallenge(String serverId, long expiresAtUnixMs, String nodeName) {
+    public record AuthChallenge(
+            String serverId,
+            long expiresAtUnixMs,
+            String nodeName,
+            int serverMinVersion,
+            int serverMaxVersion) {
+        public AuthChallenge(String serverId, long expiresAtUnixMs, String nodeName) {
+            this(serverId, expiresAtUnixMs, nodeName, 5, 5);
+        }
     }
 
-    public record E2EResponse(byte[] nodePubKey, byte[] serverEcdhPub, byte[] serverRandom, byte[] signature) {
+    public record E2EResponse(
+            byte[] nodePubKey,
+            byte[] serverEcdhPub,
+            byte[] serverRandom,
+            byte[] signature,
+            int selectedVersion,
+            int serverMinVersion,
+            int serverMaxVersion) {
+        public E2EResponse(byte[] nodePubKey, byte[] serverEcdhPub, byte[] serverRandom, byte[] signature) {
+            this(nodePubKey, serverEcdhPub, serverRandom, signature, 5, 5, 5);
+        }
     }
 
     public record EncryptedPayload(long seq, byte[] ciphertext) {
@@ -235,14 +255,38 @@ public final class GraffitiProtocol {
     }
 
     public static byte[] encodeE2EInit(int requestId, byte[] clientEcdhPub32, byte[] clientRandom16, String roomCode) {
-        return frame(MSG_E2E_INIT, requestId, out -> {
+        return encodeE2EInit(
+                requestId,
+                clientEcdhPub32,
+                clientRandom16,
+                roomCode,
+                PROTOCOL_MIN_VERSION,
+                PROTOCOL_MAX_VERSION);
+    }
+
+    public static byte[] encodeE2EInit(
+            int requestId,
+            byte[] clientEcdhPub32,
+            byte[] clientRandom16,
+            String roomCode,
+            int minVersion,
+            int maxVersion) {
+        return frameWithVersion(maxVersion, MSG_E2E_INIT, requestId, out -> {
             out.write(clientEcdhPub32);
             out.write(clientRandom16);
             writeString(out, roomCode == null ? "" : roomCode);
+            if (maxVersion >= 6) {
+                out.writeShort(minVersion);
+                out.writeShort(maxVersion);
+            }
         });
     }
 
     public static E2EResponse decodeE2EResponse(byte[] payload) throws IOException {
+        return decodeE2EResponse(PROTOCOL_VERSION, payload);
+    }
+
+    public static E2EResponse decodeE2EResponse(int outerVersion, byte[] payload) throws IOException {
         try (DataInputStream in = stream(payload)) {
             byte[] nodePub = in.readNBytes(GraffitiE2E.KEY_SIZE);
             byte[] srvEcdh = in.readNBytes(GraffitiE2E.KEY_SIZE);
@@ -254,16 +298,50 @@ public final class GraffitiProtocol {
                     || sig.length != GraffitiE2E.SIGNATURE_SIZE) {
                 throw new EOFException("Truncated E2EResponse payload");
             }
+            int selected = outerVersion;
+            int srvMin = 5;
+            int srvMax = 5;
+            if (outerVersion >= 6) {
+                selected = in.readUnsignedShort();
+                srvMin = in.readUnsignedShort();
+                srvMax = in.readUnsignedShort();
+                if (selected != outerVersion
+                        || selected < PROTOCOL_MIN_VERSION
+                        || selected > PROTOCOL_MAX_VERSION
+                        || srvMin > selected
+                        || srvMax < selected) {
+                    throw new IOException("Invalid negotiated protocol range in E2EResponse: selected="
+                            + selected + " range=[" + srvMin + ".." + srvMax + "]");
+                }
+            }
             ensureExhausted(in);
-            return new E2EResponse(nodePub, srvEcdh, srvRnd, sig);
+            return new E2EResponse(nodePub, srvEcdh, srvRnd, sig, selected, srvMin, srvMax);
         }
     }
 
     public static byte[] encodeEncrypted(int requestId, long seq, byte[] ciphertext) {
-        return frame(MSG_ENCRYPTED, requestId, out -> {
+        return encodeEncryptedWithVersion(PROTOCOL_VERSION, requestId, seq, ciphertext);
+    }
+
+    public static byte[] encodeEncryptedWithVersion(int version, int requestId, long seq, byte[] ciphertext) {
+        return frameWithVersion(version, MSG_ENCRYPTED, requestId, out -> {
             out.writeLong(seq);
             out.write(ciphertext);
         });
+    }
+
+    public static byte[] withFrameVersion(int version, byte[] raw) {
+        if (raw == null || raw.length < HEADER_SIZE) {
+            return raw;
+        }
+        int cur = ((raw[0] & 0xFF) << 8) | (raw[1] & 0xFF);
+        if (cur == version) {
+            return raw;
+        }
+        byte[] cp = Arrays.copyOf(raw, raw.length);
+        cp[0] = (byte) ((version >>> 8) & 0xFF);
+        cp[1] = (byte) (version & 0xFF);
+        return cp;
     }
 
     public static EncryptedPayload decodeEncrypted(byte[] payload) throws IOException {
@@ -278,7 +356,22 @@ public final class GraffitiProtocol {
     }
 
     public static byte[] encodeHello(int requestId, String clientModVersion) {
-        return frame(MSG_HELLO, requestId, out -> writeString(out, clientModVersion));
+        return encodeHelloWithRange(requestId, clientModVersion, PROTOCOL_VERSION, PROTOCOL_MIN_VERSION, PROTOCOL_MAX_VERSION);
+    }
+
+    public static byte[] encodeHelloWithRange(
+            int requestId,
+            String clientModVersion,
+            int negotiatedVersion,
+            int minVersion,
+            int maxVersion) {
+        return frameWithVersion(negotiatedVersion, MSG_HELLO, requestId, out -> {
+            writeString(out, clientModVersion);
+            if (negotiatedVersion >= 6) {
+                out.writeShort(minVersion);
+                out.writeShort(maxVersion);
+            }
+        });
     }
 
     public static byte[] encodeAuthMojang(int requestId, String username) {
@@ -522,7 +615,7 @@ public final class GraffitiProtocol {
         }
         ByteBuffer buf = ByteBuffer.wrap(raw);
         int version = Short.toUnsignedInt(buf.getShort());
-        if (version != PROTOCOL_VERSION) {
+        if (version < PROTOCOL_MIN_VERSION || version > PROTOCOL_MAX_VERSION) {
             throw new IOException("Unsupported protocol version: " + version);
         }
         int type = Byte.toUnsignedInt(buf.get());
@@ -534,12 +627,22 @@ public final class GraffitiProtocol {
     }
 
     public static AuthChallenge decodeAuthChallenge(byte[] payload) throws IOException {
+        return decodeAuthChallenge(PROTOCOL_MIN_VERSION, payload);
+    }
+
+    public static AuthChallenge decodeAuthChallenge(int frameVersion, byte[] payload) throws IOException {
         try (DataInputStream in = stream(payload)) {
             String serverId = readString(in);
             long expiresAt = in.readLong();
             String nodeName = readString(in);
+            int srvMin = 5;
+            int srvMax = 5;
+            if (frameVersion >= 6) {
+                srvMin = in.readUnsignedShort();
+                srvMax = in.readUnsignedShort();
+            }
             ensureExhausted(in);
-            return new AuthChallenge(serverId, expiresAt, nodeName);
+            return new AuthChallenge(serverId, expiresAt, nodeName, srvMin, srvMax);
         }
     }
 
@@ -780,10 +883,14 @@ public final class GraffitiProtocol {
     }
 
     private static byte[] frame(int type, int requestId, PayloadWriter writer) {
+        return frameWithVersion(PROTOCOL_VERSION, type, requestId, writer);
+    }
+
+    private static byte[] frameWithVersion(int version, int type, int requestId, PayloadWriter writer) {
         try {
             ByteArrayOutputStream raw = new ByteArrayOutputStream(128);
             DataOutputStream out = new DataOutputStream(raw);
-            out.writeShort(PROTOCOL_VERSION);
+            out.writeShort(version);
             out.writeByte(type);
             out.writeByte(0);
             out.writeInt(requestId);

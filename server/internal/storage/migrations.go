@@ -155,6 +155,40 @@ CREATE INDEX IF NOT EXISTS idx_layers_block_surface
 	ON layers(block_x, block_y, block_z, surface_id, drawing_id);
 `,
 	},
+	{
+		version: 3,
+		name:    "storage_quotas_and_fingerprint_votes",
+		sql: `
+ALTER TABLE drawings ADD COLUMN stored_bytes INTEGER NOT NULL DEFAULT 0;
+
+UPDATE drawings
+SET stored_bytes = COALESCE(
+	(SELECT SUM(LENGTH(l.texels) + LENGTH(l.quad_verts)) FROM layers l WHERE l.drawing_id = drawings.id),
+	0
+);
+
+CREATE INDEX IF NOT EXISTS idx_drawings_deleted_at
+	ON drawings(deleted_at)
+	WHERE deleted_at IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_layers_block_drawing
+	ON layers(block_x, block_y, block_z, drawing_id);
+
+CREATE TABLE IF NOT EXISTS backend_fingerprint_votes (
+	backend_id INTEGER NOT NULL REFERENCES backends(id),
+	dimension_id TEXT NOT NULL,
+	chunk_x INTEGER NOT NULL,
+	chunk_z INTEGER NOT NULL,
+	fingerprint INTEGER NOT NULL,
+	player_uuid TEXT NOT NULL,
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (backend_id, dimension_id, chunk_x, chunk_z, player_uuid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_fp_votes_player
+	ON backend_fingerprint_votes(player_uuid, backend_id, updated_at);
+`,
+	},
 }
 
 func applyMigrations(ctx context.Context, db *sql.DB) error {

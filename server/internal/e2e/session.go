@@ -35,7 +35,7 @@ var (
 )
 
 const (
-	defaultOuterProtoVersion uint16 = 5
+	defaultOuterProtoVersion uint16 = 6
 	defaultOuterEncryptedMsg uint8  = 29
 )
 
@@ -107,6 +107,7 @@ type Session struct {
 	recvIV         [E2EIVPrefixSize]byte
 	sendDir        byte
 	recvDir        byte
+	outerProtoVer  uint16
 	mojangServerID string
 
 	sendMu  sync.Mutex
@@ -114,6 +115,18 @@ type Session struct {
 
 	recvMu  sync.Mutex
 	recvSeq uint64
+}
+
+// SetOuterProtoVersion задаёт версию протокола, используемую по умолчанию в Seal/Open.
+func (s *Session) SetOuterProtoVersion(ver uint16) {
+	if ver == 0 {
+		return
+	}
+	s.sendMu.Lock()
+	s.recvMu.Lock()
+	s.outerProtoVer = ver
+	s.recvMu.Unlock()
+	s.sendMu.Unlock()
 }
 
 // MojangServerID возвращает serverId для Mojang joinServer/hasJoined, привязанный к транскрипту рукопожатия.
@@ -164,6 +177,7 @@ func newSessionFromSharedSecret(
 	s := &Session{
 		sendSeq:        1,
 		recvSeq:        1,
+		outerProtoVer:  defaultOuterProtoVersion,
 		mojangServerID: DeriveMojangServerID(transcript),
 	}
 	if isServer {
@@ -278,9 +292,13 @@ func (ci *ClientInitiator) Complete(nodePub, serverEcdhPub, serverRandom, sig []
 	return newSessionFromSharedSecret(false, shared, nodePub, ci.ClientEcdhPub, ci.ClientRandom, serverEcdhPub, serverRandom, ci.RoomCode)
 }
 
-// Seal шифрует полезную нагрузку с дефолтным заголовком MsgEncrypted v5.
+// Seal шифрует полезную нагрузку с согласованным внешним заголовком MsgEncrypted.
 func (s *Session) Seal(plaintext []byte) (uint64, []byte, error) {
-	return s.SealWithHeader(defaultOuterProtoVersion, defaultOuterEncryptedMsg, 0, 0, plaintext)
+	ver := s.outerProtoVer
+	if ver == 0 {
+		ver = defaultOuterProtoVersion
+	}
+	return s.SealWithHeader(ver, defaultOuterEncryptedMsg, 0, 0, plaintext)
 }
 
 // SealWithHeader шифрует полезную нагрузку, связывая в AAD внешний 8-байтный заголовок, направление и seq.
@@ -303,9 +321,13 @@ func (s *Session) SealWithHeader(version uint16, msgType, flags uint8, reqID uin
 	return seq, ct, nil
 }
 
-// Open проверяет строгую монотонность seq и расшифровывает сообщение с дефолтным внешним заголовком.
+// Open проверяет строгую монотонность seq и расшифровывает сообщение с согласованным внешним заголовком.
 func (s *Session) Open(seq uint64, ciphertext []byte) ([]byte, error) {
-	return s.OpenWithHeader(defaultOuterProtoVersion, defaultOuterEncryptedMsg, 0, 0, seq, ciphertext)
+	ver := s.outerProtoVer
+	if ver == 0 {
+		ver = defaultOuterProtoVersion
+	}
+	return s.OpenWithHeader(ver, defaultOuterEncryptedMsg, 0, 0, seq, ciphertext)
 }
 
 // OpenWithHeader расшифровывает сообщение, сверяя полный внешний заголовок, направление и строгий seq.

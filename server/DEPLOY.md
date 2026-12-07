@@ -56,6 +56,14 @@ Set in `config.json` (`rcon_enabled`, `rcon_listen_addr`, `rcon_password`) or en
 - `GRAFFITI_RCON_LISTEN_ADDR=127.0.0.1:25575`
 - `GRAFFITI_RCON_PASSWORD=strong-secret`
 
+### 4. Backups (`data/graffiti.db` & `data/node.key`)
+Keep regular backups of your `data/` directory:
+- `data/node.key`: your node's Ed25519 private key (`node_id` and invite fingerprint).
+- `data/graffiti.db`: SQLite WAL database holding drawings and world context bindings.
+- `data/config.json`, `data/whitelist.json`, `data/admins.json`, `data/mirrors.json`: node config and ACLs.
+
+Always stop the node gracefully (`stop` / `Ctrl+C` / `docker compose stop`) before copying `data/` (or include `graffiti.db-wal` and `graffiti.db-shm` if snapshotting), and store `node.key` securely off-host.
+
 ---
 
 ## Option B: Deploying the Central Relay + Primary Node (`grfft.mooo.com`)

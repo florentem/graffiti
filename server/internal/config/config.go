@@ -12,7 +12,7 @@ import (
 )
 
 // CurrentConfigVersion задаёт актуальную версию формата config.json для автоматической миграции.
-const CurrentConfigVersion = 3
+const CurrentConfigVersion = 4
 
 // Режимы работы единого бинарника graffiti-server.
 const (
@@ -73,14 +73,22 @@ type Config struct {
 	MaxTexelsPerDrawing          int              `json:"max_texels_per_drawing"`
 	MaxDrawingsPerPlayer         int              `json:"max_drawings_per_player"`
 	MaxTexelsPerPlayer           int64            `json:"max_texels_per_player"`
+	MaxBytesPerPlayer            int64            `json:"max_bytes_per_player"`
+	MaxDeletedDrawingsPerPlayer  int              `json:"max_deleted_drawings_per_player"`
+	MaxDeletedBytesPerPlayer     int64            `json:"max_deleted_bytes_per_player"`
+	DeletedRetentionDays         int              `json:"deleted_retention_days"`
 	MaxLayersPerFace             int              `json:"max_layers_per_face"`
+	MaxLayersPerBlock            int              `json:"max_layers_per_block"`
 	MinTexelResolution           int              `json:"min_texel_resolution"`
 	MaxTexelResolution           int              `json:"max_texel_resolution"`
 	MaxSubscribeRadiusChunks     int              `json:"max_subscribe_radius_chunks"`
 	MaxSnapshotsPerMessage       int              `json:"max_snapshots_per_message"`
+	MaxSnapshotBytesPerSubscribe int64            `json:"max_snapshot_bytes_per_subscribe"`
 	MaxFingerprintsPerMsg        int              `json:"max_fingerprints_per_msg"`
 	FingerprintMatchThreshold    int              `json:"fingerprint_match_threshold"`
 	FingerprintMismatchThreshold int              `json:"fingerprint_mismatch_threshold"`
+	FingerprintConsensusPlayers  int              `json:"fingerprint_consensus_players"`
+	MaxBackendsPerServer         int              `json:"max_backends_per_server"`
 	WorldContextRatePerMin       int              `json:"world_context_rate_per_min"`
 	WorldContextBurst            int              `json:"world_context_burst"`
 	CreateRatePerMin             int              `json:"create_rate_per_min"`
@@ -120,14 +128,22 @@ func Default() Config {
 		MaxTexelsPerDrawing:          65536,
 		MaxDrawingsPerPlayer:         500,
 		MaxTexelsPerPlayer:           2000000,
+		MaxBytesPerPlayer:            32 * 1024 * 1024,
+		MaxDeletedDrawingsPerPlayer:  50,
+		MaxDeletedBytesPerPlayer:     16 * 1024 * 1024,
+		DeletedRetentionDays:         14,
 		MaxLayersPerFace:             8,
+		MaxLayersPerBlock:            24,
 		MinTexelResolution:           1,
 		MaxTexelResolution:           64,
 		MaxSubscribeRadiusChunks:     64,
 		MaxSnapshotsPerMessage:       512,
+		MaxSnapshotBytesPerSubscribe: 64 * 1024 * 1024,
 		MaxFingerprintsPerMsg:        64,
 		FingerprintMatchThreshold:    10,
 		FingerprintMismatchThreshold: 100,
+		FingerprintConsensusPlayers:  2,
+		MaxBackendsPerServer:         64,
 		WorldContextRatePerMin:       30,
 		WorldContextBurst:            5,
 		CreateRatePerMin:             12,
@@ -232,6 +248,31 @@ func (c *Config) migrateIfNeeded() bool {
 	}
 	if strings.TrimSpace(c.RconListenAddr) == "" {
 		c.RconListenAddr = def.RconListenAddr
+	}
+	// Миграция к v4 (байтовые квоты, автоочистка корзины, лимит слоёв на блок, кворум отпечатков).
+	if c.MaxBytesPerPlayer <= 0 {
+		c.MaxBytesPerPlayer = def.MaxBytesPerPlayer
+	}
+	if c.MaxDeletedDrawingsPerPlayer <= 0 {
+		c.MaxDeletedDrawingsPerPlayer = def.MaxDeletedDrawingsPerPlayer
+	}
+	if c.MaxDeletedBytesPerPlayer <= 0 {
+		c.MaxDeletedBytesPerPlayer = def.MaxDeletedBytesPerPlayer
+	}
+	if c.DeletedRetentionDays <= 0 {
+		c.DeletedRetentionDays = def.DeletedRetentionDays
+	}
+	if c.MaxLayersPerBlock <= 0 {
+		c.MaxLayersPerBlock = def.MaxLayersPerBlock
+	}
+	if c.MaxSnapshotBytesPerSubscribe <= 0 {
+		c.MaxSnapshotBytesPerSubscribe = def.MaxSnapshotBytesPerSubscribe
+	}
+	if c.FingerprintConsensusPlayers <= 0 {
+		c.FingerprintConsensusPlayers = def.FingerprintConsensusPlayers
+	}
+	if c.MaxBackendsPerServer <= 0 {
+		c.MaxBackendsPerServer = def.MaxBackendsPerServer
 	}
 	c.ConfigVersion = CurrentConfigVersion
 	return true
@@ -387,7 +428,9 @@ func (c *Config) validate() error {
 	if c.MaxMessageBytes < 1024 || c.MaxLayersPerDrawing <= 0 || c.MaxTexelsPerDrawing <= 0 {
 		return errors.New("invalid message or drawing size limits")
 	}
-	if c.MaxDrawingsPerPlayer <= 0 || c.MaxTexelsPerPlayer <= 0 || c.MaxLayersPerFace <= 0 {
+	if c.MaxDrawingsPerPlayer <= 0 || c.MaxTexelsPerPlayer <= 0 || c.MaxLayersPerFace <= 0 ||
+		c.MaxBytesPerPlayer <= 0 || c.MaxDeletedDrawingsPerPlayer <= 0 || c.MaxDeletedBytesPerPlayer <= 0 ||
+		c.DeletedRetentionDays <= 0 || c.MaxLayersPerBlock <= 0 {
 		return errors.New("invalid per-player or per-surface limits")
 	}
 	if c.MinTexelResolution <= 0 || c.MaxTexelResolution < c.MinTexelResolution {
@@ -396,11 +439,14 @@ func (c *Config) validate() error {
 	if c.MaxSubscribeRadiusChunks <= 0 {
 		return errors.New("max_subscribe_radius_chunks must be > 0")
 	}
-	if c.MaxSnapshotsPerMessage <= 0 {
-		return errors.New("max_snapshots_per_message must be > 0")
+	if c.MaxSnapshotsPerMessage <= 0 || c.MaxSnapshotBytesPerSubscribe <= 0 {
+		return errors.New("max_snapshots_per_message and max_snapshot_bytes_per_subscribe must be > 0")
 	}
 	if c.MaxFingerprintsPerMsg <= 0 || c.MaxFingerprintsPerMsg > 65535 {
 		return errors.New("max_fingerprints_per_msg must be between 1 and 65535")
+	}
+	if c.FingerprintConsensusPlayers <= 0 || c.MaxBackendsPerServer <= 0 {
+		return errors.New("fingerprint_consensus_players and max_backends_per_server must be > 0")
 	}
 	return nil
 }

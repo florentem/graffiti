@@ -576,6 +576,183 @@ class GraffitiWsClientTest {
         }
     }
 
+    @Test
+    void negotiatesDownToV5WhenServerSelectsV5() throws Exception {
+        UUID playerUuid = UUID.fromString("66666666-6666-6666-6666-666666666666");
+        KeyPair hostId = generateEd25519Identity();
+        List<Integer> clientInnerVersions = new CopyOnWriteArrayList<>();
+
+        try (ServerSocket ss = new ServerSocket(0, 8, InetAddress.getLoopbackAddress())) {
+            Thread srvThread = new Thread(() -> {
+                try (Socket sock = ss.accept()) {
+                    performWsHandshake(sock);
+                    InputStream in = sock.getInputStream();
+                    OutputStream out = sock.getOutputStream();
+
+                    // Read client E2EInit (v6 range [5..6]), respond with v5 E2EResponse.
+                    byte[] raw = readWsBinaryFrame(in);
+                    GraffitiProtocol.Frame init = GraffitiProtocol.decodeFrame(raw);
+                    assertEquals(GraffitiProtocol.MSG_E2E_INIT, init.type());
+                    ByteBuffer p = ByteBuffer.wrap(init.payload());
+                    byte[] cliEcdh = new byte[32];
+                    p.get(cliEcdh);
+                    byte[] cliRnd = new byte[16];
+                    p.get(cliRnd);
+                    int codeLen = Short.toUnsignedInt(p.getShort());
+                    p.position(p.position() + codeLen);
+                    assertEquals(5, Short.toUnsignedInt(p.getShort()));
+                    assertEquals(6, Short.toUnsignedInt(p.getShort()));
+
+                    byte[] nodePubSpki = hostId.getPublic().getEncoded();
+                    byte[] nodePubRaw = Arrays.copyOfRange(nodePubSpki, ED25519_SPKI_PREFIX.length, nodePubSpki.length);
+                    KeyPair srvEcdhKp = KeyPairGenerator.getInstance("X25519").generateKeyPair();
+                    byte[] srvSpki = srvEcdhKp.getPublic().getEncoded();
+                    byte[] srvEcdhRaw = Arrays.copyOfRange(srvSpki, X25519_SPKI_PREFIX.length, srvSpki.length);
+                    byte[] srvRnd = new byte[16];
+                    new SecureRandom().nextBytes(srvRnd);
+                    byte[] transcript = GraffitiE2E.handshakeTranscript(nodePubRaw, cliEcdh, cliRnd, srvEcdhRaw, srvRnd, "");
+                    Signature signer = Signature.getInstance("Ed25519");
+                    signer.initSign(hostId.getPrivate());
+                    signer.update(transcript);
+                    byte[] sig = signer.sign();
+
+                    // Respond strictly with v5 frame + 144-byte E2EResponse payload.
+                    ByteArrayOutputStream respOut = new ByteArrayOutputStream();
+                    DataOutputStream dos = new DataOutputStream(respOut);
+                    dos.writeShort(5);
+                    dos.writeByte(GraffitiProtocol.MSG_E2E_RESPONSE);
+                    dos.writeByte(0);
+                    dos.writeInt(init.requestId());
+                    dos.write(nodePubRaw);
+                    dos.write(srvEcdhRaw);
+                    dos.write(srvRnd);
+                    dos.write(sig);
+                    writeWsBinaryFrame(out, respOut.toByteArray());
+
+                    // Derive ServerE2E matching client.
+                    byte[] cSpki = new byte[X25519_SPKI_PREFIX.length + 32];
+                    System.arraycopy(X25519_SPKI_PREFIX, 0, cSpki, 0, X25519_SPKI_PREFIX.length);
+                    System.arraycopy(cliEcdh, 0, cSpki, X25519_SPKI_PREFIX.length, 32);
+                    PublicKey cliKey = KeyFactory.getInstance("X25519").generatePublic(new X509EncodedKeySpec(cSpki));
+                    KeyAgreement ka = KeyAgreement.getInstance("XDH");
+                    ka.init(srvEcdhKp.getPrivate());
+                    ka.doPhase(cliKey, true);
+                    byte[] shared = ka.generateSecret();
+                    MessageDigest sha = MessageDigest.getInstance("SHA-256");
+                    sha.update(cliRnd);
+                    sha.update(srvRnd);
+                    byte[] salt = sha.digest();
+                    byte[] infoDomain = "graffiti-e2e-v1-keys\0".getBytes(StandardCharsets.US_ASCII);
+                    ByteBuffer info = ByteBuffer.allocate(infoDomain.length + 32 * 3 + 2);
+                    info.put(infoDomain).put(nodePubRaw).put(cliEcdh).put(srvEcdhRaw).putShort((short) 0);
+                    Mac ext = Mac.getInstance("HmacSHA256");
+                    ext.init(new SecretKeySpec(salt, "HmacSHA256"));
+                    byte[] prk = ext.doFinal(shared);
+                    byte[] okm = new byte[72];
+                    byte[] prev = new byte[0];
+                    int off = 0;
+                    byte ctr = 1;
+                    while (off < okm.length) {
+                        Mac exp = Mac.getInstance("HmacSHA256");
+                        exp.init(new SecretKeySpec(prk, "HmacSHA256"));
+                        exp.update(prev);
+                        exp.update(info.array());
+                        exp.update(ctr++);
+                        prev = exp.doFinal();
+                        int take = Math.min(prev.length, okm.length - off);
+                        System.arraycopy(prev, 0, okm, off, take);
+                        off += take;
+                    }
+                    ServerE2E e2e = new ServerE2E(
+                            new SecretKeySpec(okm, 32, 32, "AES"),
+                            new SecretKeySpec(okm, 0, 32, "AES"),
+                            Arrays.copyOfRange(okm, 68, 72),
+                            Arrays.copyOfRange(okm, 64, 68),
+                            GraffitiE2E.deriveMojangServerId(transcript));
+
+                    // Verify client stepped down to v5 in outer AND inner Hello!
+                    byte[] helloRaw = readEncryptedFrame(in, e2e);
+                    GraffitiProtocol.Frame hf = GraffitiProtocol.decodeFrame(helloRaw);
+                    assertEquals(5, hf.version());
+                    clientInnerVersions.add(hf.version());
+
+                    // Reply with v5 AuthChallenge & v5 encrypted AAD.
+                    ByteArrayOutputStream cb = new ByteArrayOutputStream();
+                    DataOutputStream cout = new DataOutputStream(cb);
+                    cout.writeShort(5);
+                    cout.writeByte(GraffitiProtocol.MSG_AUTH_CHALLENGE);
+                    cout.writeByte(0);
+                    cout.writeInt(hf.requestId());
+                    byte[] idBytes = e2e.mojangServerId.getBytes(StandardCharsets.UTF_8);
+                    cout.writeShort(idBytes.length);
+                    cout.write(idBytes);
+                    cout.writeLong(System.currentTimeMillis() + 30000L);
+                    cout.writeShort(2);
+                    cout.writeBytes("V5");
+                    byte[] challengeV5 = cb.toByteArray();
+
+                    long seq = e2e.sendSeq++;
+                    Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                    cipher.init(Cipher.ENCRYPT_MODE, e2e.sendKey,
+                            new GCMParameterSpec(128, ByteBuffer.allocate(12).put(e2e.sendIv).putLong(seq).array()));
+                    cipher.updateAAD(ByteBuffer.allocate(17)
+                            .putShort((short) 5).put((byte) GraffitiProtocol.MSG_ENCRYPTED).put((byte) 0).putInt(0)
+                            .put((byte) 2).putLong(seq).array());
+                    byte[] ct = cipher.doFinal(challengeV5);
+                    writeWsBinaryFrame(out, GraffitiProtocol.encodeEncryptedWithVersion(5, 0, seq, ct));
+
+                    byte[] authRaw = readEncryptedFrame(in, e2e);
+                    GraffitiProtocol.Frame af = GraffitiProtocol.decodeFrame(authRaw);
+                    assertEquals(5, af.version());
+                    clientInnerVersions.add(af.version());
+
+                    byte[] ackV5 = GraffitiProtocol.withFrameVersion(5, encodeAuthAck(af.requestId(), playerUuid, "Alex", "tok5"));
+                    long seq2 = e2e.sendSeq++;
+                    Cipher cipher2 = Cipher.getInstance("AES/GCM/NoPadding");
+                    cipher2.init(Cipher.ENCRYPT_MODE, e2e.sendKey,
+                            new GCMParameterSpec(128, ByteBuffer.allocate(12).put(e2e.sendIv).putLong(seq2).array()));
+                    cipher2.updateAAD(ByteBuffer.allocate(17)
+                            .putShort((short) 5).put((byte) GraffitiProtocol.MSG_ENCRYPTED).put((byte) 0).putInt(0)
+                            .put((byte) 2).putLong(seq2).array());
+                    writeWsBinaryFrame(out, GraffitiProtocol.encodeEncryptedWithVersion(5, 0, seq2, cipher2.doFinal(ackV5)));
+                    Thread.sleep(200);
+                } catch (Exception ignored) {
+                }
+            }, "test-v5-negotiate");
+            srvThread.setDaemon(true);
+            srvThread.start();
+
+            Path cfgPath = tempDir.resolve("client-v5.json");
+            String directUrl = "ws://127.0.0.1:" + ss.getLocalPort() + "/ws";
+            Files.writeString(cfgPath, """
+                    {
+                      "serverUrl": "%s",
+                      "autoConnect": true
+                    }
+                    """.formatted(directUrl));
+            GraffitiConfig cfg = GraffitiConfig.loadOrCreate(cfgPath);
+            GraffitiWsClient.MojangAuthenticator auth = new GraffitiWsClient.MojangAuthenticator() {
+                @Override
+                public SessionCredentials currentPlayer(Minecraft minecraft) {
+                    return new SessionCredentials(playerUuid, "Alex", "mc-tok");
+                }
+
+                @Override
+                public void joinServer(Minecraft minecraft, SessionCredentials credentials, String serverId) {
+                }
+            };
+            RecordingListener rec = new RecordingListener();
+            GraffitiWsClient client = new GraffitiWsClient(cfg, "0.4.1-test", auth, rec);
+            try {
+                client.connect(null);
+                assertTrue(rec.authedLatch.await(5, TimeUnit.SECONDS), "expected client to negotiate v5 and authenticate");
+                assertEquals(List.of(5, 5), clientInnerVersions);
+            } finally {
+                client.shutdown();
+            }
+        }
+    }
+
     private static byte[] encodeCreateAck(int reqId, long drawingId, long seq) throws IOException {
         ByteArrayOutputStream b = new ByteArrayOutputStream();
         var out = new java.io.DataOutputStream(b);
@@ -715,6 +892,11 @@ class GraffitiWsClientTest {
         p.get(codeBytes);
         String roomCode = new String(codeBytes, StandardCharsets.UTF_8);
         assertEquals(expectedRoomCode, roomCode);
+        if (f.version() >= 6) {
+            int cliMin = Short.toUnsignedInt(p.getShort());
+            int cliMax = Short.toUnsignedInt(p.getShort());
+            assertTrue(cliMin <= cliMax);
+        }
 
         byte[] nodePubSpki = hostId.getPublic().getEncoded();
         byte[] nodePubRaw = Arrays.copyOfRange(nodePubSpki, ED25519_SPKI_PREFIX.length, nodePubSpki.length);
@@ -741,6 +923,11 @@ class GraffitiWsClientTest {
         dos.write(srvEcdhRaw);
         dos.write(srvRnd);
         dos.write(sig);
+        if (GraffitiProtocol.PROTOCOL_VERSION >= 6) {
+            dos.writeShort(GraffitiProtocol.PROTOCOL_VERSION);
+            dos.writeShort(GraffitiProtocol.PROTOCOL_MIN_VERSION);
+            dos.writeShort(GraffitiProtocol.PROTOCOL_MAX_VERSION);
+        }
         dos.flush();
         writeWsBinaryFrame(out, respOut.toByteArray());
 
@@ -840,6 +1027,10 @@ class GraffitiWsClientTest {
         byte[] nameBytes = nodeName.getBytes(StandardCharsets.UTF_8);
         out.writeShort(nameBytes.length);
         out.write(nameBytes);
+        if (GraffitiProtocol.PROTOCOL_VERSION >= 6) {
+            out.writeShort(GraffitiProtocol.PROTOCOL_MIN_VERSION);
+            out.writeShort(GraffitiProtocol.PROTOCOL_MAX_VERSION);
+        }
         return b.toByteArray();
     }
 

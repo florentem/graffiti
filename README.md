@@ -92,6 +92,13 @@ Editing `registration` in `config.json` alone never silently changes approved da
    - run `graffiti-server resubmit`, **or**
    - pass `--resubmit` on startup (safe in launchers/compose: skips sending if `config.json` hasn't changed since the last submission).
 
+### Backup & Storage Quotas (`data/`)
+
+Back up your entire `data/` folder regularly — especially **`data/node.key`** (defines your `node_id` and invite fingerprint; losing it forces players to rebind a new invite code) and **`data/graffiti.db`** (contains all drawings and world bindings), alongside `data/config.json`, `data/whitelist.json`, `data/admins.json`, and `data/mirrors.json`.
+
+- **Clean backup procedure:** stop the node (`stop` or `Ctrl+C`) so SQLite flushes `-wal`/`-shm` into `graffiti.db`, then copy the whole `data/` directory.
+- **Built-in disk & anti-griefing limits (`config.json`):** `max_bytes_per_player` (`32 MiB`, counting active + retained deleted drawings), `max_deleted_drawings_per_player` (`50`), `max_deleted_bytes_per_player` (`16 MiB`), `deleted_retention_days` (`14`, automatically purged at startup and periodically), `max_layers_per_block` (`24`), `max_snapshot_bytes_per_subscribe` (`64 MiB`), and server-side canonical zlib recompression.
+
 ### With Docker Compose
 
 - **Self-hosted node** ([`server/docker-compose.yml`](server/docker-compose.yml), exposes no public ports):
@@ -165,9 +172,9 @@ go build ./cmd/graffiti-server
 
 ## Reference Summary
 
-- **Binary Protocol v5** (`server/internal/protocol`, [`GraffitiProtocol.java`](mod/src/main/java/dev/graffiti/net/GraffitiProtocol.java), [`GraffitiE2E.java`](mod/src/main/java/dev/graffiti/net/GraffitiE2E.java)):
-  1. `MsgE2EInit` (`27`) -> `MsgE2EResponse` (`28`) with ephemeral `X25519`, signed `Ed25519` transcript bound to the room code, `HKDF-SHA256`, and out-of-band 80-bit key fingerprint verification against `<CODE-FINGERPRINT>` (eliminating relay MITM on first connect).
-  2. All post-handshake frames wrapped inside `MsgEncrypted` (`29`, `AES-256-GCM` with strictly monotonic `uint64 seq` and full outer 8-byte header authenticated in AAD); plaintext frames after E2E trigger immediate disconnect.
+- **Binary Protocol v5..v6** (`server/internal/protocol`, [`GraffitiProtocol.java`](mod/src/main/java/dev/graffiti/net/GraffitiProtocol.java), [`GraffitiE2E.java`](mod/src/main/java/dev/graffiti/net/GraffitiE2E.java)):
+  1. `MsgE2EInit` (`27`) -> `MsgE2EResponse` (`28`) with min/max protocol version negotiation (`5..6`, verified inside E2E `MsgHello` / `MsgAuthChallenge` against downgrade), ephemeral `X25519`, signed `Ed25519` transcript bound to the room code, `HKDF-SHA256`, and out-of-band 80-bit key fingerprint verification against `<CODE-FINGERPRINT>` (eliminating relay MITM on first connect).
+  2. All post-handshake frames wrapped inside `MsgEncrypted` (`29`, `AES-256-GCM` with strictly monotonic `uint64 seq` and full outer 8-byte header authenticated in AAD); plaintext frames after E2E trigger immediate disconnect; large `Snapshot` and `UpdatePush` broadcasts are automatically split below `MaxMessageBytes` with relay per-stream credit flow control and byte caps.
   3. Mojang session auth (`MsgHello` -> `MsgAuthChallenge` carrying verified `node_name` -> `MsgAuth`/`MsgAuthAck`) runs inside E2E with `serverId` deterministically derived by both sides from `SHA-256("graffiti-mojang-v1\x00" || transcript)[:16]` (blocking cross-server `joinServer` forwarding).
 - **Relay Console Commands (`--mode=relay`):** `node pending`, `node list [status]`, `node info <id|code>`, `node approve <id|code> [draft_hash]`, `node reject <id|code> [reason]`, `node revoke <id|code> [reason]`, `node ban <id|code> [reason]`, `node unban <id>`, `node set-limit <id|code> <n>`, `help`, `stop`.
 - **Node Console Commands (`--mode=node`):** `whitelist ...`, `admin ...`, `mirror ...`, `backend ...`, `restore ...`, `relay status`, `relay resubmit`, `help`, `stop`.

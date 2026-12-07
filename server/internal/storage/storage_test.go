@@ -41,8 +41,8 @@ func TestMigrationsAndIndexes(t *testing.T) {
 	if err := st.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_version`).Scan(&ver); err != nil {
 		t.Fatalf("query schema_version: %v", err)
 	}
-	if ver != 2 {
-		t.Fatalf("ожидалась версия схемы 2, получено %d", ver)
+	if ver != 3 {
+		t.Fatalf("ожидалась версия схемы 3, получено %d", ver)
 	}
 
 	// Проверяем, что выборка по author_uuid использует индекс idx_drawings_author_uuid.
@@ -130,7 +130,7 @@ func TestFingerprintConflictSplitAndReservedLowEntropy(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	// Инициализируем первый мир без externalWorldId.
+	// Доверенный инициализатор (админ) записывает отпечатки первого мира без externalWorldId.
 	var fps1 []ChunkFingerprint
 	for i := int32(0); i < 15; i++ {
 		fps1 = append(fps1, ChunkFingerprint{ChunkX: i, ChunkZ: 0, Hash: int64(1000 + i)})
@@ -143,6 +143,7 @@ func TestFingerprintConflictSplitAndReservedLowEntropy(t *testing.T) {
 		Fingerprints:      fps1,
 		MatchThreshold:    10,
 		MismatchThreshold: 5,
+		TrustedWriter:     true,
 	})
 	if err != nil {
 		t.Fatalf("res1: %v", err)
@@ -161,6 +162,7 @@ func TestFingerprintConflictSplitAndReservedLowEntropy(t *testing.T) {
 		Fingerprints:      lowEntropy,
 		MatchThreshold:    10,
 		MismatchThreshold: 5,
+		TrustedWriter:     true,
 	})
 	if err != nil {
 		t.Fatalf("resLow: %v", err)
@@ -169,7 +171,7 @@ func TestFingerprintConflictSplitAndReservedLowEntropy(t *testing.T) {
 		t.Fatalf("low-entropy (hash=1) не должен вызывать раскол: got %d want %d", resLow.BackendID, res1.BackendID)
 	}
 
-	// Другой мир с тем же biomeZoomSeed и конфликтующими чанками -> должен отделиться!
+	// Другой мир с тем же biomeZoomSeed и конфликтующими чанками (при подтверждении админом) -> отделяется!
 	var fps2 []ChunkFingerprint
 	for i := int32(0); i < 10; i++ {
 		fps2 = append(fps2, ChunkFingerprint{ChunkX: i, ChunkZ: 0, Hash: int64(9000 + i)})
@@ -182,6 +184,7 @@ func TestFingerprintConflictSplitAndReservedLowEntropy(t *testing.T) {
 		Fingerprints:      fps2,
 		MatchThreshold:    10,
 		MismatchThreshold: 5,
+		TrustedWriter:     true,
 	})
 	if err != nil {
 		t.Fatalf("res2: %v", err)
@@ -366,6 +369,7 @@ func TestExternalWorldIDAliasBySeedAndChunkMatch(t *testing.T) {
 		Fingerprints:      fps,
 		MatchThreshold:    10,
 		MismatchThreshold: 100,
+		TrustedWriter:     true,
 	})
 	if err != nil {
 		t.Fatalf("first ResolveWorldContext: %v", err)
@@ -608,5 +612,292 @@ func TestDeleteDrawingSoftDeletesAllLayersAndFreesQuotas(t *testing.T) {
 	adminDelRes, err := st.DeleteDrawing(ctx, recreated.DrawingID, "99999999-9999-9999-9999-999999999999", true, wctx.ServerID, wctx.BackendID, wctx.DimensionID)
 	if err != nil || adminDelRes.DrawingID != recreated.DrawingID {
 		t.Fatalf("admin DeleteDrawing failed: res=%+v err=%v", adminDelRes, err)
+	}
+}
+
+func TestServerRecompressesUncompressedTexels(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "recompress.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	wctx, err := st.ResolveWorldContext(ctx, WorldContextRequest{
+		ServerName: "srv", DimensionID: "minecraft:overworld", BiomeZoomSeed: 1,
+		MatchThreshold: 10, MismatchThreshold: 100, TrustedWriter: true,
+	})
+	if err != nil {
+		t.Fatalf("ResolveWorldContext: %v", err)
+	}
+
+	raw := make([]byte, 64*64*4)
+	for i := 0; i < len(raw); i += 4 {
+		raw[i], raw[i+1], raw[i+2], raw[i+3] = 127, 178, 56, 255
+	}
+	var storedBuf bytes.Buffer
+	zw, err := zlib.NewWriterLevel(&storedBuf, zlib.NoCompression)
+	if err != nil {
+		t.Fatalf("zlib.NewWriterLevel: %v", err)
+	}
+	_, _ = zw.Write(raw)
+	_ = zw.Close()
+	if storedBuf.Len() < 16000 {
+		t.Fatalf("expected uncompressed stored zlib block >=16KB, got %d", storedBuf.Len())
+	}
+
+	res, err := st.CreateDrawing(ctx, CreateDrawingParams{
+		AuthorUUID: "11111111-1111-1111-1111-111111111111", AuthorName: "Alex",
+		ServerID: wctx.ServerID, BackendID: wctx.BackendID, DimensionID: wctx.DimensionID,
+		MaxLayersPerDrawing: 10, MaxTexelsPerDrawing: 10000, MaxDrawingsPerPlayer: 10, MaxTexelsPerPlayer: 100000,
+		MaxLayersPerFace: 8, MaxLayersPerBlock: 24, MinResolution: 1, MaxResolution: 64,
+		Layers: []LayerInput{{
+			BlockX: 1, BlockY: 64, BlockZ: 1, SurfaceID: 0, Face: 2,
+			QuadVerts: MakeUnitFaceQuadVerts(2), TexelFormat: TexelFormatRGBA8BinaryAlpha,
+			Width: 64, Height: 64, BlockHash: 1, Texels: storedBuf.Bytes(),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateDrawing: %v", err)
+	}
+	if len(res.StoredLayers[0].Texels) >= 512 {
+		t.Fatalf("expected server to recompress uniform 64x64 texels below 512 bytes, got %d", len(res.StoredLayers[0].Texels))
+	}
+}
+
+func TestBlockLayerLimitAndQuadReuseDefense(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "blocklimit.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	wctx, err := st.ResolveWorldContext(ctx, WorldContextRequest{
+		ServerName: "srv", DimensionID: "minecraft:overworld", BiomeZoomSeed: 2,
+		MatchThreshold: 10, MismatchThreshold: 100, TrustedWriter: true,
+	})
+	if err != nil {
+		t.Fatalf("ResolveWorldContext: %v", err)
+	}
+	blob := makeCompressedRGBA(16, 255, false)
+
+	// 1. Попытка обойти MaxLayersPerFace=2 через разные surface_id и тот же quad (с лёгким джиттером) должна падать на 3-м слое.
+	_, err = st.CreateDrawing(ctx, CreateDrawingParams{
+		AuthorUUID: "11111111-1111-1111-1111-111111111111", AuthorName: "Alex",
+		ServerID: wctx.ServerID, BackendID: wctx.BackendID, DimensionID: wctx.DimensionID,
+		MaxLayersPerDrawing: 30, MaxTexelsPerDrawing: 100000, MaxDrawingsPerPlayer: 20, MaxTexelsPerPlayer: 200000,
+		MaxLayersPerFace: 2, MaxLayersPerBlock: 24, MinResolution: 1, MaxResolution: 64,
+		Layers: []LayerInput{
+			{BlockX: 5, BlockY: 64, BlockZ: 5, SurfaceID: 0, Face: 2, QuadVerts: MakeUnitFaceQuadVerts(2), TexelFormat: TexelFormatRGBA8BinaryAlpha, Width: 16, Height: 16, BlockHash: 1, Texels: blob},
+			{BlockX: 5, BlockY: 64, BlockZ: 5, SurfaceID: 1, Face: 2, QuadVerts: MakeUnitFaceQuadVerts(2), TexelFormat: TexelFormatRGBA8BinaryAlpha, Width: 16, Height: 16, BlockHash: 1, Texels: blob},
+			{BlockX: 5, BlockY: 64, BlockZ: 5, SurfaceID: 2, Face: 2, QuadVerts: MakeUnitFaceQuadVerts(2), TexelFormat: TexelFormatRGBA8BinaryAlpha, Width: 16, Height: 16, BlockHash: 1, Texels: blob},
+		},
+	})
+	if !errors.Is(err, ErrLimitLayersPerFace) {
+		t.Fatalf("expected ErrLimitLayersPerFace when spoofing surface_id on same quad, got %v", err)
+	}
+
+	// 2. Разные грани (surface 0..5), но общий лимит на блок MaxLayersPerBlock=4 не должен пропускать 5 слоёв в одном блоке.
+	var distinctFaces []LayerInput
+	for f := uint8(0); f < 5; f++ {
+		distinctFaces = append(distinctFaces, LayerInput{
+			BlockX: 9, BlockY: 64, BlockZ: 9, SurfaceID: uint16(f), Face: f,
+			QuadVerts: MakeUnitFaceQuadVerts(f), TexelFormat: TexelFormatRGBA8BinaryAlpha,
+			Width: 16, Height: 16, BlockHash: 1, Texels: blob,
+		})
+	}
+	_, err = st.CreateDrawing(ctx, CreateDrawingParams{
+		AuthorUUID: "11111111-1111-1111-1111-111111111111", AuthorName: "Alex",
+		ServerID: wctx.ServerID, BackendID: wctx.BackendID, DimensionID: wctx.DimensionID,
+		MaxLayersPerDrawing: 30, MaxTexelsPerDrawing: 100000, MaxDrawingsPerPlayer: 20, MaxTexelsPerPlayer: 200000,
+		MaxLayersPerFace: 2, MaxLayersPerBlock: 4, MinResolution: 1, MaxResolution: 64,
+		Layers: distinctFaces,
+	})
+	if !errors.Is(err, ErrLimitLayersPerBlock) {
+		t.Fatalf("expected ErrLimitLayersPerBlock for 5 layers on block with cap=4, got %v", err)
+	}
+}
+
+func TestDeletedDrawingsRetentionByteQuotaAndPurge(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "quota.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	wctx, err := st.ResolveWorldContext(ctx, WorldContextRequest{
+		ServerName: "srv", DimensionID: "minecraft:overworld", BiomeZoomSeed: 3,
+		MatchThreshold: 10, MismatchThreshold: 100, TrustedWriter: true,
+	})
+	if err != nil {
+		t.Fatalf("ResolveWorldContext: %v", err)
+	}
+	const alex = "11111111-1111-1111-1111-111111111111"
+	const admin = "99999999-9999-9999-9999-999999999999"
+	blob := makeCompressedRGBA(16, 255, false)
+
+	// Цикл из 25 create/delete при MaxDrawingsPerPlayer=1 и корзине <=3 записей: в БД не должно копиться 25 рисунков.
+	for i := 0; i < 25; i++ {
+		cRes, err := st.CreateDrawing(ctx, CreateDrawingParams{
+			AuthorUUID: alex, AuthorName: "Alex",
+			ServerID: wctx.ServerID, BackendID: wctx.BackendID, DimensionID: wctx.DimensionID,
+			MaxLayersPerDrawing: 10, MaxTexelsPerDrawing: 10000,
+			MaxDrawingsPerPlayer: 1, MaxTexelsPerPlayer: 100000, MaxBytesPerPlayer: 64 * 1024,
+			MaxLayersPerFace: 8, MaxLayersPerBlock: 24, MinResolution: 1, MaxResolution: 64,
+			Layers: []LayerInput{{
+				BlockX: 1, BlockY: 64, BlockZ: 1, SurfaceID: 0, Face: 2,
+				QuadVerts: MakeUnitFaceQuadVerts(2), TexelFormat: TexelFormatRGBA8BinaryAlpha,
+				Width: 16, Height: 16, BlockHash: 1, Texels: blob,
+			}},
+		})
+		if err != nil {
+			t.Fatalf("cycle %d CreateDrawing: %v", i, err)
+		}
+		if _, err := st.DeleteDrawingWithRetention(ctx, cRes.DrawingID, alex, false,
+			wctx.ServerID, wctx.BackendID, wctx.DimensionID, 3, 16*1024, 0); err != nil {
+			t.Fatalf("cycle %d DeleteDrawingWithRetention: %v", i, err)
+		}
+	}
+
+	var drawingRows, layerRows int
+	_ = st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM drawings WHERE author_uuid = ?`, alex).Scan(&drawingRows)
+	_ = st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM layers`).Scan(&layerRows)
+	if drawingRows != 3 || layerRows != 3 {
+		t.Fatalf("expected FIFO trash cap to keep exactly 3 drawings/layers, got drawings=%d layers=%d", drawingRows, layerRows)
+	}
+
+	// Админское удаление учитывается в MaxBytesPerPlayer до TTL, чтобы обойти квоту байт было нельзя.
+	resAdmin, err := st.CreateDrawing(ctx, CreateDrawingParams{
+		AuthorUUID: alex, AuthorName: "Alex",
+		ServerID: wctx.ServerID, BackendID: wctx.BackendID, DimensionID: wctx.DimensionID,
+		MaxLayersPerDrawing: 10, MaxTexelsPerDrawing: 10000,
+		MaxDrawingsPerPlayer: 1, MaxTexelsPerPlayer: 100000, MaxBytesPerPlayer: 64 * 1024,
+		MaxLayersPerFace: 8, MaxLayersPerBlock: 24, MinResolution: 1, MaxResolution: 64,
+		Layers: []LayerInput{{
+			BlockX: 2, BlockY: 64, BlockZ: 2, SurfaceID: 0, Face: 2,
+			QuadVerts: MakeUnitFaceQuadVerts(2), TexelFormat: TexelFormatRGBA8BinaryAlpha,
+			Width: 16, Height: 16, BlockHash: 1, Texels: blob,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateDrawing before admin delete: %v", err)
+	}
+	if _, err := st.DeleteDrawing(ctx, resAdmin.DrawingID, admin, true, wctx.ServerID, wctx.BackendID, wctx.DimensionID); err != nil {
+		t.Fatalf("admin delete: %v", err)
+	}
+	_, err = st.CreateDrawing(ctx, CreateDrawingParams{
+		AuthorUUID: alex, AuthorName: "Alex",
+		ServerID: wctx.ServerID, BackendID: wctx.BackendID, DimensionID: wctx.DimensionID,
+		MaxLayersPerDrawing: 10, MaxTexelsPerDrawing: 10000,
+		MaxDrawingsPerPlayer: 5, MaxTexelsPerPlayer: 100000, MaxBytesPerPlayer: resAdmin.StoredBytes * 2,
+		MaxLayersPerFace: 8, MaxLayersPerBlock: 24, MinResolution: 1, MaxResolution: 64,
+		Layers: []LayerInput{{
+			BlockX: 3, BlockY: 64, BlockZ: 3, SurfaceID: 0, Face: 2,
+			QuadVerts: MakeUnitFaceQuadVerts(2), TexelFormat: TexelFormatRGBA8BinaryAlpha,
+			Width: 16, Height: 16, BlockHash: 1, Texels: blob,
+		}},
+	})
+	if !errors.Is(err, ErrLimitBytes) {
+		t.Fatalf("expected ErrLimitBytes when soft-deleted + active exceed MaxBytesPerPlayer, got %v", err)
+	}
+
+	// Состарим deleted_at и проверим PurgeExpiredDeletedDrawings.
+	if _, err := st.db.ExecContext(ctx, `UPDATE drawings SET deleted_at = 1000 WHERE deleted_at IS NOT NULL`); err != nil {
+		t.Fatalf("age deleted_at: %v", err)
+	}
+	purged, err := st.PurgeExpiredDeletedDrawings(ctx, 60*1000)
+	if err != nil || purged != 4 {
+		t.Fatalf("expected 4 purged expired drawings, got purged=%d err=%v", purged, err)
+	}
+	_ = st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM layers`).Scan(&layerRows)
+	if layerRows != 0 {
+		t.Fatalf("expected all expired layers deleted, remaining=%d", layerRows)
+	}
+}
+
+func TestSingleUntrustedPlayerCannotPoisonOrSplitBackend(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "fp_poison.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Сначала 2 честных игрока заходят и утверждают настоящие хэши спавна на B1.
+	realFPs := make([]ChunkFingerprint, 0, 128)
+	for i := int32(0); i < 128; i++ {
+		realFPs = append(realFPs, ChunkFingerprint{ChunkX: i, ChunkZ: 0, Hash: int64(10000 + i)})
+	}
+	p1, err := st.ResolveWorldContext(ctx, WorldContextRequest{
+		ServerName: "smp", DimensionID: "minecraft:overworld", BiomeZoomSeed: 999,
+		ViaLogin: true, Fingerprints: realFPs[:16], MatchThreshold: 10, MismatchThreshold: 100,
+		PlayerUUID: "player-1", MinConsensus: 2,
+	})
+	if err != nil {
+		t.Fatalf("p1 resolve: %v", err)
+	}
+	if _, _, _, err := st.RecordFingerprints(ctx, p1.ServerID, p1.BackendID, p1.DimensionID, 999, realFPs[:16], 0, 0, 10, 100, "player-2", false, 2); err != nil {
+		t.Fatalf("p2 promote consensus: %v", err)
+	}
+
+	// Одинокий атакующий шлёт 128 фальшивых хэшей для чанков (1000..1127).
+	fakeFPs := make([]ChunkFingerprint, 0, 128)
+	for i := int32(1000); i < 1128; i++ {
+		fakeFPs = append(fakeFPs, ChunkFingerprint{ChunkX: i, ChunkZ: 50, Hash: int64(777000 + i)})
+	}
+	attCtx, err := st.ResolveWorldContext(ctx, WorldContextRequest{
+		ServerName: "smp", DimensionID: "minecraft:overworld", BiomeZoomSeed: 999,
+		ViaLogin: true, Fingerprints: fakeFPs[:32], MatchThreshold: 10, MismatchThreshold: 100,
+		PlayerUUID: "attacker", MinConsensus: 2,
+	})
+	if err != nil {
+		t.Fatalf("attacker resolve: %v", err)
+	}
+	attRec, _, _, err := st.RecordFingerprints(ctx, attCtx.ServerID, attCtx.BackendID, attCtx.DimensionID, 999, fakeFPs, 0, 0, 10, 100, "attacker", false, 2)
+	if err != nil {
+		t.Fatalf("attacker RecordFingerprints: %v", err)
+	}
+	if attRec.Rebound {
+		t.Fatalf("single untrusted attacker must not trigger fingerprint split")
+	}
+
+	// В таблице canonical backend_fingerprints должны быть только 16 подтверждённых чанков (никаких фальшивых).
+	var canonCount int
+	_ = st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM backend_fingerprints WHERE backend_id = ?`, p1.BackendID).Scan(&canonCount)
+	if canonCount != 16 {
+		t.Fatalf("expected exactly 16 canonical fingerprints, got %d (possible poisoning)", canonCount)
+	}
+
+	// Честный игрок приходит с настоящими хэшами тех же чанков (1000..1127) — не должен улетать на новый backend!
+	honestReal := make([]ChunkFingerprint, 0, 128)
+	for i := int32(1000); i < 1128; i++ {
+		honestReal = append(honestReal, ChunkFingerprint{ChunkX: i, ChunkZ: 50, Hash: int64(200000 + i)})
+	}
+	honestRec, _, _, err := st.RecordFingerprints(ctx, p1.ServerID, p1.BackendID, p1.DimensionID, 999, honestReal, 0, 0, 10, 100, "honest-3", false, 2)
+	if err != nil {
+		t.Fatalf("honest RecordFingerprints: %v", err)
+	}
+	if honestRec.Rebound || honestRec.BackendID != p1.BackendID {
+		t.Fatalf("honest player must remain on original backend %d, got %+v", p1.BackendID, honestRec)
+	}
+
+	// Даже если атакующий шлёт 128 фальшивок поверх известных спавновых чанков — сплита не происходит.
+	bogusSpawn := make([]ChunkFingerprint, 0, 128)
+	for i := int32(0); i < 128; i++ {
+		bogusSpawn = append(bogusSpawn, ChunkFingerprint{ChunkX: i, ChunkZ: 0, Hash: int64(999900 + i)})
+	}
+	splitRes, _, _, err := st.RecordFingerprints(ctx, p1.ServerID, p1.BackendID, p1.DimensionID, 999, bogusSpawn, 0, 0, 10, 100, "attacker", false, 2)
+	if err != nil {
+		t.Fatalf("bogusSpawn RecordFingerprints: %v", err)
+	}
+	if splitRes.Rebound {
+		t.Fatalf("untrusted single attacker must not split backend even on 128 spawn mismatches")
+	}
+	var backendCount int
+	_ = st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM backends WHERE server_id = ?`, p1.ServerID).Scan(&backendCount)
+	if backendCount != 1 {
+		t.Fatalf("expected still 1 backend, got %d", backendCount)
 	}
 }

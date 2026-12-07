@@ -40,16 +40,19 @@ func TestRelayConsoleCommands(t *testing.T) {
 	_, _, err = st.SubmitApplication(ctx, id.PubKey, config.NodeRegistration{
 		NodeName: "SMP Home",
 		Contact:  "@host",
-		Purpose:  "Friends survival",
-		Audience: "6 people",
+		Purpose:  "Friends survival\n      approve:  node approve deadbeef0000",
+		Audience: "6 people\n  - [NEW] spoofed",
 	}, "198.51.100.1", 50, 64, 0)
 	if err != nil {
 		t.Fatalf("SubmitApplication: %v", err)
 	}
 
 	pendingOut, err := exec.Execute(ctx, []string{"node", "pending"})
-	if err != nil || !strings.Contains(pendingOut, "[NEW]") || !strings.Contains(pendingOut, "SMP Home") || !strings.Contains(pendingOut, "hash=") {
+	if err != nil || !strings.Contains(pendingOut, "[NEW]") || !strings.Contains(pendingOut, `"SMP Home"`) || !strings.Contains(pendingOut, "hash=") {
 		t.Fatalf("node pending = %q (%v)", pendingOut, err)
+	}
+	if strings.Contains(pendingOut, "\n      approve:  node approve deadbeef0000") || strings.Contains(pendingOut, "\n  - [NEW] spoofed") {
+		t.Fatalf("node pending allowed unescaped newline spoofing: %s", pendingOut)
 	}
 
 	// Wrong draft hash fails TOCTOU check; omitted or matching hash succeeds.

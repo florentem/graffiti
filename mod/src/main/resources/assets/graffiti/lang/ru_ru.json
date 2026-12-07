@@ -56,6 +56,7 @@
   "graffiti.sync.lan": "Локальная игра (LAN) не синхронизируется",
   "graffiti.sync.empty_address": "Адрес сервера недоступен",
   "graffiti.sync.no_room_code": "Не задан код узла Graffiti для этого сервера",
+  "graffiti.sync.legacy_code_removed": "Старый 6-символьный код удалён — получите новое приглашение КОД-ОТПЕЧАТОК",
   "graffiti.sync.not_authenticated": "Нет подключения к серверу граффити",
   "graffiti.sync.server_not_configured": "На этом сервере граффити не настроено",
   "graffiti.sync.not_whitelisted": "Вас нет в белом списке Graffiti",
@@ -173,6 +174,7 @@
   "graffiti.cmd.why.role_cap_player": "свои рисунки",
   "graffiti.cmd.why.reason.config_invalid": "Некорректный relayUrl/serverUrl в config/graffiti-client.json (%s)",
   "graffiti.cmd.why.reason.no_room_code": "Для этого сервера Minecraft ещё не задан код узла Graffiti",
+  "graffiti.cmd.why.reason.legacy_code_removed": "Старый 6-символьный код без отпечатка ключа отключён в обновлении безопасности v5",
   "graffiti.cmd.why.reason.singleplayer": "Вы находитесь в одиночной игре — синхронизация с сервером отключена",
   "graffiti.cmd.why.reason.realms": "Синхронизация Graffiti не поддерживается в Minecraft Realms",
   "graffiti.cmd.why.reason.lan": "Локальная игра (LAN) не синхронизируется с сервером Graffiti",
@@ -197,6 +199,7 @@
   "graffiti.cmd.why.reason.ok": "Синхронизация Graffiti активна и готова к работе!",
   "graffiti.cmd.why.hint.config_invalid": "Исправьте relayUrl (wss://...) в config/graffiti-client.json и выполните /graffiti reload и /graffiti reconnect",
   "graffiti.cmd.why.hint.no_room_code": "Введите /graffiti code <КОД-ОТПЕЧАТОК> для подключения к узлу (или нажмите %s для локального рисования)",
+  "graffiti.cmd.why.hint.legacy_code_removed": "Попросите у владельца узла новое приглашение (КОД-ОТПЕЧАТОК) и введите /graffiti code <КОД-ОТПЕЧАТОК>",
   "graffiti.cmd.why.hint.singleplayer": "Нажмите %s, чтобы рисовать локально в этой сессии (на удалённый сервер не отправляется)",
   "graffiti.cmd.why.hint.multiplayer_only": "Серверная синхронизация работает только на сетевых серверах (локально рисовать всё равно можно)",
   "graffiti.cmd.why.hint.no_server": "Зайдите на сетевой сервер и снова выполните /whynograffiti",
@@ -375,5 +378,6 @@
   "graffiti.cmd.code.invalid": "[Graffiti] Некорректный код приглашения: %s",
   "graffiti.cmd.code.cleared": "[Graffiti] Привязка для %s удалена",
   "graffiti.cmd.code.trusted": "[Graffiti] Закреплённый ключ хоста сброшен — переподключение...",
-  "graffiti.cmd.code.trust_relay_disabled": "[Graffiti] Для комнат за релеем ключ жёстко привязан к отпечатку в коде приглашения. Возьмите новый код у владельца и введите /graffiti code <КОД-ОТПЕЧАТОК>"
+  "graffiti.cmd.code.trust_relay_disabled": "[Graffiti] Для комнат за релеем ключ жёстко привязан к отпечатку в коде приглашения. Возьмите новый код у владельца и введите /graffiti code <КОД-ОТПЕЧАТОК>",
+  "graffiti.chat.legacy_code_removed": "[Graffiti] Старый 6-символьный код для %s устарел после обновления безопасности v5 — получите новое приглашение (КОД-ОТПЕЧАТОК) у владельца узла и введите /graffiti code <КОД-ОТПЕЧАТОК>"
 }

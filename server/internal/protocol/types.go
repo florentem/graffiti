@@ -3,8 +3,11 @@ package protocol
 import "graffiti-server/internal/storage"
 
 const (
-	// ProtocolVersion — текущая версия бинарного протокола клиент <-> сервер.
-	ProtocolVersion uint16 = 5
+	// ProtocolMinVersion — минимальная поддерживаемая версия протокола клиент <-> сервер.
+	ProtocolMinVersion uint16 = 5
+
+	// ProtocolVersion — текущая (максимальная) версия бинарного протокола клиент <-> сервер.
+	ProtocolVersion uint16 = 6
 
 	// HeaderSize — размер фиксированного заголовка фрейма (version u16 + type u8 + flags u8 + reqID u32).
 	HeaderSize = 8
@@ -56,14 +59,14 @@ const (
 
 // Коды ошибок в MsgError.
 const (
-	ErrBadProtocol    uint16 = 1
-	ErrUnauthorized   uint16 = 2
-	ErrNotWhitelisted uint16 = 3
-	ErrUnknownServer  uint16 = 4
-	ErrNoWorldContext uint16 = 5
-	ErrRateLimited    uint16 = 6
-	ErrLimitExceeded  uint16 = 7
-	ErrInvalidPayload uint16 = 8
+	ErrBadProtocol     uint16 = 1
+	ErrUnauthorized    uint16 = 2
+	ErrNotWhitelisted  uint16 = 3
+	ErrUnknownServer   uint16 = 4
+	ErrNoWorldContext  uint16 = 5
+	ErrRateLimited     uint16 = 6
+	ErrLimitExceeded   uint16 = 7
+	ErrInvalidPayload  uint16 = 8
 	ErrInternal        uint16 = 9
 	ErrForbidden       uint16 = 10
 	ErrNotFound        uint16 = 11
@@ -84,6 +87,8 @@ type Frame struct {
 // HelloMsg отправляется клиентом при рукопожатии.
 type HelloMsg struct {
 	ClientModVersion string
+	MinVersion       uint16
+	MaxVersion       uint16
 }
 
 // AuthChallengeMsg отправляется сервером со случайным serverId для Mojang joinServer.
@@ -91,6 +96,8 @@ type AuthChallengeMsg struct {
 	ServerID           string
 	ChallengeExpiresAt int64
 	NodeName           string
+	ServerMinVersion   uint16
+	ServerMaxVersion   uint16
 }
 
 // E2EInitMsg запускает X25519 + Ed25519 рукопожатие Клиент <-> Узел.
@@ -98,14 +105,19 @@ type E2EInitMsg struct {
 	ClientEcdhPub [32]byte
 	ClientRandom  [16]byte
 	RoomCode      string
+	MinVersion    uint16
+	MaxVersion    uint16
 }
 
 // E2EResponseMsg завершает E2E-рукопожатие подписанным ответом узла.
 type E2EResponseMsg struct {
-	NodePubKey    [32]byte
-	ServerEcdhPub [32]byte
-	ServerRandom  [16]byte
-	Signature     [64]byte
+	NodePubKey       [32]byte
+	ServerEcdhPub    [32]byte
+	ServerRandom     [16]byte
+	Signature        [64]byte
+	SelectedVersion  uint16
+	ServerMinVersion uint16
+	ServerMaxVersion uint16
 }
 
 // EncryptedMsg переносит зашифрованный AES-256-GCM внутренний фрейм протокола.

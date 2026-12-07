@@ -166,6 +166,7 @@ public final class GraffitiWsClient {
     private GraffitiConfig.ConnectionTarget currentTarget;
     private GraffitiE2E.ClientInitiator e2eInitiator;
     private GraffitiE2E.Session e2eSession;
+    private int negotiatedProtocolVersion = GraffitiProtocol.PROTOCOL_VERSION;
     private boolean usedTokenAuthInAttempt;
     private boolean retriedAfterStaleToken;
     private final Map<String, CachedSession> cachedSessions = new HashMap<>();
@@ -366,7 +367,9 @@ public final class GraffitiWsClient {
                                 nextReqId(),
                                 initiator.clientEcdhPub(),
                                 initiator.clientRandom(),
-                                initiator.roomCode());
+                                initiator.roomCode(),
+                                GraffitiProtocol.PROTOCOL_MIN_VERSION,
+                                GraffitiProtocol.PROTOCOL_MAX_VERSION);
                         sendBytesRaw(gen, initFrame);
                     }
                 });
@@ -394,6 +397,7 @@ public final class GraffitiWsClient {
             activeSocket = null;
             e2eInitiator = null;
             e2eSession = null;
+            negotiatedProtocolVersion = GraffitiProtocol.PROTOCOL_VERSION;
             partialBinaryChunks.clear();
             partialBinaryLength = 0;
             autoReconnectEligible = false;
@@ -483,6 +487,7 @@ public final class GraffitiWsClient {
             activeSocket = null;
             e2eInitiator = null;
             e2eSession = null;
+            negotiatedProtocolVersion = GraffitiProtocol.PROTOCOL_VERSION;
             partialBinaryChunks.clear();
             partialBinaryLength = 0;
             autoReconnectEligible = false;
@@ -729,8 +734,11 @@ public final class GraffitiWsClient {
             byte[] wire = data;
             if (encryptIfE2EReady && e2eSession != null) {
                 try {
-                    GraffitiE2E.SealedPacket sealed = e2eSession.seal(data);
-                    wire = GraffitiProtocol.encodeEncrypted(0, sealed.seq(), sealed.ciphertext());
+                    int protoVer = negotiatedProtocolVersion;
+                    byte[] stampedInner = GraffitiProtocol.withFrameVersion(protoVer, data);
+                    GraffitiE2E.SealedPacket sealed = e2eSession.sealWithHeader(
+                            protoVer, GraffitiProtocol.MSG_ENCRYPTED, 0, 0, stampedInner);
+                    wire = GraffitiProtocol.encodeEncryptedWithVersion(protoVer, 0, sealed.seq(), sealed.ciphertext());
                 } catch (Exception e) {
                     LOGGER.warn("Failed to encrypt outbound frame: {}", e.getMessage());
                     executor.execute(() -> handleConnectFailure(
@@ -804,6 +812,7 @@ public final class GraffitiWsClient {
             activeSocket = null;
             e2eInitiator = null;
             e2eSession = null;
+            negotiatedProtocolVersion = GraffitiProtocol.PROTOCOL_VERSION;
             if (state != ConnectionState.DISCONNECTED) {
                 isAdmin = false;
                 authenticatedUuid = null;
@@ -854,6 +863,7 @@ public final class GraffitiWsClient {
         GraffitiE2E.Session sess;
         GraffitiE2E.ClientInitiator initiator;
         GraffitiConfig.ConnectionTarget target;
+        int negotiatedVer;
         synchronized (lock) {
             if (gen != connectionGeneration) {
                 return;
@@ -861,11 +871,12 @@ public final class GraffitiWsClient {
             sess = this.e2eSession;
             initiator = this.e2eInitiator;
             target = this.currentTarget;
+            negotiatedVer = this.negotiatedProtocolVersion;
         }
 
         if (sess == null) {
             if (outer.type() == GraffitiProtocol.MSG_E2E_RESPONSE) {
-                handleE2EResponse(gen, initiator, target, outer.payload());
+                handleE2EResponse(gen, initiator, target, outer.version(), outer.payload());
                 return;
             }
             if (outer.type() == GraffitiProtocol.MSG_ERROR) {
@@ -877,6 +888,12 @@ public final class GraffitiWsClient {
                 return;
             }
             abortAndFail(gen, FailureKind.FRAME_ERROR, "E2E handshake expected (got type " + outer.type() + ")");
+            return;
+        }
+
+        if (outer.version() != negotiatedVer) {
+            abortAndFail(gen, FailureKind.FRAME_ERROR,
+                    "Unexpected protocol version " + outer.version() + " (negotiated " + negotiatedVer + ")");
             return;
         }
 
@@ -902,9 +919,15 @@ public final class GraffitiWsClient {
             return;
         }
 
+        if (frame.version() != negotiatedVer) {
+            abortAndFail(gen, FailureKind.FRAME_ERROR,
+                    "Unexpected inner protocol version " + frame.version() + " (negotiated " + negotiatedVer + ")");
+            return;
+        }
+
         try {
             switch (frame.type()) {
-                case GraffitiProtocol.MSG_AUTH_CHALLENGE -> handleAuthChallenge(minecraft, gen, frame.payload());
+                case GraffitiProtocol.MSG_AUTH_CHALLENGE -> handleAuthChallenge(minecraft, gen, frame.version(), frame.payload());
                 case GraffitiProtocol.MSG_AUTH_ACK -> handleAuthAck(gen, frame.payload());
                 case GraffitiProtocol.MSG_CONTEXT_ACK -> {
                     GraffitiProtocol.ContextAck ack = GraffitiProtocol.decodeContextAck(frame.payload());
@@ -966,6 +989,7 @@ public final class GraffitiWsClient {
             int gen,
             GraffitiE2E.ClientInitiator initiator,
             GraffitiConfig.ConnectionTarget target,
+            int outerVersion,
             byte[] payload) {
         if (initiator == null || target == null) {
             abortAndFail(gen, FailureKind.FRAME_ERROR, "Unexpected E2EResponse");
@@ -975,7 +999,13 @@ public final class GraffitiWsClient {
         GraffitiE2E.Session session;
         String actualFp;
         try {
-            resp = GraffitiProtocol.decodeE2EResponse(payload);
+            resp = GraffitiProtocol.decodeE2EResponse(outerVersion, payload);
+            if (resp.selectedVersion() >= 6
+                    && resp.selectedVersion() != Math.min(GraffitiProtocol.PROTOCOL_MAX_VERSION, resp.serverMaxVersion())) {
+                abortAndFail(gen, FailureKind.FRAME_ERROR,
+                        "Protocol version negotiation mismatch: selected=" + resp.selectedVersion());
+                return;
+            }
             session = initiator.complete(resp.nodePubKey(), resp.serverEcdhPub(), resp.serverRandom(), resp.signature());
             actualFp = GraffitiE2E.keyFingerprint(resp.nodePubKey());
         } catch (Exception e) {
@@ -1003,6 +1033,7 @@ public final class GraffitiWsClient {
             config.setPinnedNodeKey(pinKey, actualPubB64);
         }
 
+        int negotiatedVer = resp.selectedVersion();
         synchronized (lock) {
             if (gen != connectionGeneration) {
                 return;
@@ -1010,8 +1041,14 @@ public final class GraffitiWsClient {
             this.e2eSession = session;
             this.e2eInitiator = null;
             this.connectedNodeId = session.nodeId();
+            this.negotiatedProtocolVersion = negotiatedVer;
         }
-        sendBytes(gen, GraffitiProtocol.encodeHello(nextReqId(), clientModVersion));
+        sendBytes(gen, GraffitiProtocol.encodeHelloWithRange(
+                nextReqId(),
+                clientModVersion,
+                negotiatedVer,
+                GraffitiProtocol.PROTOCOL_MIN_VERSION,
+                GraffitiProtocol.PROTOCOL_MAX_VERSION));
     }
 
     private void failHostKeyMismatch(int gen, String nodeId) {
@@ -1049,8 +1086,13 @@ public final class GraffitiWsClient {
         handleConnectFailure(gen, kind, reason);
     }
 
-    private void handleAuthChallenge(Minecraft minecraft, int gen, byte[] payload) throws Exception {
-        GraffitiProtocol.AuthChallenge challenge = GraffitiProtocol.decodeAuthChallenge(payload);
+    private void handleAuthChallenge(Minecraft minecraft, int gen, int frameVersion, byte[] payload) throws Exception {
+        GraffitiProtocol.AuthChallenge challenge = GraffitiProtocol.decodeAuthChallenge(frameVersion, payload);
+        if (frameVersion >= 6
+                && frameVersion != Math.min(GraffitiProtocol.PROTOCOL_MAX_VERSION, challenge.serverMaxVersion())) {
+            abortAndFail(gen, FailureKind.FRAME_ERROR, "Server protocol range mismatch in AuthChallenge");
+            return;
+        }
         long nowMs = System.currentTimeMillis();
 
         MojangAuthenticator.SessionCredentials creds;

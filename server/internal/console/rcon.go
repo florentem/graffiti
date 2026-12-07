@@ -36,10 +36,10 @@ type RconServer struct {
 	passHash [32]byte
 	log      *slog.Logger
 
-	mu      sync.Mutex
-	conns   map[net.Conn]struct{}
-	closed  bool
-	wg      sync.WaitGroup
+	mu     sync.Mutex
+	conns  map[net.Conn]struct{}
+	closed bool
+	wg     sync.WaitGroup
 }
 
 // StartRconServer запускает TCP-сервер RCON на указанном адресе.

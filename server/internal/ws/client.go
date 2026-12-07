@@ -71,6 +71,9 @@ type Client struct {
 	mu           sync.RWMutex
 	e2eDone      bool
 	e2eSess      *e2e.Session
+	protoVersion uint16
+	clientMinVer uint16
+	clientMaxVer uint16
 	helloDone    bool
 	authAttempts int
 	challengeID  string
@@ -86,7 +89,7 @@ type Client struct {
 
 const (
 	maxSnapshotBatchBytes  = 512 * 1024
-	wireLayerBaseOverhead  = 96
+	wireLayerBaseOverhead  = 112
 	maxAuthAttemptsPerConn = 3
 	mojangVerifyTimeout    = 15 * time.Second
 )
@@ -134,14 +137,21 @@ func (c *Client) writeLoop(ctx context.Context) {
 				return
 			}
 			out := item.frame
+			protoVer := c.getProtoVersion()
+			if protoVer == 0 {
+				protoVer = protocol.ProtocolVersion
+			}
+			if len(out) >= protocol.HeaderSize {
+				out = protocol.WithVersion(protoVer, out)
+			}
 			if !item.rawPlain && len(out) > 0 {
 				if sess := c.getE2ESession(); sess != nil {
-					seq, ct, err := sess.SealWithHeader(protocol.ProtocolVersion, protocol.MsgEncrypted, 0, 0, out)
+					seq, ct, err := sess.SealWithHeader(protoVer, protocol.MsgEncrypted, 0, 0, out)
 					if err != nil {
 						c.closeWith(websocket.StatusInternalError, "e2e seal error")
 						return
 					}
-					out = protocol.EncodeEncrypted(0, seq, ct)
+					out = protocol.EncodeEncryptedVersion(protoVer, 0, seq, ct)
 				}
 			}
 			wCtx, wCancel := context.WithTimeout(ctx, 10*time.Second)
@@ -199,24 +209,18 @@ func (c *Client) readLoop(ctx context.Context) {
 			c.sendError(0, protocol.ErrBadProtocol, err.Error())
 			continue
 		}
-		if frame.Version != protocol.ProtocolVersion {
-			msg := fmt.Sprintf("unsupported protocol version: %d (expected %d)", frame.Version, protocol.ProtocolVersion)
-			if c.getE2ESession() == nil {
-				c.sendErrorAndCloseRaw(frame.RequestID, protocol.ErrBadProtocol, msg,
-					websocket.StatusProtocolError, "unsupported protocol version")
-			} else {
-				c.sendErrorAndClose(frame.RequestID, protocol.ErrBadProtocol, msg,
-					websocket.StatusProtocolError, "unsupported protocol version")
-			}
-			waitFlushClose(ctx)
-			return
-		}
-
 		sess := c.getE2ESession()
 		if sess == nil {
 			if frame.Type != protocol.MsgE2EInit {
-				c.sendErrorAndCloseRaw(frame.RequestID, protocol.ErrBadProtocol, "E2E handshake (E2EInit) required first",
-					websocket.StatusProtocolError, "e2e required")
+				if frame.Version < protocol.ProtocolMinVersion || frame.Version > protocol.ProtocolVersion {
+					msg := fmt.Sprintf("unsupported protocol version: %d (supported %d..%d)",
+						frame.Version, protocol.ProtocolMinVersion, protocol.ProtocolVersion)
+					c.sendErrorAndCloseRaw(frame.RequestID, protocol.ErrBadProtocol, msg,
+						websocket.StatusProtocolError, "unsupported protocol version")
+				} else {
+					c.sendErrorAndCloseRaw(frame.RequestID, protocol.ErrBadProtocol, "E2E handshake (E2EInit) required first",
+						websocket.StatusProtocolError, "e2e required")
+				}
 				waitFlushClose(ctx)
 				return
 			}
@@ -225,6 +229,15 @@ func (c *Client) readLoop(ctx context.Context) {
 				return
 			}
 			continue
+		}
+
+		negVer := c.getProtoVersion()
+		if frame.Version != negVer {
+			c.sendErrorAndClose(frame.RequestID, protocol.ErrBadProtocol,
+				fmt.Sprintf("unsupported protocol version: %d (negotiated %d)", frame.Version, negVer),
+				websocket.StatusProtocolError, "unsupported protocol version")
+			waitFlushClose(ctx)
+			return
 		}
 
 		// Защита от downgrade-атаки: после завершения E2E разрешены только зашифрованные кадры MsgEncrypted.
@@ -255,9 +268,9 @@ func (c *Client) readLoop(ctx context.Context) {
 			c.sendError(0, protocol.ErrBadProtocol, err.Error())
 			continue
 		}
-		if innerFrame.Version != protocol.ProtocolVersion {
+		if innerFrame.Version != negVer {
 			c.sendErrorAndClose(innerFrame.RequestID, protocol.ErrBadProtocol,
-				fmt.Sprintf("unsupported inner protocol version: %d (expected %d)", innerFrame.Version, protocol.ProtocolVersion),
+				fmt.Sprintf("unsupported inner protocol version: %d (negotiated %d)", innerFrame.Version, negVer),
 				websocket.StatusProtocolError, "unsupported protocol version")
 			waitFlushClose(ctx)
 			return
@@ -276,12 +289,23 @@ func waitFlushClose(ctx context.Context) {
 }
 
 func (c *Client) handleE2EInit(frame protocol.Frame) bool {
-	msg, err := protocol.DecodeE2EInit(frame.Payload)
+	msg, err := protocol.DecodeE2EInitWithVersion(frame.Version, frame.Payload)
 	if err != nil {
 		c.sendErrorAndCloseRaw(frame.RequestID, protocol.ErrBadProtocol, err.Error(),
 			websocket.StatusProtocolError, "invalid e2e init")
 		return false
 	}
+	low := max(msg.MinVersion, protocol.ProtocolMinVersion)
+	high := min(msg.MaxVersion, protocol.ProtocolVersion)
+	if low > high {
+		c.sendErrorAndCloseRaw(frame.RequestID, protocol.ErrBadProtocol,
+			fmt.Sprintf("unsupported protocol range [%d..%d], server supports [%d..%d]",
+				msg.MinVersion, msg.MaxVersion, protocol.ProtocolMinVersion, protocol.ProtocolVersion),
+			websocket.StatusProtocolError, "unsupported protocol version")
+		return false
+	}
+	negotiated := high
+
 	expectedCode, _ := c.hub.NodeMetadata()
 	if expectedCode != "" {
 		normCode, err := e2e.NormalizeRoomCode(msg.RoomCode)
@@ -314,14 +338,36 @@ func (c *Client) handleE2EInit(frame protocol.Frame) bool {
 	copy(resp.ServerEcdhPub[:], srvEcdhPub)
 	copy(resp.ServerRandom[:], srvRnd)
 	copy(resp.Signature[:], sig)
-
-	c.enqueueRaw(protocol.EncodeE2EResponse(frame.RequestID, resp))
+	resp.SelectedVersion = negotiated
+	resp.ServerMinVersion = protocol.ProtocolMinVersion
+	resp.ServerMaxVersion = protocol.ProtocolVersion
 
 	c.mu.Lock()
 	c.e2eSess = sess
 	c.e2eDone = true
+	c.protoVersion = negotiated
+	c.clientMinVer = msg.MinVersion
+	c.clientMaxVer = msg.MaxVersion
 	c.mu.Unlock()
+
+	c.enqueueRaw(protocol.EncodeE2EResponse(frame.RequestID, resp))
 	return true
+}
+
+func (c *Client) getProtoVersion() uint16 {
+	c.mu.RLock()
+	v := c.protoVersion
+	c.mu.RUnlock()
+	return v
+}
+
+func (c *Client) getProtoRange() (ver, minVer, maxVer uint16) {
+	c.mu.RLock()
+	ver = c.protoVersion
+	minVer = c.clientMinVer
+	maxVer = c.clientMaxVer
+	c.mu.RUnlock()
+	return ver, minVer, maxVer
 }
 
 func (c *Client) getE2ESession() *e2e.Session {
@@ -381,9 +427,15 @@ func (c *Client) handleFrame(ctx context.Context, frame protocol.Frame) {
 }
 
 func (c *Client) handleHello(frame protocol.Frame) {
-	hello, err := protocol.DecodeHello(frame.Payload)
+	negVer, cliMin, cliMax := c.getProtoRange()
+	hello, err := protocol.DecodeHelloWithVersion(negVer, frame.Payload)
 	if err != nil {
 		c.sendError(frame.RequestID, protocol.ErrBadProtocol, err.Error())
+		return
+	}
+	if negVer >= 6 && (hello.MinVersion != cliMin || hello.MaxVersion != cliMax) {
+		c.sendErrorAndClose(frame.RequestID, protocol.ErrBadProtocol, "protocol range mismatch (possible downgrade)",
+			websocket.StatusPolicyViolation, "protocol range mismatch")
 		return
 	}
 	c.mu.Lock()
@@ -416,11 +468,13 @@ func (c *Client) handleHello(frame protocol.Frame) {
 	c.challengeExp = exp
 	c.mu.Unlock()
 
-	c.hub.log.Debug("received Hello", "remote", c.remoteAddr, "mod_version", hello.ClientModVersion)
-	c.enqueue(protocol.EncodeAuthChallenge(frame.RequestID, protocol.AuthChallengeMsg{
+	c.hub.log.Debug("received Hello", "remote", c.remoteAddr, "mod_version", hello.ClientModVersion, "proto", negVer)
+	c.enqueue(protocol.EncodeAuthChallengeVersion(negVer, frame.RequestID, protocol.AuthChallengeMsg{
 		ServerID:           serverID,
 		ChallengeExpiresAt: exp.UnixMilli(),
 		NodeName:           c.hub.NodeDisplayName(),
+		ServerMinVersion:   protocol.ProtocolMinVersion,
+		ServerMaxVersion:   protocol.ProtocolVersion,
 	}))
 }
 
@@ -585,19 +639,25 @@ func (c *Client) handleWorldContext(ctx context.Context, frame protocol.Frame) {
 
 	c.mu.RLock()
 	prevBackendID := c.world.backendID
+	uuidStr := c.uuidStr
 	c.mu.RUnlock()
+	isAdmin := c.hub.admins != nil && c.hub.admins.IsAdmin(uuidStr)
 
 	res, err := c.hub.store.ResolveWorldContext(ctx, storage.WorldContextRequest{
-		ServerName:        serverName,
-		DimensionID:       msg.DimensionID,
-		DimensionTypeID:   msg.DimensionTypeID,
-		BiomeZoomSeed:     msg.BiomeZoomSeed,
-		ExternalWorldID:   msg.ExternalWorldID,
-		ViaLogin:          msg.ViaLogin,
-		PreviousBackendID: prevBackendID,
-		Fingerprints:      msg.Fingerprints,
-		MatchThreshold:    c.hub.cfg.FingerprintMatchThreshold,
-		MismatchThreshold: c.hub.cfg.FingerprintMismatchThreshold,
+		ServerName:           serverName,
+		DimensionID:          msg.DimensionID,
+		DimensionTypeID:      msg.DimensionTypeID,
+		BiomeZoomSeed:        msg.BiomeZoomSeed,
+		ExternalWorldID:      msg.ExternalWorldID,
+		ViaLogin:             msg.ViaLogin,
+		PreviousBackendID:    prevBackendID,
+		Fingerprints:         msg.Fingerprints,
+		MatchThreshold:       c.hub.cfg.FingerprintMatchThreshold,
+		MismatchThreshold:    c.hub.cfg.FingerprintMismatchThreshold,
+		PlayerUUID:           uuidStr,
+		TrustedWriter:        isAdmin,
+		MinConsensus:         c.hub.cfg.FingerprintConsensusPlayers,
+		MaxBackendsPerServer: c.hub.cfg.MaxBackendsPerServer,
 	})
 	if err != nil {
 		c.hub.log.Error("failed to resolve WorldContext", "err", err)
@@ -655,7 +715,9 @@ func (c *Client) handleChunkFingerprints(ctx context.Context, frame protocol.Fra
 
 	c.mu.RLock()
 	w := c.world
+	uuidStr := c.uuidStr
 	c.mu.RUnlock()
+	isAdmin := c.hub.admins != nil && c.hub.admins.IsAdmin(uuidStr)
 
 	if !w.active || w.dimensionID != msg.DimensionID {
 		return
@@ -672,6 +734,9 @@ func (c *Client) handleChunkFingerprints(ctx context.Context, frame protocol.Fra
 		w.seenMismatch,
 		c.hub.cfg.FingerprintMatchThreshold,
 		c.hub.cfg.FingerprintMismatchThreshold,
+		uuidStr,
+		isAdmin,
+		c.hub.cfg.FingerprintConsensusPlayers,
 	)
 	if err != nil {
 		c.hub.log.Warn("failed to record chunk fingerprints", "err", err)
@@ -771,66 +836,64 @@ func (c *Client) handleSubscribe(ctx context.Context, frame protocol.Frame) {
 		return
 	}
 
-	c.sendSnapshotBatches(frame.RequestID, layers)
+	c.sendSnapshotBatches(ctx, frame.RequestID, layers)
 }
 
-func (c *Client) sendSnapshotBatches(reqID uint32, layers []storage.StoredLayer) {
-	maxCount := c.hub.cfg.MaxSnapshotsPerMessage
-	if maxCount <= 0 {
-		maxCount = 512
-	}
-	maxBytes := maxSnapshotBatchBytes
-	if limit := int(c.hub.cfg.MaxMessageBytes / 2); limit >= 4096 && limit < maxBytes {
-		maxBytes = limit
-	}
+func (c *Client) sendSnapshotBatches(ctx context.Context, reqID uint32, layers []storage.StoredLayer) {
+	maxCount, maxBytes := snapshotBatchLimits(c.hub.cfg)
+	maxAreaBytes := c.hub.cfg.MaxSnapshotBytesPerSubscribe
 
-	batches := buildSnapshotBatches(layers, maxCount, maxBytes)
-	totalBatches := uint16(len(batches))
-	for i, batch := range batches {
-		c.enqueue(protocol.EncodeSnapshot(reqID, protocol.SnapshotMsg{
-			BatchIndex: uint16(i),
-			BatchTotal: totalBatches,
-			Layers:     batch,
-		}))
-	}
-}
-
-func buildSnapshotBatches(layers []storage.StoredLayer, maxCount, maxBytes int) [][]protocol.WireLayer {
-	if maxCount <= 0 {
-		maxCount = 512
-	}
-	if maxBytes <= 0 {
-		maxBytes = maxSnapshotBatchBytes
-	}
-	if len(layers) == 0 {
-		return [][]protocol.WireLayer{nil}
-	}
-
-	var batches [][]protocol.WireLayer
-	var current []protocol.WireLayer
-	currentBytes := 0
-
+	wireLayers := make([]protocol.WireLayer, 0, len(layers))
+	var cumulativeBytes int64
+	truncated := false
 	for _, sl := range layers {
 		wl, err := toWireLayer(sl)
 		if err != nil {
 			continue
 		}
-		estBytes := wireLayerBaseOverhead + len(wl.Texels)
-		if len(current) > 0 && (len(current) >= maxCount || currentBytes+estBytes > maxBytes) {
-			batches = append(batches, current)
-			current = nil
-			currentBytes = 0
+		sz := int64(wireLayerSize(wl))
+		if maxAreaBytes > 0 && cumulativeBytes+sz > maxAreaBytes {
+			truncated = true
+			break
 		}
-		current = append(current, wl)
-		currentBytes += estBytes
+		cumulativeBytes += sz
+		wireLayers = append(wireLayers, wl)
 	}
-	if len(current) > 0 {
-		batches = append(batches, current)
+
+	batches := packWireLayerBatches(wireLayers, maxCount, maxBytes)
+	totalBatches := uint16(len(batches))
+	for i, batch := range batches {
+		frame := protocol.EncodeSnapshot(reqID, protocol.SnapshotMsg{
+			BatchIndex: uint16(i),
+			BatchTotal: totalBatches,
+			Layers:     batch,
+		})
+		if !c.enqueueWithBackpressure(ctx, frame, 15*time.Second) {
+			return
+		}
 	}
-	if len(batches) == 0 {
-		return [][]protocol.WireLayer{nil}
+	if truncated {
+		c.hub.log.Warn("snapshot truncated by max_snapshot_bytes_per_subscribe",
+			"player", c.authenticatedName(),
+			"sent_layers", len(wireLayers),
+			"total_layers", len(layers),
+			"limit_bytes", maxAreaBytes,
+		)
+		c.sendError(reqID, protocol.ErrLimitExceeded,
+			fmt.Sprintf("snapshot exceeded area limit (%d bytes); showing partial area", maxAreaBytes))
 	}
-	return batches
+}
+
+func buildSnapshotBatches(layers []storage.StoredLayer, maxCount, maxBytes int) [][]protocol.WireLayer {
+	wireLayers := make([]protocol.WireLayer, 0, len(layers))
+	for _, sl := range layers {
+		wl, err := toWireLayer(sl)
+		if err != nil {
+			continue
+		}
+		wireLayers = append(wireLayers, wl)
+	}
+	return packWireLayerBatches(wireLayers, maxCount, maxBytes)
 }
 
 func (c *Client) handleCreate(ctx context.Context, frame protocol.Frame) {
@@ -860,6 +923,7 @@ func (c *Client) handleCreate(ctx context.Context, frame protocol.Frame) {
 		return
 	}
 
+	_, maxBatchBytes := snapshotBatchLimits(c.hub.cfg)
 	res, err := c.hub.store.CreateDrawing(ctx, storage.CreateDrawingParams{
 		AuthorUUID:           uuidStr,
 		AuthorName:           username,
@@ -871,7 +935,10 @@ func (c *Client) handleCreate(ctx context.Context, frame protocol.Frame) {
 		MaxTexelsPerDrawing:  c.hub.cfg.MaxTexelsPerDrawing,
 		MaxDrawingsPerPlayer: c.hub.cfg.MaxDrawingsPerPlayer,
 		MaxTexelsPerPlayer:   c.hub.cfg.MaxTexelsPerPlayer,
+		MaxBytesPerPlayer:    c.hub.cfg.MaxBytesPerPlayer,
 		MaxLayersPerFace:     c.hub.cfg.MaxLayersPerFace,
+		MaxLayersPerBlock:    c.hub.cfg.MaxLayersPerBlock,
+		MaxLayerTexelsBytes:  max(256, maxBatchBytes-256),
 		MinResolution:        c.hub.cfg.MinTexelResolution,
 		MaxResolution:        c.hub.cfg.MaxTexelResolution,
 	})
@@ -879,7 +946,9 @@ func (c *Client) handleCreate(ctx context.Context, frame protocol.Frame) {
 		switch {
 		case errors.Is(err, storage.ErrLimitDrawings),
 			errors.Is(err, storage.ErrLimitTexels),
-			errors.Is(err, storage.ErrLimitLayersPerFace):
+			errors.Is(err, storage.ErrLimitBytes),
+			errors.Is(err, storage.ErrLimitLayersPerFace),
+			errors.Is(err, storage.ErrLimitLayersPerBlock):
 			c.sendError(frame.RequestID, protocol.ErrLimitExceeded, err.Error())
 		case errors.Is(err, storage.ErrInvalidLayerData):
 			c.sendError(frame.RequestID, protocol.ErrInvalidPayload, err.Error())
@@ -939,6 +1008,7 @@ func (c *Client) handleEdit(ctx context.Context, frame protocol.Frame) {
 		return
 	}
 
+	_, maxEditBatchBytes := snapshotBatchLimits(c.hub.cfg)
 	res, err := c.hub.store.EditDrawing(ctx, storage.EditDrawingParams{
 		DrawingID:           msg.DrawingID,
 		EditorUUID:          uuidStr,
@@ -949,7 +1019,10 @@ func (c *Client) handleEdit(ctx context.Context, frame protocol.Frame) {
 		MaxLayersPerDrawing: c.hub.cfg.MaxLayersPerDrawing,
 		MaxTexelsPerDrawing: c.hub.cfg.MaxTexelsPerDrawing,
 		MaxTexelsPerPlayer:  c.hub.cfg.MaxTexelsPerPlayer,
+		MaxBytesPerPlayer:   c.hub.cfg.MaxBytesPerPlayer,
 		MaxLayersPerFace:    c.hub.cfg.MaxLayersPerFace,
+		MaxLayersPerBlock:   c.hub.cfg.MaxLayersPerBlock,
+		MaxLayerTexelsBytes: max(256, maxEditBatchBytes-256),
 		MinResolution:       c.hub.cfg.MinTexelResolution,
 		MaxResolution:       c.hub.cfg.MaxTexelResolution,
 	})
@@ -960,7 +1033,9 @@ func (c *Client) handleEdit(ctx context.Context, frame protocol.Frame) {
 		case errors.Is(err, storage.ErrNotDrawingAuthor):
 			c.sendError(frame.RequestID, protocol.ErrForbidden, err.Error())
 		case errors.Is(err, storage.ErrLimitTexels),
-			errors.Is(err, storage.ErrLimitLayersPerFace):
+			errors.Is(err, storage.ErrLimitBytes),
+			errors.Is(err, storage.ErrLimitLayersPerFace),
+			errors.Is(err, storage.ErrLimitLayersPerBlock):
 			c.sendError(frame.RequestID, protocol.ErrLimitExceeded, err.Error())
 		case errors.Is(err, storage.ErrInvalidLayerData):
 			c.sendError(frame.RequestID, protocol.ErrInvalidPayload, err.Error())
@@ -1053,7 +1128,8 @@ func (c *Client) handleRestore(ctx context.Context, frame protocol.Frame) {
 		case errors.Is(err, storage.ErrRestoreForbidden):
 			c.sendError(frame.RequestID, protocol.ErrForbidden, err.Error())
 		case errors.Is(err, storage.ErrLimitDrawings), errors.Is(err, storage.ErrLimitTexels),
-			errors.Is(err, storage.ErrLimitLayersPerFace):
+			errors.Is(err, storage.ErrLimitBytes),
+			errors.Is(err, storage.ErrLimitLayersPerFace), errors.Is(err, storage.ErrLimitLayersPerBlock):
 			c.sendError(frame.RequestID, protocol.ErrLimitExceeded, err.Error())
 		default:
 			c.hub.log.Error("failed to restore drawing", "err", err)
@@ -1098,7 +1174,15 @@ func (c *Client) handleDelete(ctx context.Context, frame protocol.Frame) {
 		return
 	}
 
-	res, err := c.hub.store.DeleteDrawing(ctx, msg.DrawingID, uuidStr, isAdmin, w.serverID, w.backendID, w.dimensionID)
+	maxDeletedBytes := c.hub.cfg.MaxDeletedBytesPerPlayer
+	if halfQuota := c.hub.cfg.MaxBytesPerPlayer / 2; halfQuota > 0 && (maxDeletedBytes <= 0 || maxDeletedBytes > halfQuota) {
+		maxDeletedBytes = halfQuota
+	}
+	retentionMs := int64(c.hub.cfg.DeletedRetentionDays) * 24 * 3600 * 1000
+	res, err := c.hub.store.DeleteDrawingWithRetention(
+		ctx, msg.DrawingID, uuidStr, isAdmin, w.serverID, w.backendID, w.dimensionID,
+		c.hub.cfg.MaxDeletedDrawingsPerPlayer, maxDeletedBytes, retentionMs,
+	)
 	if err != nil {
 		if errors.Is(err, storage.ErrDeleteForbidden) {
 			c.sendError(frame.RequestID, protocol.ErrForbidden, err.Error())
@@ -1287,6 +1371,29 @@ func (c *Client) enqueue(frame []byte) {
 	case c.sendCh <- outboundItem{frame: frame}:
 	default:
 		c.closeWith(websocket.StatusPolicyViolation, "slow consumer")
+	}
+}
+
+// enqueueWithBackpressure ждёт освобождения очереди отправки при потоковой передаче больших снапшотов,
+// отключая клиента только если за timeout не освободилось место.
+func (c *Client) enqueueWithBackpressure(ctx context.Context, frame []byte, timeout time.Duration) bool {
+	select {
+	case c.sendCh <- outboundItem{frame: frame}:
+		return true
+	case <-ctx.Done():
+		return false
+	default:
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case c.sendCh <- outboundItem{frame: frame}:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		c.closeWith(websocket.StatusPolicyViolation, "slow consumer")
+		return false
 	}
 }
 

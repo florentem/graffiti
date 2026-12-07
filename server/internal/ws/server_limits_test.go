@@ -2,11 +2,13 @@ package ws
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"encoding/binary"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -229,6 +231,8 @@ func TestHandshakeGuardsDuplicateHelloAndAuthAttempts(t *testing.T) {
 	var helloBuf bytes.Buffer
 	_ = binary.Write(&helloBuf, binary.BigEndian, uint16(len("0.1.0")))
 	helloBuf.WriteString("0.1.0")
+	_ = binary.Write(&helloBuf, binary.BigEndian, protocol.ProtocolMinVersion)
+	_ = binary.Write(&helloBuf, binary.BigEndian, protocol.ProtocolVersion)
 	helloFrame := protocol.EncodeFrame(protocol.MsgHello, 1, helloBuf.Bytes())
 
 	// 0. Plaintext Hello before E2EInit must be rejected immediately.
@@ -254,6 +258,8 @@ func TestHandshakeGuardsDuplicateHelloAndAuthAttempts(t *testing.T) {
 		initBuf.Write(ci.ClientEcdhPub)
 		initBuf.Write(ci.ClientRandom)
 		_ = binary.Write(&initBuf, binary.BigEndian, uint16(0))
+		_ = binary.Write(&initBuf, binary.BigEndian, protocol.ProtocolMinVersion)
+		_ = binary.Write(&initBuf, binary.BigEndian, protocol.ProtocolVersion)
 		if err := conn.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgE2EInit, 1, initBuf.Bytes())); err != nil {
 			t.Fatalf("write E2EInit: %v", err)
 		}
@@ -434,5 +440,256 @@ func TestHubIPv6Slash64PerIPLimit(t *testing.T) {
 	}
 	if st, _ := hub.reserveConnSlot("2001:db8:aaaa:bbbb:1234::9"); st != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 for 3rd conn from same IPv6 /64 prefix, got %d", st)
+	}
+}
+
+func TestProtocolVersionNegotiationV5V6V7AndDowngradeReject(t *testing.T) {
+	cfg := config.Default()
+	cfg.Mode = config.ModeStandalone
+	cfg.DataDir = t.TempDir()
+	cfg.WhitelistPath = filepath.Join(cfg.DataDir, "whitelist.json")
+	cfg.AdminsPath = filepath.Join(cfg.DataDir, "admins.json")
+	cfg.MirrorsPath = filepath.Join(cfg.DataDir, "mirrors.json")
+
+	id, _ := e2e.GenerateEphemeralIdentity()
+	wl, _ := auth.NewWhitelistStore(cfg.WhitelistPath)
+	sessions := auth.NewSessionStore(time.Minute, time.Hour)
+	hub := NewHub(&cfg, logging.NewLogger("error"), nil, wl, nil, sessions, nil, nil)
+	hub.SetIdentity(id)
+	srv := httptest.NewServer(hub.httpServer.Handler)
+	defer srv.Close()
+	wsURL := "ws" + srv.URL[len("http"):] + "/ws"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Legacy v5 client connects to [5..6] server -> negotiates v5 cleanly!
+	c5, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{"graffiti.v1"}})
+	if err != nil {
+		t.Fatalf("dial v5: %v", err)
+	}
+	defer c5.CloseNow()
+	ci5, _ := e2e.NewClientInitiator("")
+	var init5 bytes.Buffer
+	init5.Write(ci5.ClientEcdhPub)
+	init5.Write(ci5.ClientRandom)
+	_ = binary.Write(&init5, binary.BigEndian, uint16(0))
+	_ = c5.Write(ctx, websocket.MessageBinary, protocol.EncodeFrameVersion(5, protocol.MsgE2EInit, 1, init5.Bytes()))
+	_, rawResp5, err := c5.Read(ctx)
+	if err != nil {
+		t.Fatalf("read v5 E2EResponse: %v", err)
+	}
+	rf5, _ := protocol.DecodeFrame(rawResp5)
+	if rf5.Version != 5 || len(rf5.Payload) != 32+32+16+64 {
+		t.Fatalf("expected v5 144-byte E2EResponse, got ver=%d len=%d", rf5.Version, len(rf5.Payload))
+	}
+	sess5, err := ci5.Complete(rf5.Payload[0:32], rf5.Payload[32:64], rf5.Payload[64:80], rf5.Payload[80:144])
+	if err != nil {
+		t.Fatalf("ci5.Complete: %v", err)
+	}
+	sess5.SetOuterProtoVersion(5)
+	var h5 bytes.Buffer
+	_ = binary.Write(&h5, binary.BigEndian, uint16(5))
+	h5.WriteString("0.4.0")
+	seq5, ct5, _ := sess5.Seal(protocol.EncodeFrameVersion(5, protocol.MsgHello, 1, h5.Bytes()))
+	_ = c5.Write(ctx, websocket.MessageBinary, protocol.EncodeEncryptedVersion(5, 0, seq5, ct5))
+	_, encCh5, err := c5.Read(ctx)
+	if err != nil {
+		t.Fatalf("read v5 AuthChallenge: %v", err)
+	}
+	fOut5, _ := protocol.DecodeFrame(encCh5)
+	eOut5, _ := protocol.DecodeEncrypted(fOut5.Payload)
+	ptCh5, err := sess5.OpenWithHeader(fOut5.Version, fOut5.Type, fOut5.Flags, fOut5.RequestID, eOut5.Seq, eOut5.Ciphertext)
+	if err != nil {
+		t.Fatalf("open v5 AuthChallenge: %v", err)
+	}
+	ch5, _ := protocol.DecodeFrame(ptCh5)
+	if fOut5.Version != 5 || ch5.Version != 5 || ch5.Type != protocol.MsgAuthChallenge {
+		t.Fatalf("expected negotiated v5 AuthChallenge, outer=%d inner=%+v", fOut5.Version, ch5)
+	}
+
+	// 2. Simulated future v7 client (range [6..7] + extension trailing bytes) -> negotiates down to v6!
+	c7, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{"graffiti.v1"}})
+	if err != nil {
+		t.Fatalf("dial v7: %v", err)
+	}
+	defer c7.CloseNow()
+	ci7, _ := e2e.NewClientInitiator("")
+	var init7 bytes.Buffer
+	init7.Write(ci7.ClientEcdhPub)
+	init7.Write(ci7.ClientRandom)
+	_ = binary.Write(&init7, binary.BigEndian, uint16(0))
+	_ = binary.Write(&init7, binary.BigEndian, uint16(6))
+	_ = binary.Write(&init7, binary.BigEndian, uint16(7))
+	init7.Write([]byte{0xDE, 0xAD}) // future extension bytes
+	_ = c7.Write(ctx, websocket.MessageBinary, protocol.EncodeFrameVersion(7, protocol.MsgE2EInit, 1, init7.Bytes()))
+	_, rawResp7, err := c7.Read(ctx)
+	if err != nil {
+		t.Fatalf("read v7 E2EResponse: %v", err)
+	}
+	rf7, _ := protocol.DecodeFrame(rawResp7)
+	if rf7.Version != 6 || len(rf7.Payload) != 32+32+16+64+6 {
+		t.Fatalf("expected v6 negotiated E2EResponse for [6..7], got ver=%d len=%d", rf7.Version, len(rf7.Payload))
+	}
+	sel7 := binary.BigEndian.Uint16(rf7.Payload[144:146])
+	if sel7 != 6 {
+		t.Fatalf("expected selectedVersion=6, got %d", sel7)
+	}
+
+	// 3. Disjoint future range [7..8] rejected cleanly.
+	cBad, _, _ := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{"graffiti.v1"}})
+	defer cBad.CloseNow()
+	var initBad bytes.Buffer
+	initBad.Write(ci7.ClientEcdhPub)
+	initBad.Write(ci7.ClientRandom)
+	_ = binary.Write(&initBad, binary.BigEndian, uint16(0))
+	_ = binary.Write(&initBad, binary.BigEndian, uint16(7))
+	_ = binary.Write(&initBad, binary.BigEndian, uint16(8))
+	_ = cBad.Write(ctx, websocket.MessageBinary, protocol.EncodeFrameVersion(8, protocol.MsgE2EInit, 1, initBad.Bytes()))
+	_, rawErrBad, err := cBad.Read(ctx)
+	if err != nil {
+		t.Fatalf("read disjoint error: %v", err)
+	}
+	fErrBad, _ := protocol.DecodeFrame(rawErrBad)
+	if fErrBad.Type != protocol.MsgError || !strings.Contains(string(fErrBad.Payload), "unsupported protocol range") {
+		t.Fatalf("expected ErrBadProtocol on disjoint range, got %+v (%q)", fErrBad, string(fErrBad.Payload))
+	}
+
+	// 4. Downgrade mismatch between E2EInit [5..6] and encrypted Hello [5..5] rejected cleanly.
+	cDowngrade, _, _ := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{"graffiti.v1"}})
+	defer cDowngrade.CloseNow()
+	ciD, _ := e2e.NewClientInitiator("")
+	_ = cDowngrade.Write(ctx, websocket.MessageBinary, protocol.EncodeE2EInit(1, protocol.E2EInitMsg{
+		ClientEcdhPub: [32]byte(ciD.ClientEcdhPub), ClientRandom: [16]byte(ciD.ClientRandom),
+		MinVersion: 5, MaxVersion: 6,
+	}))
+	_, rawRespD, _ := cDowngrade.Read(ctx)
+	rfD, _ := protocol.DecodeFrame(rawRespD)
+	sessD, _ := ciD.Complete(rfD.Payload[0:32], rfD.Payload[32:64], rfD.Payload[64:80], rfD.Payload[80:144])
+	var badHello bytes.Buffer
+	_ = binary.Write(&badHello, binary.BigEndian, uint16(5))
+	badHello.WriteString("0.4.1")
+	_ = binary.Write(&badHello, binary.BigEndian, uint16(5))
+	_ = binary.Write(&badHello, binary.BigEndian, uint16(5)) // mismatched vs [5..6]!
+	seqD, ctD, _ := sessD.SealWithHeader(6, protocol.MsgEncrypted, 0, 0, protocol.EncodeFrameVersion(6, protocol.MsgHello, 1, badHello.Bytes()))
+	_ = cDowngrade.Write(ctx, websocket.MessageBinary, protocol.EncodeEncryptedVersion(6, 0, seqD, ctD))
+	_, encErrD, err := cDowngrade.Read(ctx)
+	if err != nil {
+		t.Fatalf("read downgrade error: %v", err)
+	}
+	fOutD, _ := protocol.DecodeFrame(encErrD)
+	eOutD, _ := protocol.DecodeEncrypted(fOutD.Payload)
+	ptErrD, _ := sessD.OpenWithHeader(fOutD.Version, fOutD.Type, fOutD.Flags, fOutD.RequestID, eOutD.Seq, eOutD.Ciphertext)
+	fInD, _ := protocol.DecodeFrame(ptErrD)
+	if fInD.Type != protocol.MsgError || !strings.Contains(string(fInD.Payload), "protocol range mismatch") {
+		t.Fatalf("expected downgrade range mismatch error, got %+v (%q)", fInD, string(fInD.Payload))
+	}
+}
+
+func TestSnapshotByteCapAndBroadcastUpdatePushSplit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cfg := config.Default()
+	cfg.MaxMessageBytes = 8192
+	cfg.MaxSnapshotsPerMessage = 512
+	cfg.MaxSnapshotBytesPerSubscribe = 350 // cap strictly after 1-2 layers
+
+	st, err := storage.Open(ctx, filepath.Join(t.TempDir(), "snapcap.db"))
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	wctx, err := st.ResolveWorldContext(ctx, storage.WorldContextRequest{
+		ServerName: "srv", DimensionID: "minecraft:overworld", BiomeZoomSeed: 1,
+		MatchThreshold: 10, MismatchThreshold: 100, TrustedWriter: true,
+	})
+	if err != nil {
+		t.Fatalf("ResolveWorldContext: %v", err)
+	}
+
+	raw := make([]byte, 16*16*4)
+	for i := 0; i < len(raw); i += 4 {
+		raw[i], raw[i+3] = 255, 255
+	}
+	var zb bytes.Buffer
+	zw := zlib.NewWriter(&zb)
+	_, _ = zw.Write(raw)
+	_ = zw.Close()
+
+	// Save 40 layers (chunk (0,0)), so wire size > 40*120 = 4800 bytes >> 350 byte area cap!
+	layers := make([]storage.LayerInput, 0, 40)
+	for i := 0; i < 40; i++ {
+		layers = append(layers, storage.LayerInput{
+			BlockX: int32(i), BlockY: 64, BlockZ: 1, SurfaceID: 0, Face: 2,
+			QuadVerts: storage.MakeUnitFaceQuadVerts(2), TexelFormat: storage.TexelFormatRGBA8BinaryAlpha,
+			Width: 16, Height: 16, BlockHash: 1, Texels: zb.Bytes(),
+		})
+	}
+	cRes, err := st.CreateDrawing(ctx, storage.CreateDrawingParams{
+		AuthorUUID: "11111111-1111-1111-1111-111111111111", AuthorName: "Alex",
+		ServerID: wctx.ServerID, BackendID: wctx.BackendID, DimensionID: wctx.DimensionID,
+		MaxLayersPerDrawing: 64, MaxTexelsPerDrawing: 100000, MaxDrawingsPerPlayer: 10, MaxTexelsPerPlayer: 200000,
+		MaxLayersPerFace: 8, MaxLayersPerBlock: 24, MinResolution: 1, MaxResolution: 64,
+		Layers: layers,
+	})
+	if err != nil {
+		t.Fatalf("CreateDrawing: %v", err)
+	}
+
+	hub := NewHub(&cfg, logging.NewLogger("error"), st, nil, nil, nil, nil, nil)
+	cl := newClient(hub, nil, "127.0.0.1")
+	cl.world = worldCtxState{active: true, serverID: wctx.ServerID, backendID: wctx.BackendID, dimensionID: wctx.DimensionID}
+	cl.sub = chunkSub{active: true, minX: -2, maxX: 5, minZ: -2, maxZ: 2}
+	hub.addClient(cl)
+
+	// 1. BroadcastDrawing must split 40 layers into multiple frames each <= MaxMessageBytes - 1024!
+	hub.BroadcastDrawing(wctx.ServerID, wctx.BackendID, wctx.DimensionID, cRes.StoredLayers)
+	var pushedFrames int
+	var pushedLayersTotal int
+drainBroadcast:
+	for {
+		select {
+		case item := <-cl.sendCh:
+			pushedFrames++
+			if len(item.frame) > int(cfg.MaxMessageBytes)-1024 {
+				t.Fatalf("UpdatePush frame exceeded safe limit: %d > %d", len(item.frame), int(cfg.MaxMessageBytes)-1024)
+			}
+			f, _ := protocol.DecodeFrame(item.frame)
+			if f.Type == protocol.MsgUpdatePush {
+				cnt := binary.BigEndian.Uint32(f.Payload[0:4])
+				pushedLayersTotal += int(cnt)
+			}
+		default:
+			break drainBroadcast
+		}
+	}
+	if pushedFrames < 2 || pushedLayersTotal != 40 {
+		t.Fatalf("expected split UpdatePush (>=2 frames, 40 layers), got frames=%d layers=%d", pushedFrames, pushedLayersTotal)
+	}
+
+	// 2. sendSnapshotBatches truncates cleanly at MaxSnapshotBytesPerSubscribe + appends ErrLimitExceeded.
+	cl.sendSnapshotBatches(ctx, 99, cRes.StoredLayers)
+	var snapCount, snapLayers, errCount int
+drainSnap:
+	for {
+		select {
+		case item := <-cl.sendCh:
+			f, _ := protocol.DecodeFrame(item.frame)
+			switch f.Type {
+			case protocol.MsgSnapshot:
+				snapCount++
+				snapLayers += int(binary.BigEndian.Uint32(f.Payload[4:8]))
+			case protocol.MsgError:
+				errCount++
+			}
+		default:
+			break drainSnap
+		}
+	}
+	if snapCount == 0 || snapLayers >= 40 || errCount != 1 {
+		t.Fatalf("expected truncated snapshot (<40 layers) + 1 ErrLimitExceeded, got batches=%d layers=%d errs=%d",
+			snapCount, snapLayers, errCount)
 	}
 }

@@ -133,7 +133,7 @@ class GraffitiDiagnosticsTest {
     }
 
     @Test
-    void detectsWorldSyncDisabledKinds() {
+    void detectsWorldSyncDisabledKinds() throws Exception {
         GraffitiConfig cfg = defaultConfig();
         assertEquals(GraffitiDiagnostics.DiagnosisCode.SYNC_DISABLED_SINGLEPLAYER,
                 GraffitiDiagnostics.analyze(withState(WorldContextManager.SyncDisabledKind.SINGLEPLAYER,
@@ -151,6 +151,19 @@ class GraffitiDiagnosticsTest {
                 GraffitiDiagnostics.analyze(withState(WorldContextManager.SyncDisabledKind.NO_ROOM_CODE,
                         GraffitiWsClient.ConnectionState.DISCONNECTED, GraffitiWsClient.FailureKind.NONE,
                         null, 0, "", true, true, false, false, false, 0), cfg, "G").code());
+
+        Path legacyPath = tempDir.resolve("legacy-diag.json");
+        Files.writeString(legacyPath, "{\"configVersion\":2,\"serverCodes\":{\"play.example.org\":\"K7M4P2\"}}");
+        GraffitiConfig legacyCfg = GraffitiConfig.loadOrCreate(legacyPath);
+        GraffitiDiagnostics.DiagnosisReport legacyReport = GraffitiDiagnostics.analyze(
+                withState(WorldContextManager.SyncDisabledKind.NO_ROOM_CODE,
+                        GraffitiWsClient.ConnectionState.DISCONNECTED, GraffitiWsClient.FailureKind.NONE,
+                        null, 0, "", true, true, false, false, false, 0),
+                legacyCfg, "G");
+        assertEquals(GraffitiDiagnostics.DiagnosisCode.NO_ROOM_CODE, legacyReport.code());
+        assertTrue(containsKey(legacyReport.summaryLine(), "graffiti.cmd.why.reason.legacy_code_removed"));
+        assertTrue(containsKey(legacyReport.hintLine(), "graffiti.cmd.why.hint.legacy_code_removed"));
+
         assertEquals(GraffitiDiagnostics.DiagnosisCode.SYNC_DISABLED_NO_SERVER,
                 GraffitiDiagnostics.analyze(withState(WorldContextManager.SyncDisabledKind.DISCONNECTED,
                         GraffitiWsClient.ConnectionState.DISCONNECTED, GraffitiWsClient.FailureKind.NONE,

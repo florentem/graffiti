@@ -27,15 +27,36 @@ func DecodeFrame(data []byte) (Frame, error) {
 	}, nil
 }
 
-// EncodeFrame кодирует фрейм с заголовком и телом сообщения.
+// EncodeFrame кодирует фрейм с текущей (максимальной) версией заголовка и телом сообщения.
 func EncodeFrame(msgType uint8, reqID uint32, payload []byte) []byte {
+	return EncodeFrameVersion(ProtocolVersion, msgType, reqID, payload)
+}
+
+// EncodeFrameVersion кодирует фрейм с явно заданной согласованной версией протокола.
+func EncodeFrameVersion(version uint16, msgType uint8, reqID uint32, payload []byte) []byte {
+	if version == 0 {
+		version = ProtocolVersion
+	}
 	buf := make([]byte, HeaderSize+len(payload))
-	binary.BigEndian.PutUint16(buf[0:2], ProtocolVersion)
+	binary.BigEndian.PutUint16(buf[0:2], version)
 	buf[2] = msgType
 	buf[3] = 0
 	binary.BigEndian.PutUint32(buf[4:8], reqID)
 	copy(buf[HeaderSize:], payload)
 	return buf
+}
+
+// WithVersion возвращает копию (или обновлённый фрейм) с версией заголовка, установленной в version.
+func WithVersion(version uint16, raw []byte) []byte {
+	if version == 0 || len(raw) < HeaderSize {
+		return raw
+	}
+	if binary.BigEndian.Uint16(raw[0:2]) == version {
+		return raw
+	}
+	cp := append([]byte(nil), raw...)
+	binary.BigEndian.PutUint16(cp[0:2], version)
+	return cp
 }
 
 type reader struct {
@@ -148,8 +169,16 @@ func (wr *writer) writeBytes32(b []byte) {
 	wr.buf.Write(b)
 }
 
-// DecodeE2EInit декодирует MsgE2EInit.
+// DecodeE2EInit декодирует MsgE2EInit (поддерживает legacy v5 и согласование min/max для v6+).
 func DecodeE2EInit(payload []byte) (E2EInitMsg, error) {
+	return DecodeE2EInitWithVersion(ProtocolVersion, payload)
+}
+
+// DecodeE2EInitWithVersion разбирает MsgE2EInit с учётом версии внешнего заголовка.
+func DecodeE2EInitWithVersion(frameVersion uint16, payload []byte) (E2EInitMsg, error) {
+	if frameVersion < ProtocolMinVersion {
+		return E2EInitMsg{}, fmt.Errorf("unsupported protocol version: %d (min %d)", frameVersion, ProtocolMinVersion)
+	}
 	rd := newReader(payload)
 	ecdhB, err := rd.readBytesN(32)
 	if err != nil {
@@ -163,32 +192,98 @@ func DecodeE2EInit(payload []byte) (E2EInitMsg, error) {
 	if err != nil {
 		return E2EInitMsg{}, err
 	}
-	if rd.remaining() != 0 {
-		return E2EInitMsg{}, errors.New("trailing bytes in E2EInit")
-	}
 	var msg E2EInitMsg
 	copy(msg.ClientEcdhPub[:], ecdhB)
 	copy(msg.ClientRandom[:], rndB)
 	msg.RoomCode = code
+
+	if frameVersion == 5 {
+		if rd.remaining() != 0 {
+			return E2EInitMsg{}, errors.New("trailing bytes in v5 E2EInit")
+		}
+		msg.MinVersion = 5
+		msg.MaxVersion = 5
+		return msg, nil
+	}
+
+	minVer, err := rd.readU16()
+	if err != nil {
+		return E2EInitMsg{}, errors.New("missing min_version in E2EInit")
+	}
+	maxVer, err := rd.readU16()
+	if err != nil {
+		return E2EInitMsg{}, errors.New("missing max_version in E2EInit")
+	}
+	if frameVersion <= ProtocolVersion && rd.remaining() != 0 {
+		return E2EInitMsg{}, errors.New("trailing bytes in E2EInit")
+	}
+	if minVer == 0 || maxVer < minVer {
+		return E2EInitMsg{}, fmt.Errorf("invalid protocol range [%d..%d]", minVer, maxVer)
+	}
+	msg.MinVersion = minVer
+	msg.MaxVersion = maxVer
 	return msg, nil
 }
 
-// EncodeE2EResponse кодирует MsgE2EResponse.
+// EncodeE2EInit кодирует MsgE2EInit с явным диапазоном поддерживаемых версий клиента.
+func EncodeE2EInit(reqID uint32, msg E2EInitMsg) []byte {
+	minVer := msg.MinVersion
+	maxVer := msg.MaxVersion
+	if minVer == 0 {
+		minVer = ProtocolMinVersion
+	}
+	if maxVer == 0 {
+		maxVer = ProtocolVersion
+	}
+	var wr writer
+	wr.buf.Write(msg.ClientEcdhPub[:])
+	wr.buf.Write(msg.ClientRandom[:])
+	wr.writeString(msg.RoomCode)
+	if maxVer >= 6 {
+		wr.writeU16(minVer)
+		wr.writeU16(maxVer)
+	}
+	return EncodeFrameVersion(maxVer, MsgE2EInit, reqID, wr.buf.Bytes())
+}
+
+// EncodeE2EResponse кодирует MsgE2EResponse с учётом согласованной версии протокола.
 func EncodeE2EResponse(reqID uint32, msg E2EResponseMsg) []byte {
+	sel := msg.SelectedVersion
+	if sel == 0 {
+		sel = ProtocolVersion
+	}
+	minVer := msg.ServerMinVersion
+	if minVer == 0 {
+		minVer = ProtocolMinVersion
+	}
+	maxVer := msg.ServerMaxVersion
+	if maxVer == 0 {
+		maxVer = ProtocolVersion
+	}
 	var wr writer
 	wr.buf.Write(msg.NodePubKey[:])
 	wr.buf.Write(msg.ServerEcdhPub[:])
 	wr.buf.Write(msg.ServerRandom[:])
 	wr.buf.Write(msg.Signature[:])
-	return EncodeFrame(MsgE2EResponse, reqID, wr.buf.Bytes())
+	if sel >= 6 {
+		wr.writeU16(sel)
+		wr.writeU16(minVer)
+		wr.writeU16(maxVer)
+	}
+	return EncodeFrameVersion(sel, MsgE2EResponse, reqID, wr.buf.Bytes())
 }
 
 // EncodeEncrypted кодирует MsgEncrypted (8-байтный seq + шифротекст).
 func EncodeEncrypted(reqID uint32, seq uint64, ciphertext []byte) []byte {
+	return EncodeEncryptedVersion(ProtocolVersion, reqID, seq, ciphertext)
+}
+
+// EncodeEncryptedVersion кодирует MsgEncrypted с согласованной версией протокола в заголовке.
+func EncodeEncryptedVersion(version uint16, reqID uint32, seq uint64, ciphertext []byte) []byte {
 	var wr writer
 	wr.writeU64(seq)
 	wr.buf.Write(ciphertext)
-	return EncodeFrame(MsgEncrypted, reqID, wr.buf.Bytes())
+	return EncodeFrameVersion(version, MsgEncrypted, reqID, wr.buf.Bytes())
 }
 
 // DecodeEncrypted декодирует MsgEncrypted.
@@ -207,24 +302,64 @@ func DecodeEncrypted(payload []byte) (EncryptedMsg, error) {
 
 // DecodeHello декодирует MsgHello.
 func DecodeHello(payload []byte) (HelloMsg, error) {
+	return DecodeHelloWithVersion(ProtocolVersion, payload)
+}
+
+// DecodeHelloWithVersion разбирает MsgHello с учётом согласованной версии протокола.
+func DecodeHelloWithVersion(frameVersion uint16, payload []byte) (HelloMsg, error) {
 	rd := newReader(payload)
 	ver, err := rd.readString(128)
 	if err != nil {
 		return HelloMsg{}, err
 	}
+	msg := HelloMsg{ClientModVersion: ver}
+	if frameVersion >= 6 {
+		if rd.remaining() == 4 {
+			msg.MinVersion, err = rd.readU16()
+			if err != nil {
+				return HelloMsg{}, err
+			}
+			msg.MaxVersion, err = rd.readU16()
+			if err != nil {
+				return HelloMsg{}, err
+			}
+		} else {
+			return HelloMsg{}, errors.New("missing protocol min/max range in Hello")
+		}
+	}
 	if rd.remaining() != 0 {
 		return HelloMsg{}, errors.New("trailing bytes in Hello")
 	}
-	return HelloMsg{ClientModVersion: ver}, nil
+	return msg, nil
 }
 
 // EncodeAuthChallenge кодирует MsgAuthChallenge.
 func EncodeAuthChallenge(reqID uint32, msg AuthChallengeMsg) []byte {
+	return EncodeAuthChallengeVersion(ProtocolVersion, reqID, msg)
+}
+
+// EncodeAuthChallengeVersion кодирует MsgAuthChallenge с учётом согласованной версии протокола.
+func EncodeAuthChallengeVersion(version uint16, reqID uint32, msg AuthChallengeMsg) []byte {
+	if version == 0 {
+		version = ProtocolVersion
+	}
 	var wr writer
 	wr.writeString(msg.ServerID)
 	wr.writeI64(msg.ChallengeExpiresAt)
 	wr.writeString(msg.NodeName)
-	return EncodeFrame(MsgAuthChallenge, reqID, wr.buf.Bytes())
+	if version >= 6 {
+		minVer := msg.ServerMinVersion
+		if minVer == 0 {
+			minVer = ProtocolMinVersion
+		}
+		maxVer := msg.ServerMaxVersion
+		if maxVer == 0 {
+			maxVer = ProtocolVersion
+		}
+		wr.writeU16(minVer)
+		wr.writeU16(maxVer)
+	}
+	return EncodeFrameVersion(version, MsgAuthChallenge, reqID, wr.buf.Bytes())
 }
 
 // DecodeAuth декодирует MsgAuth.

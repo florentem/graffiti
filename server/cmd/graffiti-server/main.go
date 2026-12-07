@@ -297,6 +297,31 @@ func runNodeOrStandaloneMode(
 
 	exec := console.NewExecutor(whitelist, admins, mirrorsStore, store, mojangClient, hub, stop)
 
+	if cfg.DeletedRetentionDays > 0 {
+		retentionMs := int64(cfg.DeletedRetentionDays) * 24 * 3600 * 1000
+		if n, pErr := store.PurgeExpiredDeletedDrawings(ctx, retentionMs); pErr != nil {
+			log.Warn("initial deleted drawing purge failed", "err", pErr)
+		} else if n > 0 {
+			log.Info("purged expired deleted drawings on startup", "count", n)
+		}
+		go func() {
+			ticker := time.NewTicker(10 * time.Minute)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if n, pErr := store.PurgeExpiredDeletedDrawings(ctx, retentionMs); pErr != nil {
+						log.Warn("periodic deleted drawing purge failed", "err", pErr)
+					} else if n > 0 {
+						log.Info("purged expired deleted drawings", "count", n)
+					}
+				}
+			}
+		}()
+	}
+
 	if cfg.Mode == config.ModeNode {
 		nc := relay.NewNodeClient(
 			cfg,

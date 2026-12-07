@@ -17,12 +17,13 @@ const (
 )
 
 const (
-	TunnelKindOpen  uint8 = 1 // Relay -> Node: [clientTokenLen u16][clientToken utf8]
-	TunnelKindData  uint8 = 2 // Bidirectional: opaque binary frame (E2E)
-	TunnelKindClose uint8 = 3 // Bidirectional: [wsStatus u16][reason utf8]
-	TunnelKindPing  uint8 = 4 // Bidirectional: [timestamp i64]
-	TunnelKindPong  uint8 = 5 // Bidirectional: [timestamp i64]
-	TunnelKindMeta  uint8 = 6 // Relay -> Node: [maxClients i32][nodeName utf8]
+	TunnelKindOpen   uint8 = 1 // Relay -> Node: [clientTokenLen u16][clientToken utf8]
+	TunnelKindData   uint8 = 2 // Bidirectional: opaque binary frame (E2E)
+	TunnelKindClose  uint8 = 3 // Bidirectional: [wsStatus u16][reason utf8]
+	TunnelKindPing   uint8 = 4 // Bidirectional: [timestamp i64]
+	TunnelKindPong   uint8 = 5 // Bidirectional: [timestamp i64]
+	TunnelKindMeta   uint8 = 6 // Relay -> Node: [maxClients i32][nodeName utf8]
+	TunnelKindCredit uint8 = 7 // Relay -> Node: [credits u32] поток обратного давления (flow control)
 )
 
 // TunnelFrame представляет один мультиплексированный пакет внутри WSS-туннеля Релей <-> Узел.
@@ -116,6 +117,19 @@ func DecodeMetaUpdate(payload []byte) (maxClients int, nodeName string, err erro
 		return 0, "", errors.New("invalid meta update length")
 	}
 	return mc, string(payload[6:]), nil
+}
+
+func EncodeStreamCredit(streamID uint64, credits uint32) []byte {
+	var p [4]byte
+	binary.BigEndian.PutUint32(p[:], credits)
+	return EncodeTunnelFrame(streamID, TunnelKindCredit, p[:])
+}
+
+func DecodeStreamCredit(payload []byte) (uint32, error) {
+	if len(payload) != 4 {
+		return 0, errors.New("invalid stream credit payload length")
+	}
+	return binary.BigEndian.Uint32(payload), nil
 }
 
 // JSON HTTP-сообщения регистрации, статуса и рукопожатия туннеля.
