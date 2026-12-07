@@ -329,7 +329,23 @@ func (s *Store) QueryLayersInChunks(
 	dimensionID string,
 	minChunkX, maxChunkX, minChunkZ, maxChunkZ int32,
 ) ([]StoredLayer, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	layers, _, err := s.QueryLayersInChunksLimited(
+		ctx, serverID, backendID, dimensionID, minChunkX, maxChunkX, minChunkZ, maxChunkZ, 0,
+	)
+	return layers, err
+}
+
+// QueryLayersInChunksLimited читает активные слои из SQLite, прерывая выборку сразу при превышении maxBytes,
+// чтобы не загружать в RAM десятки мегабайт при крупной зоне.
+func (s *Store) QueryLayersInChunksLimited(
+	ctx context.Context,
+	serverID int64,
+	backendID int64,
+	dimensionID string,
+	minChunkX, maxChunkX, minChunkZ, maxChunkZ int32,
+	maxBytes int64,
+) ([]StoredLayer, bool, error) {
+	rows, err := s.readDB().QueryContext(ctx, `
 		SELECT
 			l.drawing_id, d.seq, d.author_uuid, d.author_name, d.created_at,
 			l.block_x, l.block_y, l.block_z, l.surface_id, l.face, l.quad_verts,
@@ -345,15 +361,18 @@ func (s *Store) QueryLayersInChunks(
 		ORDER BY d.seq ASC, l.block_x ASC, l.block_y ASC, l.block_z ASC, l.surface_id ASC
 	`, serverID, backendID, dimensionID, minChunkX, maxChunkX, minChunkZ, maxChunkZ)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer func() { _ = rows.Close() }()
-	return scanStoredLayers(rows)
+	return scanStoredLayers(rows, maxBytes)
 }
 
-// scanStoredLayers читает строки слоёв в колонках QueryLayersInChunks.
-func scanStoredLayers(rows *sql.Rows) ([]StoredLayer, error) {
+// scanStoredLayers читает строки слоёв в колонках QueryLayersInChunks и останавливается при достижении maxBytes.
+func scanStoredLayers(rows *sql.Rows, maxBytes int64) ([]StoredLayer, bool, error) {
+	const wireOverheadEstimate = 112
 	var out []StoredLayer
+	var totalBytes int64
+	truncated := false
 	for rows.Next() {
 		var item StoredLayer
 		var surfInt, faceInt, fmtInt, wInt, hInt int
@@ -363,7 +382,7 @@ func scanStoredLayers(rows *sql.Rows) ([]StoredLayer, error) {
 			&item.BlockX, &item.BlockY, &item.BlockZ, &surfInt, &faceInt, &qvBytes,
 			&item.ChunkX, &item.ChunkZ, &fmtInt, &wInt, &hInt, &item.Texels, &item.BlockHash,
 		); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		item.SurfaceID = uint16(surfInt)
 		item.Face = uint8(faceInt)
@@ -375,9 +394,15 @@ func scanStoredLayers(rows *sql.Rows) ([]StoredLayer, error) {
 		item.TexelFormat = uint8(fmtInt)
 		item.Width = uint16(wInt)
 		item.Height = uint16(hInt)
+		est := int64(wireOverheadEstimate + len(item.AuthorName) + len(item.Texels))
+		if maxBytes > 0 && totalBytes+est > maxBytes {
+			truncated = true
+			break
+		}
+		totalBytes += est
 		out = append(out, item)
 	}
-	return out, rows.Err()
+	return out, truncated, rows.Err()
 }
 
 // DeleteDrawingResult содержит метаданные мягко удалённого рисунка.
@@ -626,7 +651,7 @@ func checkPlayerQuotaTx(
 		SELECT
 			COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN opaque_texels ELSE 0 END), 0),
-			COALESCE(SUM(stored_bytes), 0)
+			COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN stored_bytes ELSE 0 END), 0)
 		FROM drawings
 		WHERE author_uuid = ? AND id <> ?
 	`, authorUUID, excludeDrawingID).Scan(&playerDrawings, &playerTexels, &playerBytes); err != nil {
@@ -768,6 +793,8 @@ func validateDrawingLayers(layers []LayerInput, maxLayers, maxTexels, minRes, ma
 	seenSurfaces := make(map[surfaceKey]struct{}, len(layers))
 	norm := make([]LayerInput, len(layers))
 	totalOpaque := 0
+	var totalArea int64
+	maxArea := max(int64(maxTexels)*16, 262144)
 	var totalBytes int64
 	for i, layer := range layers {
 		sk := surfaceKey{x: layer.BlockX, y: layer.BlockY, z: layer.BlockZ, surfaceID: layer.SurfaceID}
@@ -780,6 +807,10 @@ func validateDrawingLayers(layers []LayerInput, maxLayers, maxTexels, minRes, ma
 		opaque, recompressed, err := validateAndRecompressTexels(layer, minRes, maxRes, maxLayerTexelBytes)
 		if err != nil {
 			return 0, 0, nil, err
+		}
+		totalArea += int64(layer.Width) * int64(layer.Height)
+		if totalArea > maxArea {
+			return 0, 0, nil, fmt.Errorf("%w: total decoded canvas area %d > limit %d", ErrInvalidLayerData, totalArea, maxArea)
 		}
 		totalOpaque += opaque
 		if totalOpaque > maxTexels {
@@ -1083,7 +1114,7 @@ func (s *Store) RestoreDrawing(ctx context.Context, p RestoreDrawingParams) (Res
 	if err != nil {
 		return RestoreDrawingResult{}, err
 	}
-	r.StoredLayers, err = scanStoredLayers(layerRows)
+	r.StoredLayers, _, err = scanStoredLayers(layerRows, 0)
 	_ = layerRows.Close()
 	if err != nil {
 		return RestoreDrawingResult{}, err

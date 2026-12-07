@@ -129,3 +129,70 @@ func TestRconServerSecurityAndPerIPCooldown(t *testing.T) {
 		}
 	}
 }
+
+func TestRconPerIPConnCap(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	exec := NewExecutor(nil, nil, nil, nil, nil, nil, cancel)
+	rconSrv, err := StartRconServer(ctx, "127.0.0.1:0", "strong-password-2", false, exec, logging.NewLogger("error"))
+	if err != nil {
+		t.Fatalf("StartRconServer: %v", err)
+	}
+	defer rconSrv.Close()
+
+	c1, err := net.DialTimeout("tcp", rconSrv.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial 1: %v", err)
+	}
+	defer c1.Close()
+	c2, err := net.DialTimeout("tcp", rconSrv.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial 2: %v", err)
+	}
+	defer c2.Close()
+
+	// Authenticate c1 and c2 so both stay open cleanly without hitting pre-auth timeout.
+	for idx, c := range []net.Conn{c1, c2} {
+		_ = writeRconPacket(c, int32(idx+1), rconPacketAuth, "strong-password-2")
+		if id, pType, _, rErr := readRconPacket(c); rErr != nil || id != int32(idx+1) || pType != rconPacketAuthResponse {
+			t.Fatalf("auth conn %d: id=%d type=%d err=%v", idx+1, id, pType, rErr)
+		}
+	}
+
+	// 3rd simultaneous connection from the same loopback IP exceeds rconMaxConnsPerIP=2 and is dropped.
+	c3, err := net.DialTimeout("tcp", rconSrv.Addr(), 2*time.Second)
+	if err == nil {
+		defer c3.Close()
+		_ = c3.SetDeadline(time.Now().Add(2 * time.Second))
+		_ = writeRconPacket(c3, 3, rconPacketAuth, "strong-password-2")
+		if _, _, _, rErr := readRconPacket(c3); rErr == nil {
+			t.Fatal("expected 3rd simultaneous connection from same IP to be rejected")
+		}
+	}
+
+	// Closing c1 releases the per-IP slot so a replacement connection can authenticate.
+	_ = c1.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	var replacementOK bool
+	for time.Now().Before(deadline) {
+		c4, dErr := net.DialTimeout("tcp", rconSrv.Addr(), 500*time.Millisecond)
+		if dErr != nil {
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		_ = c4.SetDeadline(time.Now().Add(time.Second))
+		if wErr := writeRconPacket(c4, 4, rconPacketAuth, "strong-password-2"); wErr == nil {
+			if id, pType, _, rErr := readRconPacket(c4); rErr == nil && id == 4 && pType == rconPacketAuthResponse {
+				replacementOK = true
+				_ = c4.Close()
+				break
+			}
+		}
+		_ = c4.Close()
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !replacementOK {
+		t.Fatal("expected per-IP RCON slot to be released after closing c1")
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -48,7 +49,25 @@ func TestRelaySecurityNonceReplaySignatureTamperAndRateLimits(t *testing.T) {
 	id, _ := e2e.GenerateEphemeralIdentity()
 	reg := testReg("Sec Node")
 
-	// Tampered signature must fail 401.
+	// Forged nonce must fail 401 without polluting spent store.
+	forgedBody, _ := json.Marshal(relay.ApplyRequest{
+		RelayTarget:     target,
+		NodeID:          id.NodeID,
+		PublicKeyBase64: id.PubKeyBase64(),
+		Nonce:           "Zm9yZ2VkLW5vbmNlLXZhbHVlLXRoYXQtaXMtaW52YWxpZDEyMw",
+		Registration:    reg,
+		SignatureBase64: base64.StdEncoding.EncodeToString(make([]byte, 64)),
+	})
+	respForged, err := http.Post(httpSrv.URL+"/relay/v1/apply", "application/json", bytes.NewReader(forgedBody))
+	if err != nil {
+		t.Fatalf("POST apply forged nonce: %v", err)
+	}
+	_ = respForged.Body.Close()
+	if respForged.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on forged challenge nonce, got %d", respForged.StatusCode)
+	}
+
+	// Tampered Ed25519 signature fails 401 WITHOUT burning the unauthenticated caller's stateless HMAC nonce!
 	badBody, _ := json.Marshal(relay.ApplyRequest{
 		RelayTarget:     target,
 		NodeID:          id.NodeID,
@@ -66,7 +85,7 @@ func TestRelaySecurityNonceReplaySignatureTamperAndRateLimits(t *testing.T) {
 		t.Fatalf("expected 401 on invalid Ed25519 signature, got %d", respBadSig.StatusCode)
 	}
 
-	// Single-use nonce was consumed on previous invalid attempt -> reusing the same nonce must fail 401 even with valid signature!
+	// Valid signed apply succeeds once (200 OK), then replaying that exact signed request fails 401!
 	goodSig := base64.StdEncoding.EncodeToString(id.Sign(relay.SignApplyPayload(target, ch.Nonce, id.NodeID, reg.Hash())))
 	replayBody, _ := json.Marshal(relay.ApplyRequest{
 		RelayTarget:     target,
@@ -76,13 +95,57 @@ func TestRelaySecurityNonceReplaySignatureTamperAndRateLimits(t *testing.T) {
 		Registration:    reg,
 		SignatureBase64: goodSig,
 	})
+	respFirst, err := http.Post(httpSrv.URL+"/relay/v1/apply", "application/json", bytes.NewReader(replayBody))
+	if err != nil {
+		t.Fatalf("POST apply valid sig: %v", err)
+	}
+	_ = respFirst.Body.Close()
+	if respFirst.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on first valid signed apply, got %d", respFirst.StatusCode)
+	}
 	respReplay, err := http.Post(httpSrv.URL+"/relay/v1/apply", "application/json", bytes.NewReader(replayBody))
 	if err != nil {
 		t.Fatalf("POST apply replay nonce: %v", err)
 	}
 	_ = respReplay.Body.Close()
 	if respReplay.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 on replayed nonce, got %d", respReplay.StatusCode)
+		t.Fatalf("expected 401 on replayed signed nonce, got %d", respReplay.StatusCode)
+	}
+
+	// Flooding thousands of stateless challenge requests from distinct IPs must never evict a valid older challenge.
+	reqFirst, _ := http.NewRequest(http.MethodGet, httpSrv.URL+"/relay/v1/challenge", nil)
+	reqFirst.Header.Set("X-Forwarded-For", "198.51.100.250")
+	earlyResp, err := http.DefaultClient.Do(reqFirst)
+	if err != nil || earlyResp.StatusCode != http.StatusOK {
+		t.Fatalf("early GET challenge failed: %v %+v", err, earlyResp)
+	}
+	var earlyCh relay.ChallengeResponse
+	_ = json.NewDecoder(earlyResp.Body).Decode(&earlyCh)
+	_ = earlyResp.Body.Close()
+	for i := 0; i < 4500; i++ {
+		floodReq, _ := http.NewRequest(http.MethodGet, httpSrv.URL+"/relay/v1/challenge", nil)
+		floodReq.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.%d.%d", (i>>8)&0xff, i&0xff))
+		r, rErr := http.DefaultClient.Do(floodReq)
+		if rErr != nil {
+			t.Fatalf("flood challenge %d: %v", i, rErr)
+		}
+		_ = r.Body.Close()
+	}
+	idStatus, _ := e2e.GenerateEphemeralIdentity()
+	statusBody, _ := json.Marshal(relay.StatusRequest{
+		RelayTarget:     target,
+		NodeID:          idStatus.NodeID,
+		PublicKeyBase64: idStatus.PubKeyBase64(),
+		Nonce:           earlyCh.Nonce,
+		SignatureBase64: base64.StdEncoding.EncodeToString(idStatus.Sign(relay.SignStatusPayload(target, earlyCh.Nonce, idStatus.NodeID))),
+	})
+	statusResp, err := http.Post(httpSrv.URL+"/relay/v1/status", "application/json", bytes.NewReader(statusBody))
+	if err != nil {
+		t.Fatalf("POST status after challenge flood: %v", err)
+	}
+	_ = statusResp.Body.Close()
+	if statusResp.StatusCode == http.StatusUnauthorized {
+		t.Fatal("stateless HMAC challenge was evicted by challenge flood")
 	}
 
 	// 2. Spoofed node_id not matching public_key must fail 400.
@@ -104,11 +167,27 @@ func TestRelaySecurityNonceReplaySignatureTamperAndRateLimits(t *testing.T) {
 		t.Fatalf("expected 400 on node_id spoof, got %d", respSpoof.StatusCode)
 	}
 
+	fetchChal := func(ip string) relay.ChallengeResponse {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, httpSrv.URL+"/relay/v1/challenge", nil)
+		req.Header.Set("X-Forwarded-For", ip)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET challenge (%s): %v", ip, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET challenge (%s) returned status %d", ip, resp.StatusCode)
+		}
+		var out relay.ChallengeResponse
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode challenge (%s): %v", ip, err)
+		}
+		return out
+	}
+
 	// 2b. Cross-relay forwarded signature (wrong relay_target) must fail 401.
-	chalRespCross, _ := http.Get(httpSrv.URL + "/relay/v1/challenge")
-	var chCross relay.ChallengeResponse
-	_ = json.NewDecoder(chalRespCross.Body).Decode(&chCross)
-	_ = chalRespCross.Body.Close()
+	chCross := fetchChal("198.51.100.41")
 	crossBody, _ := json.Marshal(relay.ApplyRequest{
 		RelayTarget:     "evil.relay.example:8443",
 		NodeID:          id.NodeID,
@@ -117,17 +196,17 @@ func TestRelaySecurityNonceReplaySignatureTamperAndRateLimits(t *testing.T) {
 		Registration:    reg,
 		SignatureBase64: base64.StdEncoding.EncodeToString(id.Sign(relay.SignApplyPayload("evil.relay.example:8443", chCross.Nonce, id.NodeID, reg.Hash()))),
 	})
-	respCross, _ := http.Post(httpSrv.URL+"/relay/v1/apply", "application/json", bytes.NewReader(crossBody))
+	reqCross, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/relay/v1/apply", bytes.NewReader(crossBody))
+	reqCross.Header.Set("Content-Type", "application/json")
+	reqCross.Header.Set("X-Forwarded-For", "198.51.100.41")
+	respCross, _ := http.DefaultClient.Do(reqCross)
 	_ = respCross.Body.Close()
 	if respCross.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on cross-relay relay_target mismatch, got %d", respCross.StatusCode)
 	}
 
 	// 3. Control, §-formatting, and Bidi characters in registration must be rejected cleanly.
-	chalResp3, _ := http.Get(httpSrv.URL + "/relay/v1/challenge")
-	var ch3 relay.ChallengeResponse
-	_ = json.NewDecoder(chalResp3.Body).Decode(&ch3)
-	_ = chalResp3.Body.Close()
+	ch3 := fetchChal("198.51.100.42")
 	ctrlReg := testReg("Bad\nName")
 	ctrlBody, _ := json.Marshal(relay.ApplyRequest{
 		RelayTarget:     target,
@@ -137,16 +216,16 @@ func TestRelaySecurityNonceReplaySignatureTamperAndRateLimits(t *testing.T) {
 		Registration:    ctrlReg,
 		SignatureBase64: base64.StdEncoding.EncodeToString(id.Sign(relay.SignApplyPayload(target, ch3.Nonce, id.NodeID, ctrlReg.Hash()))),
 	})
-	respCtrl, _ := http.Post(httpSrv.URL+"/relay/v1/apply", "application/json", bytes.NewReader(ctrlBody))
+	reqCtrl, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/relay/v1/apply", bytes.NewReader(ctrlBody))
+	reqCtrl.Header.Set("Content-Type", "application/json")
+	reqCtrl.Header.Set("X-Forwarded-For", "198.51.100.42")
+	respCtrl, _ := http.DefaultClient.Do(reqCtrl)
 	_ = respCtrl.Body.Close()
 	if respCtrl.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 on newline in node_name, got %d", respCtrl.StatusCode)
 	}
 
-	chalRespBidi, _ := http.Get(httpSrv.URL + "/relay/v1/challenge")
-	var chBidi relay.ChallengeResponse
-	_ = json.NewDecoder(chalRespBidi.Body).Decode(&chBidi)
-	_ = chalRespBidi.Body.Close()
+	chBidi := fetchChal("198.51.100.44")
 	bidiReg := testReg("§cFake\u202EName")
 	bidiBody, _ := json.Marshal(relay.ApplyRequest{
 		RelayTarget:     target,
@@ -818,7 +897,7 @@ func TestRelayUpdatePushSplitUnderFullHubTunnel(t *testing.T) {
 		}))
 		_, rawResp, _ := c.Read(ctx)
 		rf, _ := protocol.DecodeFrame(rawResp)
-		sess, cErr := ci.Complete(rf.Payload[0:32], rf.Payload[32:64], rf.Payload[64:80], rf.Payload[80:144])
+		sess, cErr := ci.Complete(rf.Payload[0:32], rf.Payload[32:64], rf.Payload[64:80], rf.Payload[80:144], rf.Version)
 		if cErr != nil {
 			t.Fatalf("ci.Complete: %v", cErr)
 		}
@@ -1058,4 +1137,73 @@ func TestRelayPerNodePerIPLimitPreventsSlotExhaustion(t *testing.T) {
 		t.Fatalf("distinct IP2 blocked despite per-node IP limit: %v", err)
 	}
 	_ = c4.CloseNow()
+}
+
+func TestRelayPublicHostAuthoritativeValidation(t *testing.T) {
+	ctx := context.Background()
+	store, err := relay.OpenStore(ctx, t.TempDir()+"/relay.db")
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	cfg := config.Default()
+	cfg.Mode = config.ModeRelay
+	cfg.RelayPublicHost = "grfft.mooo.com:8443"
+	srv := relay.NewServer(&cfg, logging.NewLogger("error"), store)
+	httpSrv := httptest.NewServer(srv.Handler())
+	defer httpSrv.Close()
+
+	chalResp, err := http.Get(httpSrv.URL + "/relay/v1/challenge")
+	if err != nil || chalResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET challenge failed: err=%v resp=%+v", err, chalResp)
+	}
+	var ch relay.ChallengeResponse
+	_ = json.NewDecoder(chalResp.Body).Decode(&ch)
+	_ = chalResp.Body.Close()
+
+	id, _ := e2e.GenerateEphemeralIdentity()
+	reg := testReg("PublicHost Node")
+
+	// Spoofed HTTP Host header ("evil.example:8443") MUST NOT bypass configured RelayPublicHost!
+	evilBody, _ := json.Marshal(relay.ApplyRequest{
+		RelayTarget:     "evil.example:8443",
+		NodeID:          id.NodeID,
+		PublicKeyBase64: id.PubKeyBase64(),
+		Nonce:           ch.Nonce,
+		Registration:    reg,
+		SignatureBase64: base64.StdEncoding.EncodeToString(id.Sign(relay.SignApplyPayload("evil.example:8443", ch.Nonce, id.NodeID, reg.Hash()))),
+	})
+	evilReq, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/relay/v1/apply", bytes.NewReader(evilBody))
+	evilReq.Header.Set("Content-Type", "application/json")
+	evilReq.Host = "evil.example:8443"
+	evilResp, err := http.DefaultClient.Do(evilReq)
+	if err != nil {
+		t.Fatalf("POST spoofed Host apply: %v", err)
+	}
+	_ = evilResp.Body.Close()
+	if evilResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when RelayPublicHost is set and request signs spoofed Host header, got %d", evilResp.StatusCode)
+	}
+
+	// Signature bound to authoritative RelayPublicHost succeeds even when internal proxy rewrites r.Host!
+	goodBody, _ := json.Marshal(relay.ApplyRequest{
+		RelayTarget:     "grfft.mooo.com:8443",
+		NodeID:          id.NodeID,
+		PublicKeyBase64: id.PubKeyBase64(),
+		Nonce:           ch.Nonce,
+		Registration:    reg,
+		SignatureBase64: base64.StdEncoding.EncodeToString(id.Sign(relay.SignApplyPayload("grfft.mooo.com:8443", ch.Nonce, id.NodeID, reg.Hash()))),
+	})
+	goodReq, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/relay/v1/apply", bytes.NewReader(goodBody))
+	goodReq.Header.Set("Content-Type", "application/json")
+	goodReq.Host = "relay-internal:8080"
+	goodResp, err := http.DefaultClient.Do(goodReq)
+	if err != nil {
+		t.Fatalf("POST authoritative RelayPublicHost apply: %v", err)
+	}
+	_ = goodResp.Body.Close()
+	if goodResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 when signing configured RelayPublicHost despite rewritten internal Host header, got %d", goodResp.StatusCode)
+	}
 }

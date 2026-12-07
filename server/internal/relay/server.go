@@ -2,8 +2,11 @@ package relay
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,18 +32,23 @@ const (
 	roomReadTimeout           = 210 * time.Second
 	firstFrameReadTimeout     = 5 * time.Second
 	firstFrameMaxBytes        = 4096
-	clientSendQueueSize       = 96
-	maxStreamOutboundBytes    = 24 * 1024 * 1024
-	streamCreditBatch         = 8
-	tunnelCtrlQueueSize       = 256
+	clientSendQueueSize       = 48
+	maxStreamOutboundBytes    = 6 * 1024 * 1024
+	maxGlobalOutboundBytes    = 160 * 1024 * 1024
+	streamCreditBatch         = 4
+	tunnelCtrlQueueSize       = 1024
 	streamUploadQueueFrames   = 32
 	streamUploadQueueMaxBytes = 2 * 1024 * 1024
-	streamUploadFramesPerSec  = 90.0
-	streamUploadFrameBurst    = 90.0
+	streamUploadFramesPerSec  = 48.0
+	streamUploadFrameBurst    = 48.0
 	streamUploadBytesPerSec   = 4.0 * 1024 * 1024
 	streamUploadByteBurst     = 4.0 * 1024 * 1024
-	maxIssuedNonces           = 4096
+	maxUsedNonces             = 16384
 	challengeTTL              = 60 * time.Second
+	challengeRandomBytes      = 16
+	challengePayloadBytes     = 8 + challengeRandomBytes
+	challengeMACBytes         = 32
+	challengeTokenBytes       = challengePayloadBytes + challengeMACBytes
 )
 
 // OnlineTunnelStats содержит оперативную статистику подключённого узла.
@@ -52,69 +60,105 @@ type OnlineTunnelStats struct {
 	ConnectedAtMs int64
 }
 
-type nonceEntry struct {
-	expiresAt time.Time
-}
-
+// nonceStore issues stateless HMAC-authenticated challenges (avoiding server RAM exhaustion
+// on GET /challenge floods) and stores only verified consumed nonces until expiration.
 type nonceStore struct {
+	hmacKey [32]byte
 	mu      sync.Mutex
-	entries map[string]nonceEntry
+	used    map[string]time.Time
 }
 
 func newNonceStore() *nonceStore {
-	return &nonceStore{entries: make(map[string]nonceEntry)}
+	ns := &nonceStore{used: make(map[string]time.Time)}
+	_, _ = rand.Read(ns.hmacKey[:])
+	return ns
+}
+
+func (ns *nonceStore) computeMAC(payload []byte) []byte {
+	mac := hmac.New(sha256.New, ns.hmacKey[:])
+	_, _ = mac.Write(payload)
+	return mac.Sum(nil)
 }
 
 func (ns *nonceStore) issue() (string, int64, error) {
-	var raw [24]byte
-	if _, err := rand.Read(raw[:]); err != nil {
+	var raw [challengeTokenBytes]byte
+	exp := time.Now().Add(challengeTTL)
+	expMs := exp.UnixMilli()
+	binary.BigEndian.PutUint64(raw[:8], uint64(expMs))
+	if _, err := rand.Read(raw[8:challengePayloadBytes]); err != nil {
 		return "", 0, err
 	}
-	nonce := base64.RawURLEncoding.EncodeToString(raw[:])
-	exp := time.Now().Add(challengeTTL)
-
-	ns.mu.Lock()
-	defer ns.mu.Unlock()
-	if len(ns.entries) >= maxIssuedNonces {
-		now := time.Now()
-		for k, v := range ns.entries {
-			if now.After(v.expiresAt) {
-				delete(ns.entries, k)
-			}
-		}
-		// Если очередь всё равно переполнена, вытесняем самый старый по сроку ключ для ограничения RAM.
-		if len(ns.entries) >= maxIssuedNonces {
-			var oldestKey string
-			var oldestExp time.Time
-			for k, v := range ns.entries {
-				if oldestKey == "" || v.expiresAt.Before(oldestExp) {
-					oldestKey = k
-					oldestExp = v.expiresAt
-				}
-			}
-			if oldestKey != "" {
-				delete(ns.entries, oldestKey)
-			}
-		}
-	}
-	ns.entries[nonce] = nonceEntry{expiresAt: exp}
-	return nonce, exp.UnixMilli(), nil
+	copy(raw[challengePayloadBytes:], ns.computeMAC(raw[:challengePayloadBytes]))
+	return base64.RawURLEncoding.EncodeToString(raw[:]), expMs, nil
 }
 
-func (ns *nonceStore) consume(nonce string) bool {
+func (ns *nonceStore) parseAndVerify(nonce string, now time.Time) (string, time.Time, bool) {
 	trimmed := strings.TrimSpace(nonce)
 	if trimmed == "" {
-		return false
+		return "", time.Time{}, false
 	}
-	now := time.Now()
-	ns.mu.Lock()
-	defer ns.mu.Unlock()
-	entry, ok := ns.entries[trimmed]
+	raw, err := base64.RawURLEncoding.DecodeString(trimmed)
+	if err != nil || len(raw) != challengeTokenBytes {
+		return "", time.Time{}, false
+	}
+	if !hmac.Equal(raw[challengePayloadBytes:], ns.computeMAC(raw[:challengePayloadBytes])) {
+		return "", time.Time{}, false
+	}
+	expMs := int64(binary.BigEndian.Uint64(raw[:8]))
+	if expMs <= 0 {
+		return "", time.Time{}, false
+	}
+	exp := time.UnixMilli(expMs)
+	if now.After(exp) {
+		return "", time.Time{}, false
+	}
+	return trimmed, exp, true
+}
+
+func (ns *nonceStore) verifyStateless(nonce string) bool {
+	trimmed, _, ok := ns.parseAndVerify(nonce, time.Now())
 	if !ok {
 		return false
 	}
-	delete(ns.entries, trimmed)
-	return !now.After(entry.expiresAt)
+	ns.mu.Lock()
+	_, alreadyUsed := ns.used[trimmed]
+	ns.mu.Unlock()
+	return !alreadyUsed
+}
+
+func (ns *nonceStore) consumeVerified(nonce string) bool {
+	now := time.Now()
+	trimmed, exp, ok := ns.parseAndVerify(nonce, now)
+	if !ok {
+		return false
+	}
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	if _, alreadyUsed := ns.used[trimmed]; alreadyUsed {
+		return false
+	}
+	if len(ns.used) >= maxUsedNonces {
+		for k, v := range ns.used {
+			if now.After(v) {
+				delete(ns.used, k)
+			}
+		}
+		if len(ns.used) >= maxUsedNonces {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range ns.used {
+				if oldestKey == "" || v.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v
+				}
+			}
+			if oldestKey != "" {
+				delete(ns.used, oldestKey)
+			}
+		}
+	}
+	ns.used[trimmed] = exp
+	return true
 }
 
 type ipBucket struct {
@@ -234,8 +278,11 @@ type Server struct {
 
 	nonces           *nonceStore
 	httpRL           *ipRateLimiter
+	tunnelConnectRL  *ipRateLimiter
 	unknownCodeProbe *ipRateLimiter
 	roomConnectRL    *ipRateLimiter
+	rejectErrorRL    *ipRateLimiter
+	rejectSem        chan struct{}
 	trustedProxies   *e2e.TrustedProxies
 
 	mu            sync.RWMutex
@@ -244,7 +291,23 @@ type Server struct {
 	totalClients  int
 	ipClients     map[string]int
 
-	nextStreamID atomic.Uint64
+	totalOutBytes          atomic.Int64
+	nextStreamID           atomic.Uint64
+	lastUntrustedProxyWarn atomic.Int64
+}
+
+func (s *Server) resolveClientIP(r *http.Request) string {
+	if peer, untrusted := e2e.UntrustedProxyHeaderPeer(r, s.trustedProxies); untrusted && s.log != nil {
+		nowSec := time.Now().Unix()
+		prevSec := s.lastUntrustedProxyWarn.Load()
+		if nowSec-prevSec >= 60 && s.lastUntrustedProxyWarn.CompareAndSwap(prevSec, nowSec) {
+			s.log.Warn("ignoring forwarded IP headers from untrusted peer",
+				"peer", peer,
+				"hint", "add proxy CIDR to trusted_proxies if running behind a reverse proxy",
+			)
+		}
+	}
+	return e2e.ResolveRemoteAddr(r, s.trustedProxies)
 }
 
 // NewServer собирает HTTP/WS релей поверх relay.Store.
@@ -266,8 +329,11 @@ func NewServer(cfg *config.Config, log *slog.Logger, store *Store) *Server {
 		store:            store,
 		nonces:           newNonceStore(),
 		httpRL:           newIPRateLimiter(30, 10),
+		tunnelConnectRL:  newIPRateLimiter(30, 12),
 		unknownCodeProbe: newIPRateLimiter(20, 8),
 		roomConnectRL:    newIPRateLimiter(30, 12),
+		rejectErrorRL:    newIPRateLimiter(30, 10),
+		rejectSem:        make(chan struct{}, 32),
 		trustedProxies:   trusted,
 		tunnelsByNode:    make(map[string]*tunnelSession),
 		tunnelsByCode:    make(map[string]*tunnelSession),
@@ -283,7 +349,7 @@ func NewServer(cfg *config.Config, log *slog.Logger, store *Store) *Server {
 	mux.HandleFunc("/ws/room/{code}", s.handleRoomWebSocket)
 	mux.HandleFunc("/ws/room/", s.handleMissingRoomCode)
 	mux.HandleFunc("/ws", s.handleLegacyWebSocket)
-	mux.HandleFunc("/", s.handleLegacyWebSocket)
+	mux.HandleFunc("/", s.handleRootFallback)
 
 	s.httpServer = &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -381,7 +447,7 @@ func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	ip := e2e.ResolveRemoteAddr(r, s.trustedProxies)
+	ip := s.resolveClientIP(r)
 	if !s.httpRL.allow(ip) {
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return
@@ -402,7 +468,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	ip := e2e.ResolveRemoteAddr(r, s.trustedProxies)
+	ip := s.resolveClientIP(r)
 	if !s.httpRL.allow(ip) {
 		writeJSON(w, http.StatusTooManyRequests, NodeStatusResponse{Error: "rate limit exceeded"})
 		return
@@ -418,12 +484,12 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, NodeStatusResponse{Error: err.Error()})
 		return
 	}
-	relayTarget, err := verifyRelayTarget(req.RelayTarget, r)
+	relayTarget, err := s.verifyRelayTarget(req.RelayTarget, r)
 	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, NodeStatusResponse{Error: err.Error()})
 		return
 	}
-	if !s.nonces.consume(req.Nonce) {
+	if !s.nonces.verifyStateless(req.Nonce) {
 		writeJSON(w, http.StatusUnauthorized, NodeStatusResponse{Error: "invalid or expired challenge nonce"})
 		return
 	}
@@ -440,6 +506,10 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	msg := SignApplyPayload(relayTarget, req.Nonce, nodeID, validReg.Hash())
 	if !e2e.VerifySignature(pubKey, msg, sig) {
 		writeJSON(w, http.StatusUnauthorized, NodeStatusResponse{Error: "invalid Ed25519 signature"})
+		return
+	}
+	if !s.nonces.consumeVerified(req.Nonce) {
+		writeJSON(w, http.StatusUnauthorized, NodeStatusResponse{Error: "invalid or expired challenge nonce"})
 		return
 	}
 
@@ -506,7 +576,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	ip := e2e.ResolveRemoteAddr(r, s.trustedProxies)
+	ip := s.resolveClientIP(r)
 	if !s.httpRL.allow(ip) {
 		writeJSON(w, http.StatusTooManyRequests, NodeStatusResponse{Error: "rate limit exceeded"})
 		return
@@ -522,12 +592,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, NodeStatusResponse{Error: err.Error()})
 		return
 	}
-	relayTarget, err := verifyRelayTarget(req.RelayTarget, r)
+	relayTarget, err := s.verifyRelayTarget(req.RelayTarget, r)
 	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, NodeStatusResponse{Error: err.Error()})
 		return
 	}
-	if !s.nonces.consume(req.Nonce) {
+	if !s.nonces.verifyStateless(req.Nonce) {
 		writeJSON(w, http.StatusUnauthorized, NodeStatusResponse{Error: "invalid or expired challenge nonce"})
 		return
 	}
@@ -538,6 +608,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if !e2e.VerifySignature(pubKey, SignStatusPayload(relayTarget, req.Nonce, nodeID), sig) {
 		writeJSON(w, http.StatusUnauthorized, NodeStatusResponse{Error: "invalid Ed25519 signature"})
+		return
+	}
+	if !s.nonces.consumeVerified(req.Nonce) {
+		writeJSON(w, http.StatusUnauthorized, NodeStatusResponse{Error: "invalid or expired challenge nonce"})
 		return
 	}
 
@@ -558,8 +632,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
-	ip := e2e.ResolveRemoteAddr(r, s.trustedProxies)
-	if !s.httpRL.allow(ip) {
+	ip := s.resolveClientIP(r)
+	if !s.tunnelConnectRL.allow(ip) {
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
@@ -610,7 +684,7 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		s.writeTunnelErrorAndClose(ctx, conn, err.Error(), websocket.StatusPolicyViolation)
 		return
 	}
-	relayTarget, err := verifyRelayTarget(authMsg.RelayTarget, r)
+	relayTarget, err := s.verifyRelayTarget(authMsg.RelayTarget, r)
 	if err != nil {
 		s.writeTunnelErrorAndClose(ctx, conn, err.Error(), websocket.StatusPolicyViolation)
 		return
@@ -635,7 +709,9 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ts := newTunnelSession(s, conn, rec)
+	tsCtx, tsCancel := context.WithCancel(ctx)
+	ts := newTunnelSession(s, conn, rec, tsCancel)
+	defer tsCancel()
 	readyBytes, _ := json.Marshal(TunnelReadyMsg{
 		Type:       "ready",
 		Code:       rec.Code,
@@ -677,7 +753,7 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		s.log.Info("node tunnel disconnected", "node_id", rec.NodeID, "code", rec.Code)
 	}()
 
-	ts.run(ctx)
+	ts.run(tsCtx)
 }
 
 func (s *Server) writeTunnelErrorAndClose(ctx context.Context, conn *websocket.Conn, msg string, status websocket.StatusCode) {
@@ -688,20 +764,41 @@ func (s *Server) writeTunnelErrorAndClose(ctx context.Context, conn *websocket.C
 	_ = conn.Close(status, msg)
 }
 
+func isWebSocketUpgrade(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
+		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
+}
+
+func (s *Server) handleRootFallback(w http.ResponseWriter, r *http.Request) {
+	if !isWebSocketUpgrade(r) {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	s.handleLegacyWebSocket(w, r)
+}
+
 func (s *Server) handleLegacyWebSocket(w http.ResponseWriter, r *http.Request) {
+	if !isWebSocketUpgrade(r) {
+		http.Error(w, "websocket upgrade required", http.StatusUpgradeRequired)
+		return
+	}
 	s.rejectWithProtocolError(w, r, protocol.ErrBadProtocol,
 		"room code required (/ws/room/<CODE>); please update your Graffiti mod",
 		websocket.StatusPolicyViolation, "room code required")
 }
 
 func (s *Server) handleMissingRoomCode(w http.ResponseWriter, r *http.Request) {
+	if !isWebSocketUpgrade(r) {
+		http.Error(w, "missing room code", http.StatusBadRequest)
+		return
+	}
 	s.rejectWithProtocolError(w, r, protocol.ErrUnknownRoomCode,
 		"missing room code in path (/ws/room/<CODE>)",
 		websocket.StatusPolicyViolation, "missing room code")
 }
 
 func (s *Server) handleRoomWebSocket(w http.ResponseWriter, r *http.Request) {
-	realIP := e2e.ResolveRemoteAddr(r, s.trustedProxies)
+	realIP := s.resolveClientIP(r)
 	// Проверка бюджета промахов ДО поиска кода: после исчерпания 429 блокируется и перебор существующего кода.
 	if !s.unknownCodeProbe.hasBudget(realIP) {
 		http.Error(w, "too many invalid room code attempts", http.StatusTooManyRequests)
@@ -815,6 +912,18 @@ func (s *Server) rejectWithProtocolError(
 	wsCode websocket.StatusCode,
 	wsReason string,
 ) {
+	realIP := s.resolveClientIP(r)
+	if !s.rejectErrorRL.allow(realIP) {
+		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
+	select {
+	case s.rejectSem <- struct{}{}:
+		defer func() { <-s.rejectSem }()
+	default:
+		http.Error(w, "relay busy", http.StatusServiceUnavailable)
+		return
+	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		Subprotocols:       []string{"graffiti.v1"},
 		InsecureSkipVerify: true,
@@ -906,7 +1015,7 @@ type tunnelSession struct {
 	closed     bool
 }
 
-func newTunnelSession(srv *Server, conn *websocket.Conn, rec NodeRecord) *tunnelSession {
+func newTunnelSession(srv *Server, conn *websocket.Conn, rec NodeRecord, cancel context.CancelFunc) *tunnelSession {
 	return &tunnelSession{
 		server:        srv,
 		conn:          conn,
@@ -917,6 +1026,7 @@ func newTunnelSession(srv *Server, conn *websocket.Conn, rec NodeRecord) *tunnel
 		connectedAtMs: time.Now().UnixMilli(),
 		ctrlCh:        make(chan []byte, tunnelCtrlQueueSize),
 		dataWakeCh:    make(chan struct{}, 1),
+		cancel:        cancel,
 		rrInQueue:     make(map[uint64]struct{}),
 		streams:       make(map[uint64]*roomStream),
 		ipStreams:     make(map[string]int),
@@ -1020,6 +1130,22 @@ func (ts *tunnelSession) tryEnqueueOpenCtrl(frame []byte) bool {
 	}
 }
 
+func (ts *tunnelSession) enqueueStreamClose(ctx context.Context, frame []byte) bool {
+	if ts.tryEnqueueCtrlNonFatal(frame) {
+		return true
+	}
+	timer := time.NewTimer(100 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case ts.ctrlCh <- frame:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
+}
+
 func (ts *tunnelSession) tryEnqueueCtrlNonFatal(frame []byte) bool {
 	ts.mu.RLock()
 	closed := ts.closed
@@ -1109,11 +1235,7 @@ func (ts *tunnelSession) closeAllStreams(code websocket.StatusCode, reason strin
 	}
 }
 
-func (ts *tunnelSession) run(parentCtx context.Context) {
-	ctx, cancel := context.WithCancel(parentCtx)
-	ts.cancel = cancel
-	defer cancel()
-
+func (ts *tunnelSession) run(ctx context.Context) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -1126,7 +1248,7 @@ func (ts *tunnelSession) run(parentCtx context.Context) {
 	}()
 
 	ts.readLoop(ctx)
-	cancel()
+	ts.close(websocket.StatusGoingAway, "tunnel ended")
 	wg.Wait()
 }
 
@@ -1172,7 +1294,8 @@ func (ts *tunnelSession) pingLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			ts.enqueueCtrl(EncodeTunnelFrame(0, TunnelKindPing, nil))
+			// Коалесцирующий нефатальный ping: если ctrlCh перегружен, не рвём весь туннель.
+			ts.tryEnqueueCtrlNonFatal(EncodeTunnelFrame(0, TunnelKindPing, nil))
 		}
 	}
 }
@@ -1305,7 +1428,72 @@ func (rs *roomStream) setConn(conn *websocket.Conn) {
 	}
 }
 
+func (rs *roomStream) currentOutBytes() int {
+	rs.outMu.Lock()
+	n := rs.outBytes
+	rs.outMu.Unlock()
+	return n
+}
+
+func (rs *roomStream) releaseOutBytes(n int) {
+	if n <= 0 {
+		return
+	}
+	rs.outMu.Lock()
+	sub := n
+	if sub > rs.outBytes {
+		sub = rs.outBytes
+	}
+	rs.outBytes -= sub
+	rs.outMu.Unlock()
+	if sub > 0 && rs.server != nil {
+		rs.server.totalOutBytes.Add(-int64(sub))
+	}
+}
+
+func (rs *roomStream) releaseAllOutBytes() {
+	rs.outMu.Lock()
+	rem := rs.outBytes
+	rs.outBytes = 0
+	rs.outMu.Unlock()
+	if rem > 0 && rs.server != nil {
+		rs.server.totalOutBytes.Add(-int64(rem))
+	}
+}
+
+func (s *Server) dropHeaviestSlowStream() {
+	s.mu.RLock()
+	tunnels := make([]*tunnelSession, 0, len(s.tunnelsByNode))
+	for _, ts := range s.tunnelsByNode {
+		tunnels = append(tunnels, ts)
+	}
+	s.mu.RUnlock()
+
+	var heaviest *roomStream
+	heaviestBytes := 0
+	for _, ts := range tunnels {
+		ts.mu.RLock()
+		for _, rs := range ts.streams {
+			if n := rs.currentOutBytes(); n > heaviestBytes {
+				heaviestBytes = n
+				heaviest = rs
+			}
+		}
+		ts.mu.RUnlock()
+	}
+	if heaviest != nil {
+		heaviest.tunnel.tryEnqueueCtrlNonFatal(EncodeCloseStream(
+			heaviest.streamID, uint16(websocket.StatusPolicyViolation), "relay global memory cap: slow stream dropped",
+		))
+		heaviest.close(websocket.StatusPolicyViolation, "relay global memory cap")
+	}
+}
+
 func (rs *roomStream) enqueueData(payload []byte) {
+	if rs.server != nil && rs.server.totalOutBytes.Load()+int64(len(payload)) > maxGlobalOutboundBytes {
+		rs.server.dropHeaviestSlowStream()
+	}
+
 	rs.outMu.Lock()
 	if rs.nodeCredits <= 0 {
 		rs.outMu.Unlock()
@@ -1319,6 +1507,15 @@ func (rs *roomStream) enqueueData(payload []byte) {
 		rs.close(websocket.StatusPolicyViolation, "stream outbound byte limit exceeded")
 		return
 	}
+	if rs.server != nil {
+		if rs.server.totalOutBytes.Add(int64(len(payload))) > maxGlobalOutboundBytes {
+			rs.server.totalOutBytes.Add(-int64(len(payload)))
+			rs.outMu.Unlock()
+			rs.tunnel.tryEnqueueCtrlNonFatal(EncodeCloseStream(rs.streamID, uint16(websocket.StatusTryAgainLater), "relay global outbound buffer limit"))
+			rs.close(websocket.StatusTryAgainLater, "relay global outbound buffer limit")
+			return
+		}
+	}
 	rs.nodeCredits--
 	rs.outBytes += len(payload)
 	rs.outMu.Unlock()
@@ -1327,12 +1524,12 @@ func (rs *roomStream) enqueueData(payload []byte) {
 	select {
 	case rs.sendCh <- streamOutbound{data: cp}:
 	default:
+		rs.releaseOutBytes(len(cp))
 		rs.outMu.Lock()
-		rs.outBytes -= len(cp)
 		rs.nodeCredits++
 		rs.outMu.Unlock()
-		// Медленный клиент сбрасывается без блокировки всего туннеля и других игроков.
-		rs.tunnel.enqueueCtrl(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "slow client dropped"))
+		// Медленный клиент сбрасывается нефатально для остальных игроков в туннеле.
+		rs.tunnel.tryEnqueueCtrlNonFatal(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "slow client dropped"))
 		rs.close(websocket.StatusPolicyViolation, "slow client dropped")
 	}
 }
@@ -1353,6 +1550,7 @@ func (rs *roomStream) close(code websocket.StatusCode, reason string) {
 		conn := rs.conn
 		rs.mu.Unlock()
 		rs.clearUpload()
+		rs.releaseAllOutBytes()
 		if cancel != nil {
 			cancel()
 		}
@@ -1380,45 +1578,75 @@ func (rs *roomStream) pump(parentCtx context.Context) {
 	go func() {
 		defer wg.Done()
 		unacked := 0
+		failedCreditRetries := 0
+		var creditRetryTimer *time.Timer
+		var creditRetryCh <-chan time.Time
+		defer func() {
+			if creditRetryTimer != nil {
+				creditRetryTimer.Stop()
+			}
+		}()
+
+		flushCredits := func() bool {
+			if unacked <= 0 {
+				return true
+			}
+			granted := unacked
+			if rs.tunnel.tryEnqueueCtrlNonFatal(EncodeStreamCredit(rs.streamID, uint32(granted))) {
+				rs.outMu.Lock()
+				rs.nodeCredits += granted
+				if rs.nodeCredits > streamInitialCreditWindow*4 {
+					rs.nodeCredits = streamInitialCreditWindow * 4
+				}
+				rs.outMu.Unlock()
+				unacked = 0
+				failedCreditRetries = 0
+				if creditRetryTimer != nil {
+					creditRetryTimer.Stop()
+				}
+				creditRetryCh = nil
+				return true
+			}
+			failedCreditRetries++
+			if failedCreditRetries >= 200 {
+				rs.close(websocket.StatusPolicyViolation, "stream credit replenish timeout")
+				return false
+			}
+			if creditRetryTimer == nil {
+				creditRetryTimer = time.NewTimer(50 * time.Millisecond)
+			} else {
+				creditRetryTimer.Reset(50 * time.Millisecond)
+			}
+			creditRetryCh = creditRetryTimer.C
+			return false
+		}
+
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-creditRetryCh:
+				creditRetryCh = nil
+				if !flushCredits() && failedCreditRetries >= 200 {
+					return
+				}
 			case item := <-rs.sendCh:
 				if item.closeAfter {
 					rs.close(item.closeCode, item.reason)
 					return
 				}
-				rs.outMu.Lock()
-				rs.outBytes -= len(item.data)
-				if rs.outBytes < 0 {
-					rs.outBytes = 0
-				}
-				rs.outMu.Unlock()
+				rs.releaseOutBytes(len(item.data))
 				wCtx, wCancel := context.WithTimeout(ctx, defaultRelayWriteTimeout)
 				err := conn.Write(wCtx, websocket.MessageBinary, item.data)
 				wCancel()
 				if err != nil {
-					rs.tunnel.tryEnqueueCtrlNonFatal(EncodeCloseStream(rs.streamID, uint16(websocket.StatusGoingAway), "client write error"))
+					_ = rs.tunnel.enqueueStreamClose(ctx, EncodeCloseStream(rs.streamID, uint16(websocket.StatusGoingAway), "client write error"))
 					rs.close(websocket.StatusInternalError, "write error")
 					return
 				}
 				unacked++
 				if unacked >= streamCreditBatch || len(rs.sendCh) == 0 {
-					granted := unacked
-					rs.outMu.Lock()
-					rs.nodeCredits += granted
-					if rs.nodeCredits > streamInitialCreditWindow*4 {
-						rs.nodeCredits = streamInitialCreditWindow * 4
-					}
-					rs.outMu.Unlock()
-					if rs.tunnel.tryEnqueueCtrlNonFatal(EncodeStreamCredit(rs.streamID, uint32(granted))) {
-						unacked = 0
-					} else {
-						rs.outMu.Lock()
-						rs.nodeCredits -= granted
-						rs.outMu.Unlock()
-					}
+					flushCredits()
 				}
 			}
 		}
@@ -1441,7 +1669,7 @@ func (rs *roomStream) pump(parentCtx context.Context) {
 			break
 		}
 		if msgType != websocket.MessageBinary {
-			rs.tunnel.enqueueCtrl(EncodeCloseStream(rs.streamID, uint16(websocket.StatusUnsupportedData), "binary frames only"))
+			_ = rs.tunnel.enqueueStreamClose(ctx, EncodeCloseStream(rs.streamID, uint16(websocket.StatusUnsupportedData), "binary frames only"))
 			closeSent = true
 			rs.close(websocket.StatusUnsupportedData, "binary only")
 			break
@@ -1449,47 +1677,61 @@ func (rs *roomStream) pump(parentCtx context.Context) {
 		if firstFrame {
 			firstFrame = false
 			if len(data) > firstFrameMaxBytes {
-				rs.tunnel.enqueueCtrl(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "oversized initial handshake frame"))
+				_ = rs.tunnel.enqueueStreamClose(ctx, EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "oversized initial handshake frame"))
 				closeSent = true
 				rs.close(websocket.StatusPolicyViolation, "oversized initial handshake frame")
 				break
 			}
 		}
 		if !frameRL.allowN(1) || !byteRL.allowN(float64(len(data))) {
-			rs.tunnel.enqueueCtrl(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "client upload rate limit exceeded"))
+			_ = rs.tunnel.enqueueStreamClose(ctx, EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "client upload rate limit exceeded"))
 			closeSent = true
 			rs.close(websocket.StatusPolicyViolation, "upload rate limit exceeded")
 			break
 		}
 		if !rs.enqueueUpload(EncodeTunnelFrame(rs.streamID, TunnelKindData, data)) {
-			rs.tunnel.enqueueCtrl(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "client upload buffer overflow"))
+			_ = rs.tunnel.enqueueStreamClose(ctx, EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "client upload buffer overflow"))
 			closeSent = true
 			rs.close(websocket.StatusPolicyViolation, "upload buffer overflow")
 			break
 		}
 	}
 	if !closeSent {
-		rs.tunnel.enqueueCtrl(EncodeCloseStream(rs.streamID, uint16(websocket.StatusGoingAway), "client disconnected"))
+		_ = rs.tunnel.enqueueStreamClose(parentCtx, EncodeCloseStream(rs.streamID, uint16(websocket.StatusGoingAway), "client disconnected"))
 	}
 	cancel()
 	wg.Wait()
 }
 
-func verifyRelayTarget(reqTarget string, r *http.Request) (string, error) {
+func (s *Server) verifyRelayTarget(reqTarget string, r *http.Request) (string, error) {
 	trimmed := strings.ToLower(strings.TrimSpace(reqTarget))
 	if trimmed == "" {
 		return "", errors.New("missing relay_target in signed request")
 	}
-	host := strings.ToLower(strings.TrimSpace(r.Host))
-	if host == "" {
+	expected := ""
+	if s != nil && s.cfg != nil {
+		if pub := strings.TrimSpace(s.cfg.RelayPublicHost); pub != "" {
+			if strings.Contains(pub, "://") {
+				expected = RelayTargetFromURL(pub)
+			} else {
+				expected = strings.ToLower(strings.TrimSuffix(pub, "/"))
+			}
+		}
+	}
+	if expected == "" {
+		expected = strings.ToLower(strings.TrimSpace(r.Host))
+	}
+	if expected == "" {
 		return "", errors.New("missing Host header")
 	}
-	if trimmed == host ||
-		trimmed == CanonicalRelayHost(host, "wss") ||
-		trimmed == CanonicalRelayHost(host, "ws") {
+	if trimmed == expected ||
+		trimmed == CanonicalRelayHost(expected, "wss") ||
+		trimmed == CanonicalRelayHost(expected, "ws") ||
+		CanonicalRelayHost(trimmed, "wss") == expected ||
+		CanonicalRelayHost(trimmed, "ws") == expected {
 		return trimmed, nil
 	}
-	return "", fmt.Errorf("relay_target %q does not match relay host %q", trimmed, host)
+	return "", fmt.Errorf("relay_target %q does not match relay host %q", trimmed, expected)
 }
 
 func verifySignedRequest(pubB64, claimedNodeID string) ([]byte, string, error) {

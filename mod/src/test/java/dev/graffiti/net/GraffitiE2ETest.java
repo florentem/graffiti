@@ -188,14 +188,27 @@ class GraffitiE2ETest {
         assertEquals("K7M4P2-2WRKEZ588GKQCD6XG", GraffitiE2E.formatInviteCode("K7M4P2", nodePub));
 
         byte[] transcript = GraffitiE2E.handshakeTranscript(
-                nodePub, clientEcdh, clientRnd, serverEcdh, serverRnd, "K7M4P2");
+                nodePub, clientEcdh, clientRnd, serverEcdh, serverRnd, "K7M4P2", 5, 6, 6);
         byte[] sha = MessageDigest.getInstance("SHA-256").digest(transcript);
         StringBuilder hex = new StringBuilder(64);
         for (byte b : sha) {
             hex.append(Character.forDigit((b >>> 4) & 0xF, 16));
             hex.append(Character.forDigit(b & 0xF, 16));
         }
-        assertEquals("2c723a3443a841c7786df51f29160bd0e727922eca13b208e43b508d078597e2", hex.toString());
-        assertEquals("b83bac5041f476946d8fe1a2cb877a1d", GraffitiE2E.deriveMojangServerId(transcript));
+        assertEquals("899f173cfd6eef98ad3da16f45d336c594fda8865950fca625f3dd7deb459a53", hex.toString());
+        assertEquals("a385d9e32e2f9a8f5b67770f95f36a65", GraffitiE2E.deriveMojangServerId(transcript));
+        // Downgrade tamper simulation: signed (5, 5, 5) rejected by client expecting [5..6]
+        assertThrows(Exception.class, () -> {
+            byte[] wrongTranscript = GraffitiE2E.handshakeTranscript(
+                    nodePub, clientEcdh, clientRnd, serverEcdh, serverRnd, "K7M4P2", 5, 5, 5);
+            assertNotEquals(MessageDigest.getInstance("SHA-256").digest(wrongTranscript), sha);
+            KeyPair tmp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            Signature s = Signature.getInstance("Ed25519");
+            s.initSign(tmp.getPrivate());
+            s.update(wrongTranscript);
+            byte[] wrongSig = s.sign();
+            byte[] tmpPub = Arrays.copyOfRange(tmp.getPublic().getEncoded(), ED25519_SPKI_PREFIX.length, tmp.getPublic().getEncoded().length);
+            GraffitiE2E.newInitiator("K7M4P2", 5, 6).complete(tmpPub, serverEcdh, serverRnd, wrongSig, 5);
+        });
     }
 }

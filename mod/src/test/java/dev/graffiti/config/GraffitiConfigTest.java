@@ -48,7 +48,8 @@ class GraffitiConfigTest {
         assertEquals("K7M4P2", target.roomCode());
         assertEquals(expectedFp, target.expectedFingerprint());
         assertEquals("wss://grfft.mooo.com:8443/ws/room/K7M4P2", target.uri().toString());
-        assertEquals("room:K7M4P2", target.pinKey());
+        assertEquals("room:grfft.mooo.com:8443:K7M4P2", target.pinKey());
+        assertEquals(target.pinKey(), cfg.roomPinKey("k7m4p2"));
 
         // Bare 6-char room code without key fingerprint must be rejected cleanly.
         assertThrows(IllegalArgumentException.class, () -> cfg.setRoomCodeForServer("Play.Pepeland.NET", "K7M4P2"));
@@ -103,10 +104,53 @@ class GraffitiConfigTest {
         assertFalse(reloadedPos.hasCustomPanelPosition());
         assertEquals(-1.0, reloadedPos.getPanelPosX(), 1e-6);
 
-        cfg.setPinnedNodeKey("room:K7M4P2", "dGVzdC1wdWJrZXk=");
-        assertEquals("dGVzdC1wdWJrZXk=", GraffitiConfig.loadOrCreate(cfgPath).getPinnedNodeKey("room:K7M4P2"));
-        assertTrue(cfg.clearPinnedNodeKey("room:K7M4P2"));
-        assertNull(GraffitiConfig.loadOrCreate(cfgPath).getPinnedNodeKey("room:K7M4P2"));
+        cfg.setPinnedNodeKey("room:grfft.mooo.com:8443:K7M4P2", "dGVzdC1wdWJrZXk=");
+        assertEquals("dGVzdC1wdWJrZXk=", GraffitiConfig.loadOrCreate(cfgPath).getPinnedNodeKey("room:grfft.mooo.com:8443:K7M4P2"));
+        assertTrue(cfg.clearPinnedNodeKey("room:grfft.mooo.com:8443:K7M4P2"));
+        assertNull(GraffitiConfig.loadOrCreate(cfgPath).getPinnedNodeKey("room:grfft.mooo.com:8443:K7M4P2"));
+    }
+
+    @Test
+    void backsUpCorruptConfigIsolatesRelayPinsAndClearsStalePinOnInviteChange() throws Exception {
+        Path corruptPath = tempDir.resolve("corrupt.json");
+        String brokenPayload = "{ \"relayUrl\": \"wss://custom.relay:8443\", invalid_json";
+        Files.writeString(corruptPath, brokenPayload);
+
+        GraffitiConfig recovered = GraffitiConfig.loadOrCreate(corruptPath);
+        assertEquals(GraffitiConfig.DEFAULT_RELAY_URL, recovered.getRelayUrl());
+        long backups = Files.list(tempDir)
+                .filter(p -> p.getFileName().toString().startsWith("corrupt.json.broken-")
+                        && p.getFileName().toString().endsWith(".bak"))
+                .count();
+        assertEquals(1, backups, "broken config must be preserved as a backup instead of silently overwritten");
+
+        byte[] keyA = new byte[32];
+        byte[] keyB = new byte[32];
+        keyA[0] = 10;
+        keyB[0] = 20;
+        String inviteA = dev.graffiti.net.GraffitiE2E.formatInviteCode("K7M4P2", keyA);
+        String inviteB = dev.graffiti.net.GraffitiE2E.formatInviteCode("K7M4P2", keyB);
+
+        Path relayCfgPath = tempDir.resolve("relays.json");
+        Files.writeString(relayCfgPath, "{ \"relayUrl\": \"wss://relay-one.example:8443\" }");
+        GraffitiConfig cfg = GraffitiConfig.loadOrCreate(relayCfgPath);
+        cfg.setRoomCodeForServer("play.server.mc", inviteA);
+        String keyOne = cfg.resolveTarget("play.server.mc").pinKey();
+        assertEquals("room:relay-one.example:8443:K7M4P2", keyOne);
+        cfg.setPinnedNodeKey(keyOne, dev.graffiti.net.GraffitiE2E.encodePublicKeyBase64(keyA));
+
+        // Same room code on a different relay must produce a distinct pinKey.
+        Files.writeString(relayCfgPath, "{ \"relayUrl\": \"wss://relay-two.example:443\", \"serverCodes\": { \"play.server.mc\": \"" + inviteA + "\" }, \"serverUrl\": \"WS://Direct.Example:80/ws/\" }");
+        cfg.reloadFromDisk(relayCfgPath);
+        GraffitiConfig.ConnectionTarget relayTwoTarget = cfg.resolveTarget("play.server.mc");
+        assertEquals("room:relay-two.example:K7M4P2", relayTwoTarget.pinKey());
+        assertNotEquals(keyOne, relayTwoTarget.pinKey());
+        assertEquals("direct:ws://direct.example/ws", cfg.resolveTarget("unmapped.server.mc").pinKey());
+
+        // Rotating the room invite fingerprint clears any conflicting stale pin under that room's pinKey.
+        cfg.setPinnedNodeKey(relayTwoTarget.pinKey(), dev.graffiti.net.GraffitiE2E.encodePublicKeyBase64(keyA));
+        cfg.setRoomCodeForServer("play.server.mc", inviteB);
+        assertNull(cfg.getPinnedNodeKey(relayTwoTarget.pinKey()));
     }
 
     @Test

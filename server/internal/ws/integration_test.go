@@ -168,7 +168,7 @@ func dialE2E(t *testing.T, ctx context.Context, wsURL, roomCode string) *e2eTest
 	srvEcdh := rf.Payload[32:64]
 	srvRnd := rf.Payload[64:80]
 	sig := rf.Payload[80:144]
-	sess, err := ci.Complete(nodePub, srvEcdh, srvRnd, sig)
+	sess, err := ci.Complete(nodePub, srvEcdh, srvRnd, sig, rf.Version)
 	if err != nil {
 		t.Fatalf("ci.Complete: %v", err)
 	}

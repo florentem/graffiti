@@ -93,10 +93,16 @@ func TestControlSocketCommands(t *testing.T) {
 		t.Fatalf("ctl default backup: out=%q err=%v", backupOut, err)
 	}
 
-	snapPath := filepath.Join(cfg.DataDir, "node-snapshot.db")
-	snapOut, err := SendControlCommand(cfg.ControlSocketPath, []string{"backup", snapPath})
+	snapPath := filepath.Join(cfg.DataDir, "backups", "node-snapshot.db")
+	snapOut, err := SendControlCommand(cfg.ControlSocketPath, []string{"backup", "node-snapshot.db"})
 	if err != nil || !strings.Contains(snapOut, snapPath) {
 		t.Fatalf("ctl explicit backup: out=%q err=%v", snapOut, err)
+	}
+	if _, err := SendControlCommand(cfg.ControlSocketPath, []string{"backup", "../escape.db"}); err == nil {
+		t.Fatal("expected relative path escape in backup to fail")
+	}
+	if _, err := SendControlCommand(cfg.ControlSocketPath, []string{"backup", filepath.Join(t.TempDir(), "escape.db")}); err == nil {
+		t.Fatal("expected absolute outside path in backup to fail")
 	}
 
 	snapStore, err := storage.Open(ctx, snapPath)

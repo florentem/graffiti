@@ -19,9 +19,11 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -53,10 +55,10 @@ public final class GraffitiConfig {
             String displayTarget) {
     }
 
-    private int configVersion = 0;
+    private volatile int configVersion = 0;
 
     /** Базовый WebSocket-URL центрального релея Graffiti. */
-    private String relayUrl = DEFAULT_RELAY_URL;
+    private volatile String relayUrl = DEFAULT_RELAY_URL;
 
     /** Привязка нормализованного адреса MC-сервера -> 6-символьный код узла. */
     private Map<String, String> serverCodes = new LinkedHashMap<>();
@@ -68,58 +70,58 @@ public final class GraffitiConfig {
     private Map<String, String> pinnedNodeKeys = new LinkedHashMap<>();
 
     /** Прямой URL для standalone-сервера (опционально; для тестов и локальной разработки). */
-    private String serverUrl = "";
+    private volatile String serverUrl = "";
 
     /** Автоматически подключаться к Go-серверу при входе на сетевой сервер. */
-    private boolean autoConnect = true;
+    private volatile boolean autoConnect = true;
 
     /** Объявлять каналы xaerominimap:main и xaeroworldmap:main при отсутствии Xaero. */
-    private boolean announceXaeroChannels = true;
+    private volatile boolean announceXaeroChannels = true;
 
     /** Клавиша активации режима выделения и заморозки камеры. */
-    private String selectionKey = "key.keyboard.g";
+    private volatile String selectionKey = "key.keyboard.g";
 
     /** Фиксировать выделяемое окошко в пропорции 1:1 (квадрат) по умолчанию. */
-    private boolean selectionSquareByDefault = false;
+    private volatile boolean selectionSquareByDefault = false;
 
     /** Минимальный размер экранного окошка в GUI-пикселях. */
-    private int minWindowSizePx = 32;
+    private volatile int minWindowSizePx = 32;
 
     /** Максимальная дальность рейкаста по моделям блоков, в блоках. */
-    private int maxRaycastDistance = 32;
+    private volatile int maxRaycastDistance = 32;
 
     /** Базовое разрешение сетки текселей блока (для этапа 5). */
-    private int texelResolution = 16;
+    private volatile int texelResolution = 16;
 
     /** Максимальный размер логического холста рисования по большей стороне, в пикселях. */
-    private int maxCanvasSize = 384;
+    private volatile int maxCanvasSize = 384;
 
     /** Радиус подписки на обновления граффити в чанках. */
-    private int subscribeRadiusChunks = 12;
+    private volatile int subscribeRadiusChunks = 12;
 
     /** Максимум отпечатков чанков в одном сообщении (не выше серверного лимита). */
-    private int maxFingerprintsPerMessage = 64;
+    private volatile int maxFingerprintsPerMessage = 64;
 
     /** Задержка накопления перед первой отправкой WorldContext после смены уровня, мс. */
-    private int contextDebounceMs = 200;
+    private volatile int contextDebounceMs = 200;
 
     /** Минимальный интервал между повторными отправками WorldContext на уровне клиента, мс. */
-    private int contextRateLimitMs = 500;
+    private volatile int contextRateLimitMs = 500;
 
     /** Порог бинаризации альфы [0..255] при экспорте рисунков (для этапов 4-5). */
-    private int alphaThreshold = 128;
+    private volatile int alphaThreshold = 128;
 
     /** Таймаут WebSocket-подключения, мс. */
-    private int connectTimeoutMs = 5000;
+    private volatile int connectTimeoutMs = 5000;
 
     /** Интервал keep-alive Ping, мс. */
-    private int pingIntervalMs = 30000;
+    private volatile int pingIntervalMs = 30000;
 
     /** Нормализованная позиция панели инструментов по X ([0..1], -1 = авто). */
-    private double panelPosX = -1.0;
+    private volatile double panelPosX = -1.0;
 
     /** Нормализованная позиция панели инструментов по Y ([0..1], -1 = авто). */
-    private double panelPosY = -1.0;
+    private volatile double panelPosY = -1.0;
 
     /** Избранные цвета под палитрой: ARGB из мапарт-палитры (вместе с тоном), 0 — пустой слот. */
     private int[] savedColors = new int[SAVED_COLOR_SLOTS];
@@ -146,15 +148,29 @@ public final class GraffitiConfig {
                 GraffitiConfig parsed = GSON.fromJson(reader, GraffitiConfig.class);
                 if (parsed != null) {
                     cfg = parsed;
+                } else if (Files.size(path) > 0) {
+                    backupCorruptConfig(path, "empty or null JSON document");
                 }
             } catch (Exception e) {
-                LOGGER.warn("Failed to read {}, using defaults: {}", path, e.getMessage());
+                backupCorruptConfig(path, e.getMessage());
             }
         }
         cfg.sourcePath = path;
         cfg.normalize();
         cfg.save(path);
         return cfg;
+    }
+
+    private static void backupCorruptConfig(Path path, String reason) {
+        Path backup = path.resolveSibling(path.getFileName() + ".broken-" + System.currentTimeMillis() + ".bak");
+        try {
+            Files.copy(path, backup, StandardCopyOption.REPLACE_EXISTING);
+            LOGGER.error("Failed to read {}, preserved broken file as {} before resetting defaults: {}",
+                    path, backup.getFileName(), reason);
+        } catch (IOException copyErr) {
+            LOGGER.warn("Failed to read {} and failed to preserve backup ({}): {}",
+                    path, copyErr.getMessage(), reason);
+        }
     }
 
     public static Path defaultPath() {
@@ -378,13 +394,41 @@ public final class GraffitiConfig {
         return s.substring(0, end);
     }
 
+    public static String canonicalRelayAuthority(URI uri) {
+        String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+        int port = uri.getPort();
+        if (port < 0 || ("wss".equals(scheme) && port == 443) || ("ws".equals(scheme) && port == 80)) {
+            return host;
+        }
+        return host + ":" + port;
+    }
+
+    public static String canonicalWsUri(URI uri) {
+        String scheme = uri.getScheme() == null ? "wss" : uri.getScheme().toLowerCase(Locale.ROOT);
+        String path = uri.getRawPath() == null ? "" : trimTrailingSlashes(uri.getRawPath());
+        return scheme + "://" + canonicalRelayAuthority(uri) + path;
+    }
+
+    public static String roomPinKey(URI relayUri, String roomCode) {
+        String code = roomCode == null ? "" : roomCode.trim().toUpperCase(Locale.ROOT);
+        if (relayUri == null || code.isEmpty()) {
+            return "";
+        }
+        return "room:" + canonicalRelayAuthority(relayUri) + ":" + code;
+    }
+
+    public synchronized String roomPinKey(String roomCode) {
+        return roomPinKey(parsedRelayUri(), roomCode);
+    }
+
     /** Разрешает целевой WebSocket-адрес для указанного нормализованного адреса MC-сервера. */
     public synchronized ConnectionTarget resolveTarget(String rawOrNormalizedMcAddr) {
         String normAddr = ServerAddressUtil.normalizeForDisplay(rawOrNormalizedMcAddr);
         String direct = normAddr.isEmpty() ? null : directUrls.get(normAddr);
         if (direct != null && !direct.isEmpty()) {
             URI u = parseWsUri(direct);
-            return new ConnectionTarget(TargetKind.DIRECT, u, "", "", "direct:" + direct, direct);
+            return new ConnectionTarget(TargetKind.DIRECT, u, "", "", "direct:" + canonicalWsUri(u), direct);
         }
         String invite = normAddr.isEmpty() ? null : serverCodes.get(normAddr);
         if (invite != null && !invite.isEmpty()) {
@@ -393,11 +437,11 @@ public final class GraffitiConfig {
             String roomUriStr = trimTrailingSlashes(base.toString()) + "/ws/room/" + parsed.roomCode();
             URI roomUri = URI.create(roomUriStr);
             return new ConnectionTarget(TargetKind.RELAY_ROOM, roomUri, parsed.roomCode(), parsed.fingerprint(),
-                    "room:" + parsed.roomCode(), parsed.roomCode() + " (" + relayUrl + ")");
+                    roomPinKey(base, parsed.roomCode()), parsed.roomCode() + " (" + relayUrl + ")");
         }
         if (!serverUrl.isEmpty()) {
             URI u = parseWsUri(serverUrl);
-            return new ConnectionTarget(TargetKind.DIRECT, u, "", "", "direct:" + serverUrl, serverUrl);
+            return new ConnectionTarget(TargetKind.DIRECT, u, "", "", "direct:" + canonicalWsUri(u), serverUrl);
         }
         return new ConnectionTarget(TargetKind.UNCONFIGURED, null, "", "", "", relayUrl);
     }
@@ -412,12 +456,70 @@ public final class GraffitiConfig {
         if (normAddr.isEmpty()) {
             throw new IllegalArgumentException("Minecraft server address is unavailable");
         }
-        String invite = GraffitiE2E.parseInviteCode(rawInvite).canonicalInvite();
+        GraffitiE2E.ParsedInvite parsed = GraffitiE2E.parseInviteCode(rawInvite);
+        String invite = parsed.canonicalInvite();
+        URI currentRelay = safeParsedRelayUri();
+        String prevInvite = serverCodes.get(normAddr);
+        if (prevInvite != null && !prevInvite.equals(invite) && currentRelay != null) {
+            try {
+                GraffitiE2E.ParsedInvite prevParsed = GraffitiE2E.parseInviteCode(prevInvite);
+                if (!prevParsed.roomCode().equals(parsed.roomCode())
+                        && !otherServerUsesRoomCode(normAddr, prevParsed.roomCode())) {
+                    pinnedNodeKeys.remove(roomPinKey(currentRelay, prevParsed.roomCode()));
+                }
+            } catch (IllegalArgumentException ignored) {
+                // Legacy malformed entry; skip cleanup.
+            }
+        }
+        if (currentRelay != null) {
+            clearMismatchedRoomPin(roomPinKey(currentRelay, parsed.roomCode()), parsed.fingerprint());
+        }
         serverCodes.put(normAddr, invite);
         ensureLegacyRemovedSet().remove(normAddr);
         ensureLegacyNoticedSet().remove(normAddr);
         saveToSource();
         return invite;
+    }
+
+    private URI safeParsedRelayUri() {
+        try {
+            return parsedRelayUri();
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    private boolean otherServerUsesRoomCode(String excludedNormAddr, String roomCode) {
+        for (Map.Entry<String, String> entry : serverCodes.entrySet()) {
+            if (excludedNormAddr.equals(entry.getKey())) {
+                continue;
+            }
+            try {
+                if (GraffitiE2E.parseInviteCode(entry.getValue()).roomCode().equals(roomCode)) {
+                    return true;
+                }
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        return false;
+    }
+
+    private void clearMismatchedRoomPin(String pinKey, String expectedFingerprint) {
+        if (pinKey == null || pinKey.isEmpty()) {
+            return;
+        }
+        String existing = pinnedNodeKeys.get(pinKey);
+        if (existing == null || existing.isEmpty()) {
+            return;
+        }
+        try {
+            byte[] pub = Base64.getDecoder().decode(existing);
+            if (pub.length != 32 || !GraffitiE2E.keyFingerprint(pub).equals(expectedFingerprint)) {
+                pinnedNodeKeys.remove(pinKey);
+            }
+        } catch (IllegalArgumentException e) {
+            pinnedNodeKeys.remove(pinKey);
+        }
     }
 
     public synchronized boolean hasClearedLegacyCodeForServer(String rawOrNormalizedMcAddr) {

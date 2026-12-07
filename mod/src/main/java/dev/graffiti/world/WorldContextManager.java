@@ -953,8 +953,13 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             throw new IllegalStateException(GraffitiText.tr("graffiti.cmd.code.multiplayer_required"));
         }
         String normAddr = ServerAddressUtil.normalizeForDisplay(rawAddress);
-        String oldPin = "room:" + GraffitiE2E.parseInviteCode(rawCode).roomCode();
-        wsClient.clearCachedSession(oldPin);
+        if (resolvedTarget != null && !resolvedTarget.pinKey().isEmpty()) {
+            wsClient.clearCachedSession(resolvedTarget.pinKey());
+        }
+        String newPin = config.roomPinKey(GraffitiE2E.parseInviteCode(rawCode).roomCode());
+        if (!newPin.isEmpty()) {
+            wsClient.clearCachedSession(newPin);
+        }
         String invite = config.setRoomCodeForServer(normAddr, rawCode);
         requestReconnect(client);
         return invite;

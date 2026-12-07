@@ -552,7 +552,7 @@ public final class GraffitiProtocol {
     }
 
     public static int[] decompressZlibRgba8ToArgb(byte[] compressed, int width, int height) throws IOException {
-        if (width <= 0 || height <= 0 || width > 256 || height > 256) {
+        if (width <= 0 || height <= 0 || width > MAX_WIRE_LAYER_RESOLUTION || height > MAX_WIRE_LAYER_RESOLUTION) {
             throw new IOException("Invalid layer size: " + width + "x" + height);
         }
         int expectedBytes = width * height * 4;
@@ -709,18 +709,15 @@ public final class GraffitiProtocol {
         }
     }
 
+    public static final int MAX_WIRE_LAYER_RESOLUTION = 64;
+    public static final long MAX_BATCH_TOTAL_PIXELS = 4_194_304L;
+    public static final int MAX_FACE_INDEX = 6;
+
     public static SnapshotBatch decodeSnapshot(byte[] payload) throws IOException {
         try (DataInputStream in = stream(payload)) {
             int batchIndex = in.readUnsignedShort();
             int batchTotal = in.readUnsignedShort();
-            int count = in.readInt();
-            if (count < 0 || count > 16384) {
-                throw new IOException("Invalid layer count in Snapshot: " + count);
-            }
-            List<WireLayer> layers = new ArrayList<>(count);
-            for (int i = 0; i < count; i++) {
-                layers.add(readWireLayer(in));
-            }
+            List<WireLayer> layers = readWireLayersChecked(in, 16384, "Snapshot");
             ensureExhausted(in);
             return new SnapshotBatch(batchIndex, batchTotal, layers);
         }
@@ -728,17 +725,28 @@ public final class GraffitiProtocol {
 
     public static List<WireLayer> decodeUpdatePush(byte[] payload) throws IOException {
         try (DataInputStream in = stream(payload)) {
-            int count = in.readInt();
-            if (count < 0 || count > 4096) {
-                throw new IOException("Invalid layer count in UpdatePush: " + count);
-            }
-            List<WireLayer> layers = new ArrayList<>(count);
-            for (int i = 0; i < count; i++) {
-                layers.add(readWireLayer(in));
-            }
+            List<WireLayer> layers = readWireLayersChecked(in, 4096, "UpdatePush");
             ensureExhausted(in);
             return layers;
         }
+    }
+
+    private static List<WireLayer> readWireLayersChecked(DataInputStream in, int maxLayers, String kind) throws IOException {
+        int count = in.readInt();
+        if (count < 0 || count > maxLayers) {
+            throw new IOException("Invalid layer count in " + kind + ": " + count);
+        }
+        List<WireLayer> layers = new ArrayList<>(Math.min(count, 256));
+        long totalPixels = 0L;
+        for (int i = 0; i < count; i++) {
+            WireLayer layer = readWireLayer(in);
+            totalPixels += (long) layer.width() * layer.height();
+            if (totalPixels > MAX_BATCH_TOTAL_PIXELS) {
+                throw new IOException(kind + " unpacked pixel budget exceeded: " + totalPixels + " > " + MAX_BATCH_TOTAL_PIXELS);
+            }
+            layers.add(layer);
+        }
+        return layers;
     }
 
     public static long decodeDeleteAck(byte[] payload) throws IOException {
@@ -820,10 +828,14 @@ public final class GraffitiProtocol {
         int blockZ = in.readInt();
         int surfaceId = in.readUnsignedShort();
         int face = in.readUnsignedByte();
+        if (face > MAX_FACE_INDEX) {
+            throw new IOException("Invalid layer face: " + face);
+        }
         byte[] quadVerts48 = in.readNBytes(48);
         if (quadVerts48.length != 48) {
             throw new EOFException("Unexpected end of payload reading quad_verts");
         }
+        validateQuadVerts48(quadVerts48);
         int texelFormat = in.readUnsignedByte();
         if (texelFormat != TEXEL_FORMAT_RGBA8_BINARY_ALPHA) {
             throw new IOException("Unsupported texelFormat: " + texelFormat);
@@ -844,6 +856,16 @@ public final class GraffitiProtocol {
                 drawingId, seq, authorUuid, authorName, createdAtMs,
                 blockX, blockY, blockZ, surfaceId, face, quadVerts48,
                 texelFormat, width, height, blockHash, pixels);
+    }
+
+    private static void validateQuadVerts48(byte[] quadVerts48) throws IOException {
+        ByteBuffer buf = ByteBuffer.wrap(quadVerts48);
+        for (int i = 0; i < 12; i++) {
+            float v = buf.getFloat();
+            if (!Float.isFinite(v) || v < -2.0f || v > 3.0f) {
+                throw new IOException("Invalid quad vertex coordinate: " + v);
+            }
+        }
     }
 
     /**

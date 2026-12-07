@@ -14,7 +14,8 @@ import (
 
 // Store оборачивает подключение к SQLite и предоставляет операции хранения граффити и бэкендов.
 type Store struct {
-	db *sql.DB
+	db   *sql.DB
+	roDB *sql.DB
 }
 
 // Open открывает базу SQLite, включает WAL и применяет миграции схемы.
@@ -57,16 +58,38 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, err
 	}
 
-	return &Store{db: db}, nil
+	roDB, err := e2e.OpenReadOnlySQLite(ctx, dbPath)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
+	return &Store{db: db, roDB: roDB}, nil
+}
+
+func (s *Store) readDB() *sql.DB {
+	if s.roDB != nil {
+		return s.roDB
+	}
+	return s.db
 }
 
 // Close выполняет checkpoint WAL-журнала и корректно закрывает БД.
 func (s *Store) Close() error {
+	var firstErr error
+	if s.roDB != nil {
+		if err := s.roDB.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if s.db == nil {
-		return nil
+		return firstErr
 	}
 	_, _ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
-	return s.db.Close()
+	if err := s.db.Close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
 }
 
 // BackupTo создаёт консистентный hot-снимок SQLite-базы узла через VACUUM INTO.

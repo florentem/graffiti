@@ -116,13 +116,19 @@ func TestRelayConsoleCommands(t *testing.T) {
 	}
 
 	exec.SetDataDir(cfg.DataDir)
-	customBackup := filepath.Join(cfg.DataDir, "custom-relay-backup.db")
+	customBackup := filepath.Join(cfg.DataDir, "backups", "custom-relay-backup.db")
 	backupOut, err := exec.Execute(ctx, []string{"backup", customBackup})
 	if err != nil || !strings.Contains(backupOut, customBackup) {
 		t.Fatalf("relay explicit backup = %q (%v)", backupOut, err)
 	}
 	if _, err := exec.Execute(ctx, []string{"backup", customBackup}); err == nil {
 		t.Fatal("expected duplicate explicit backup destination to fail")
+	}
+	if _, err := exec.Execute(ctx, []string{"backup", "../outside.db"}); err == nil {
+		t.Fatal("expected relative path escape in relay backup to fail")
+	}
+	if _, err := exec.Execute(ctx, []string{"backup", filepath.Join(t.TempDir(), "outside.db")}); err == nil {
+		t.Fatal("expected outside absolute path in relay backup to fail")
 	}
 
 	autoBackupOut, err := exec.Execute(ctx, []string{"backup"})

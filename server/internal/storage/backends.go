@@ -847,6 +847,16 @@ func recordFingerprintsTx(
 		return err
 	}
 
+	checkCanonicalStmt, err := tx.PrepareContext(ctx, `
+		SELECT 1 FROM backend_fingerprints
+		WHERE backend_id = ? AND dimension_id = ? AND chunk_x = ? AND chunk_z = ? AND fingerprint = ?
+		LIMIT 1
+	`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = checkCanonicalStmt.Close() }()
+
 	upsertVoteStmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO backend_fingerprint_votes(backend_id, dimension_id, chunk_x, chunk_z, fingerprint, player_uuid, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -891,6 +901,13 @@ func recordFingerprintsTx(
 	defer func() { _ = promoteStmt.Close() }()
 
 	for _, fp := range fps {
+		var canonicalKnown int
+		if cErr := checkCanonicalStmt.QueryRowContext(ctx, backendID, dimensionID, fp.ChunkX, fp.ChunkZ, fp.Hash).Scan(&canonicalKnown); cErr == nil {
+			continue
+		} else if !errors.Is(cErr, sql.ErrNoRows) {
+			return cErr
+		}
+
 		if existingVotes >= maxVotesPerPlayerBackend {
 			var hasChunk int
 			if err := checkExistingVoteStmt.QueryRowContext(ctx, backendID, dimensionID, fp.ChunkX, fp.ChunkZ, playerKey).Scan(&hasChunk); err != nil {

@@ -19,6 +19,7 @@ services:
     mem_limit: 512m
     pids_limit: 128
     environment:
+      GOMEMLIMIT: "400MiB"
       GRAFFITI_MODE: "${GRAFFITI_MODE:-node}"
       GRAFFITI_LISTEN_ADDR: "127.0.0.1:8080"
       GRAFFITI_DATA_DIR: "/data"

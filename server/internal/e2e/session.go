@@ -15,6 +15,7 @@ import (
 	"io"
 	"math"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -29,7 +30,7 @@ const (
 )
 
 var (
-	transcriptDomain     = []byte("graffiti-e2e-v1\x00")
+	transcriptDomain     = []byte("graffiti-e2e-v2\x00")
 	keyInfoDomain        = []byte("graffiti-e2e-v1-keys\x00")
 	mojangServerIDDomain = []byte("graffiti-mojang-v1\x00")
 )
@@ -49,10 +50,15 @@ func DeriveMojangServerID(transcript []byte) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// HandshakeTranscript собирает канонический бинарный транскрипт рукопожатия для подписи Ed25519.
-func HandshakeTranscript(nodePub, clientEcdhPub, clientRandom, serverEcdhPub, serverRandom []byte, roomCode string) []byte {
+// HandshakeTranscript собирает канонический бинарный транскрипт рукопожатия для подписи Ed25519,
+// включая согласованные версии протокола (защита от downgrade v6 -> v5).
+func HandshakeTranscript(
+	nodePub, clientEcdhPub, clientRandom, serverEcdhPub, serverRandom []byte,
+	roomCode string,
+	clientMinVer, clientMaxVer, selectedVer uint16,
+) []byte {
 	codeBytes := []byte(roomCode)
-	out := make([]byte, 0, len(transcriptDomain)+ed25519.PublicKeySize+E2EKeySize*2+E2ERandomSize*2+2+len(codeBytes))
+	out := make([]byte, 0, len(transcriptDomain)+ed25519.PublicKeySize+E2EKeySize*2+E2ERandomSize*2+2+len(codeBytes)+6)
 	out = append(out, transcriptDomain...)
 	out = append(out, nodePub...)
 	out = append(out, clientEcdhPub...)
@@ -63,6 +69,11 @@ func HandshakeTranscript(nodePub, clientEcdhPub, clientRandom, serverEcdhPub, se
 	binary.BigEndian.PutUint16(lenBuf[:], uint16(len(codeBytes)))
 	out = append(out, lenBuf[:]...)
 	out = append(out, codeBytes...)
+	var verBuf [6]byte
+	binary.BigEndian.PutUint16(verBuf[0:2], clientMinVer)
+	binary.BigEndian.PutUint16(verBuf[2:4], clientMaxVer)
+	binary.BigEndian.PutUint16(verBuf[4:6], selectedVer)
+	out = append(out, verBuf[:]...)
 	return out
 }
 
@@ -107,7 +118,7 @@ type Session struct {
 	recvIV         [E2EIVPrefixSize]byte
 	sendDir        byte
 	recvDir        byte
-	outerProtoVer  uint16
+	outerProtoVer  atomic.Uint32
 	mojangServerID string
 
 	sendMu  sync.Mutex
@@ -122,11 +133,7 @@ func (s *Session) SetOuterProtoVersion(ver uint16) {
 	if ver == 0 {
 		return
 	}
-	s.sendMu.Lock()
-	s.recvMu.Lock()
-	s.outerProtoVer = ver
-	s.recvMu.Unlock()
-	s.sendMu.Unlock()
+	s.outerProtoVer.Store(uint32(ver))
 }
 
 // MojangServerID возвращает serverId для Mojang joinServer/hasJoined, привязанный к транскрипту рукопожатия.
@@ -139,6 +146,7 @@ func newSessionFromSharedSecret(
 	sharedSecret []byte,
 	nodePub, clientEcdhPub, clientRandom, serverEcdhPub, serverRandom []byte,
 	roomCode string,
+	clientMinVer, clientMaxVer, selectedVer uint16,
 ) (*Session, error) {
 	if isAllZero(sharedSecret) {
 		return nil, errors.New("invalid X25519 shared secret")
@@ -173,13 +181,20 @@ func newSessionFromSharedSecret(
 		return nil, err
 	}
 
-	transcript := HandshakeTranscript(nodePub, clientEcdhPub, clientRandom, serverEcdhPub, serverRandom, roomCode)
+	transcript := HandshakeTranscript(
+		nodePub, clientEcdhPub, clientRandom, serverEcdhPub, serverRandom,
+		roomCode, clientMinVer, clientMaxVer, selectedVer,
+	)
 	s := &Session{
 		sendSeq:        1,
 		recvSeq:        1,
-		outerProtoVer:  defaultOuterProtoVersion,
 		mojangServerID: DeriveMojangServerID(transcript),
 	}
+	initialVer := selectedVer
+	if initialVer == 0 {
+		initialVer = defaultOuterProtoVersion
+	}
+	s.outerProtoVer.Store(uint32(initialVer))
 	if isServer {
 		s.sendAEAD = n2cAEAD
 		s.recvAEAD = c2nAEAD
@@ -199,7 +214,12 @@ func newSessionFromSharedSecret(
 }
 
 // AcceptHandshake выполняет серверную сторону X25519 + Ed25519 рукопожатия E2E.
-func AcceptHandshake(id *Identity, clientEcdhPub, clientRandom []byte, roomCode string) (
+func AcceptHandshake(
+	id *Identity,
+	clientEcdhPub, clientRandom []byte,
+	roomCode string,
+	clientMinVer, clientMaxVer, selectedVer uint16,
+) (
 	sess *Session,
 	serverEcdhPub []byte,
 	serverRandom []byte,
@@ -236,10 +256,16 @@ func AcceptHandshake(id *Identity, clientEcdhPub, clientRandom []byte, roomCode 
 	}
 	serverEcdhPub = serverPriv.PublicKey().Bytes()
 
-	transcript := HandshakeTranscript(id.PubKey, clientEcdhPub, clientRandom, serverEcdhPub, serverRandom, roomCode)
+	transcript := HandshakeTranscript(
+		id.PubKey, clientEcdhPub, clientRandom, serverEcdhPub, serverRandom,
+		roomCode, clientMinVer, clientMaxVer, selectedVer,
+	)
 	sig = id.Sign(transcript)
 
-	sess, err = newSessionFromSharedSecret(true, shared, id.PubKey, clientEcdhPub, clientRandom, serverEcdhPub, serverRandom, roomCode)
+	sess, err = newSessionFromSharedSecret(
+		true, shared, id.PubKey, clientEcdhPub, clientRandom, serverEcdhPub, serverRandom,
+		roomCode, clientMinVer, clientMaxVer, selectedVer,
+	)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -252,10 +278,17 @@ type ClientInitiator struct {
 	ClientEcdhPub []byte
 	ClientRandom  []byte
 	RoomCode      string
+	ClientMinVer  uint16
+	ClientMaxVer  uint16
 }
 
-// NewClientInitiator генерирует одноразовый ключ X25519 и clientRandom для MsgE2EInit.
+// NewClientInitiator генерирует одноразовый ключ X25519 и clientRandom для MsgE2EInit с диапазоном версий [5..6].
 func NewClientInitiator(roomCode string) (*ClientInitiator, error) {
+	return NewClientInitiatorWithVersions(roomCode, 5, defaultOuterProtoVersion)
+}
+
+// NewClientInitiatorWithVersions генерирует клиентский инициатор с явным диапазоном версий протокола.
+func NewClientInitiatorWithVersions(roomCode string, minVer, maxVer uint16) (*ClientInitiator, error) {
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err
@@ -269,15 +302,20 @@ func NewClientInitiator(roomCode string) (*ClientInitiator, error) {
 		ClientEcdhPub: priv.PublicKey().Bytes(),
 		ClientRandom:  rnd,
 		RoomCode:      roomCode,
+		ClientMinVer:  minVer,
+		ClientMaxVer:  maxVer,
 	}, nil
 }
 
-// Complete проверяет подпись узла Ed25519 и завершает выработку E2E-сессии.
-func (ci *ClientInitiator) Complete(nodePub, serverEcdhPub, serverRandom, sig []byte) (*Session, error) {
+// Complete проверяет подпись узла Ed25519 (включая согласованную версию) и завершает выработку E2E-сессии.
+func (ci *ClientInitiator) Complete(nodePub, serverEcdhPub, serverRandom, sig []byte, selectedVer uint16) (*Session, error) {
 	if len(serverEcdhPub) != E2EKeySize || len(serverRandom) != E2ERandomSize {
 		return nil, errors.New("invalid server E2E parameters")
 	}
-	transcript := HandshakeTranscript(nodePub, ci.ClientEcdhPub, ci.ClientRandom, serverEcdhPub, serverRandom, ci.RoomCode)
+	transcript := HandshakeTranscript(
+		nodePub, ci.ClientEcdhPub, ci.ClientRandom, serverEcdhPub, serverRandom,
+		ci.RoomCode, ci.ClientMinVer, ci.ClientMaxVer, selectedVer,
+	)
 	if !VerifySignature(nodePub, transcript, sig) {
 		return nil, errors.New("invalid node Ed25519 signature on E2E handshake")
 	}
@@ -289,12 +327,15 @@ func (ci *ClientInitiator) Complete(nodePub, serverEcdhPub, serverRandom, sig []
 	if err != nil {
 		return nil, fmt.Errorf("client ECDH failed: %w", err)
 	}
-	return newSessionFromSharedSecret(false, shared, nodePub, ci.ClientEcdhPub, ci.ClientRandom, serverEcdhPub, serverRandom, ci.RoomCode)
+	return newSessionFromSharedSecret(
+		false, shared, nodePub, ci.ClientEcdhPub, ci.ClientRandom, serverEcdhPub, serverRandom,
+		ci.RoomCode, ci.ClientMinVer, ci.ClientMaxVer, selectedVer,
+	)
 }
 
 // Seal шифрует полезную нагрузку с согласованным внешним заголовком MsgEncrypted.
 func (s *Session) Seal(plaintext []byte) (uint64, []byte, error) {
-	ver := s.outerProtoVer
+	ver := uint16(s.outerProtoVer.Load())
 	if ver == 0 {
 		ver = defaultOuterProtoVersion
 	}
@@ -323,7 +364,7 @@ func (s *Session) SealWithHeader(version uint16, msgType, flags uint8, reqID uin
 
 // Open проверяет строгую монотонность seq и расшифровывает сообщение с согласованным внешним заголовком.
 func (s *Session) Open(seq uint64, ciphertext []byte) ([]byte, error) {
-	ver := s.outerProtoVer
+	ver := uint16(s.outerProtoVer.Load())
 	if ver == 0 {
 		ver = defaultOuterProtoVersion
 	}

@@ -18,6 +18,7 @@ import (
 	"graffiti-server/internal/config"
 	"graffiti-server/internal/e2e"
 	"graffiti-server/internal/logging"
+	"graffiti-server/internal/mirrors"
 	"graffiti-server/internal/protocol"
 	"graffiti-server/internal/storage"
 )
@@ -70,6 +71,22 @@ func TestResolveRemoteAddr(t *testing.T) {
 			},
 			want: "198.51.100.77",
 		},
+		{
+			name:       "podman 10.88 proxy subnet trusts X-Forwarded-For by default",
+			remoteAddr: "10.88.0.5:5000",
+			headers: map[string]string{
+				"X-Forwarded-For": "203.0.113.88, 10.88.0.1",
+			},
+			want: "203.0.113.88",
+		},
+		{
+			name:       "podman 10.89 proxy subnet trusts X-Real-IP by default",
+			remoteAddr: "10.89.0.12:5000",
+			headers: map[string]string{
+				"X-Real-IP": "198.51.100.99",
+			},
+			want: "198.51.100.99",
+		},
 	}
 
 	trusted, err := e2e.ParseTrustedProxies(e2e.DefaultTrustedProxies())
@@ -88,6 +105,19 @@ func TestResolveRemoteAddr(t *testing.T) {
 				t.Fatalf("ResolveRemoteAddr() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+
+	untrustedReq := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	untrustedReq.RemoteAddr = "203.0.113.5:55555"
+	untrustedReq.Header.Set("X-Forwarded-For", "198.51.100.1")
+	if peer, bad := e2e.UntrustedProxyHeaderPeer(untrustedReq, trusted); !bad || peer != "203.0.113.5" {
+		t.Fatalf("UntrustedProxyHeaderPeer() = (%q, %v), want (203.0.113.5, true)", peer, bad)
+	}
+	trustedReq := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	trustedReq.RemoteAddr = "10.88.0.5:55555"
+	trustedReq.Header.Set("X-Forwarded-For", "198.51.100.1")
+	if peer, bad := e2e.UntrustedProxyHeaderPeer(trustedReq, trusted); bad {
+		t.Fatalf("expected podman 10.88.0.5 to be trusted, got untrusted (%q, %v)", peer, bad)
 	}
 
 	// Custom CIDR allows stripping 10.0.0.0/8 downstream hops too; nil trusted ignores all headers.
@@ -117,7 +147,7 @@ func TestPreAuthSlotCapDoesNotBlockAuthenticatedSlots(t *testing.T) {
 	if st, _ := hub.reserveConnSlot("203.0.113.1"); st != 0 {
 		t.Fatalf("preauth 1 failed: %d", st)
 	}
-	cAuthed := newClient(hub, nil, "203.0.113.1")
+	cAuthed := newClient(hub, nil, "203.0.113.1", nil)
 	cAuthed.setAuthenticated(auth.Session{UUID: "u1", Name: "Alex"}) // releases pre-auth slot!
 
 	if st, _ := hub.reserveConnSlot("203.0.113.2"); st != 0 {
@@ -129,6 +159,21 @@ func TestPreAuthSlotCapDoesNotBlockAuthenticatedSlots(t *testing.T) {
 	// 3rd simultaneous unauthenticated handshake must be rejected at cap=2 while total activeConns=3 < maxClients=10!
 	if st, _ := hub.reserveConnSlot("203.0.113.4"); st != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 for 3rd concurrent unauthenticated handshake, got %d", st)
+	}
+
+	// Single IP is also capped to maxPreAuthPerIP=3 simultaneous pre-auth handshakes even when maxPreAuthConns & maxClientsPerIP are higher!
+	cfg2 := config.Default()
+	cfg2.Mode = config.ModeStandalone
+	cfg2.MaxPreAuthConns = 32
+	hub2 := NewHub(&cfg2, logging.NewLogger("error"), nil, nil, nil, nil, nil, nil)
+	hub2.maxClientsPerIP = 16
+	for i := 0; i < 3; i++ {
+		if st, _ := hub2.reserveConnSlot("198.51.100.77"); st != 0 {
+			t.Fatalf("same-IP preauth %d failed: %d", i+1, st)
+		}
+	}
+	if st, _ := hub2.reserveConnSlot("198.51.100.77"); st != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 4th concurrent pre-auth connection from same IP, got %d", st)
 	}
 }
 
@@ -324,7 +369,7 @@ func TestHandshakeGuardsDuplicateHelloAndAuthAttempts(t *testing.T) {
 		if err != nil || rf.Type != protocol.MsgE2EResponse {
 			t.Fatalf("expected MsgE2EResponse, got %+v err=%v", rf, err)
 		}
-		sess, err := ci.Complete(rf.Payload[0:32], rf.Payload[32:64], rf.Payload[64:80], rf.Payload[80:144])
+		sess, err := ci.Complete(rf.Payload[0:32], rf.Payload[32:64], rf.Payload[64:80], rf.Payload[80:144], rf.Version)
 		if err != nil {
 			t.Fatalf("ci.Complete: %v", err)
 		}
@@ -521,8 +566,7 @@ func TestProtocolVersionNegotiationV5V6V7AndDowngradeReject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial v5: %v", err)
 	}
-	defer c5.CloseNow()
-	ci5, _ := e2e.NewClientInitiator("")
+	ci5, _ := e2e.NewClientInitiatorWithVersions("", 5, 5)
 	var init5 bytes.Buffer
 	init5.Write(ci5.ClientEcdhPub)
 	init5.Write(ci5.ClientRandom)
@@ -536,7 +580,7 @@ func TestProtocolVersionNegotiationV5V6V7AndDowngradeReject(t *testing.T) {
 	if rf5.Version != 5 || len(rf5.Payload) != 32+32+16+64 {
 		t.Fatalf("expected v5 144-byte E2EResponse, got ver=%d len=%d", rf5.Version, len(rf5.Payload))
 	}
-	sess5, err := ci5.Complete(rf5.Payload[0:32], rf5.Payload[32:64], rf5.Payload[64:80], rf5.Payload[80:144])
+	sess5, err := ci5.Complete(rf5.Payload[0:32], rf5.Payload[32:64], rf5.Payload[64:80], rf5.Payload[80:144], rf5.Version)
 	if err != nil {
 		t.Fatalf("ci5.Complete: %v", err)
 	}
@@ -560,13 +604,13 @@ func TestProtocolVersionNegotiationV5V6V7AndDowngradeReject(t *testing.T) {
 	if fOut5.Version != 5 || ch5.Version != 5 || ch5.Type != protocol.MsgAuthChallenge {
 		t.Fatalf("expected negotiated v5 AuthChallenge, outer=%d inner=%+v", fOut5.Version, ch5)
 	}
+	_ = c5.CloseNow()
 
 	// 2. Simulated future v7 client (range [6..7] + extension trailing bytes) -> negotiates down to v6!
 	c7, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{"graffiti.v1"}})
 	if err != nil {
 		t.Fatalf("dial v7: %v", err)
 	}
-	defer c7.CloseNow()
 	ci7, _ := e2e.NewClientInitiator("")
 	var init7 bytes.Buffer
 	init7.Write(ci7.ClientEcdhPub)
@@ -588,10 +632,13 @@ func TestProtocolVersionNegotiationV5V6V7AndDowngradeReject(t *testing.T) {
 	if sel7 != 6 {
 		t.Fatalf("expected selectedVersion=6, got %d", sel7)
 	}
+	_ = c7.CloseNow()
 
 	// 3. Disjoint future range [7..8] rejected cleanly.
-	cBad, _, _ := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{"graffiti.v1"}})
-	defer cBad.CloseNow()
+	cBad, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{"graffiti.v1"}})
+	if err != nil {
+		t.Fatalf("dial cBad: %v", err)
+	}
 	var initBad bytes.Buffer
 	initBad.Write(ci7.ClientEcdhPub)
 	initBad.Write(ci7.ClientRandom)
@@ -607,9 +654,13 @@ func TestProtocolVersionNegotiationV5V6V7AndDowngradeReject(t *testing.T) {
 	if fErrBad.Type != protocol.MsgError || !strings.Contains(string(fErrBad.Payload), "unsupported protocol range") {
 		t.Fatalf("expected ErrBadProtocol on disjoint range, got %+v (%q)", fErrBad, string(fErrBad.Payload))
 	}
+	_ = cBad.CloseNow()
 
 	// 4. Downgrade mismatch between E2EInit [5..6] and encrypted Hello [5..5] rejected cleanly.
-	cDowngrade, _, _ := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{"graffiti.v1"}})
+	cDowngrade, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{"graffiti.v1"}})
+	if err != nil {
+		t.Fatalf("dial cDowngrade: %v", err)
+	}
 	defer cDowngrade.CloseNow()
 	ciD, _ := e2e.NewClientInitiator("")
 	_ = cDowngrade.Write(ctx, websocket.MessageBinary, protocol.EncodeE2EInit(1, protocol.E2EInitMsg{
@@ -618,7 +669,7 @@ func TestProtocolVersionNegotiationV5V6V7AndDowngradeReject(t *testing.T) {
 	}))
 	_, rawRespD, _ := cDowngrade.Read(ctx)
 	rfD, _ := protocol.DecodeFrame(rawRespD)
-	sessD, _ := ciD.Complete(rfD.Payload[0:32], rfD.Payload[32:64], rfD.Payload[64:80], rfD.Payload[80:144])
+	sessD, _ := ciD.Complete(rfD.Payload[0:32], rfD.Payload[32:64], rfD.Payload[64:80], rfD.Payload[80:144], rfD.Version)
 	var badHello bytes.Buffer
 	_ = binary.Write(&badHello, binary.BigEndian, uint16(5))
 	badHello.WriteString("0.4.1")
@@ -636,6 +687,30 @@ func TestProtocolVersionNegotiationV5V6V7AndDowngradeReject(t *testing.T) {
 	fInD, _ := protocol.DecodeFrame(ptErrD)
 	if fInD.Type != protocol.MsgError || !strings.Contains(string(fInD.Payload), "protocol range mismatch") {
 		t.Fatalf("expected downgrade range mismatch error, got %+v (%q)", fInD, string(fInD.Payload))
+	}
+
+	// 5. Simulated MITM relay stripping E2EInit v6 [5..6] -> v5 [5..5]:
+	// server signs (5,5,5) while genuine client verifies (5,6,5) -> Ed25519 signature check MUST fail!
+	cStrip, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{"graffiti.v1"}})
+	if err != nil {
+		t.Fatalf("dial cStrip: %v", err)
+	}
+	defer cStrip.CloseNow()
+	ciReal, _ := e2e.NewClientInitiator("") // supports [5..6]
+	var strippedInit bytes.Buffer
+	strippedInit.Write(ciReal.ClientEcdhPub)
+	strippedInit.Write(ciReal.ClientRandom)
+	_ = binary.Write(&strippedInit, binary.BigEndian, uint16(0))
+	if err := cStrip.Write(ctx, websocket.MessageBinary, protocol.EncodeFrameVersion(5, protocol.MsgE2EInit, 1, strippedInit.Bytes())); err != nil {
+		t.Fatalf("write stripped E2EInit: %v", err)
+	}
+	_, rawStripResp, err := cStrip.Read(ctx)
+	if err != nil {
+		t.Fatalf("read stripped E2EResponse: %v", err)
+	}
+	rfStrip, _ := protocol.DecodeFrame(rawStripResp)
+	if _, err := ciReal.Complete(rfStrip.Payload[0:32], rfStrip.Payload[32:64], rfStrip.Payload[64:80], rfStrip.Payload[80:144], rfStrip.Version); err == nil {
+		t.Fatal("expected relay v6->v5 downgrade strip to fail Ed25519 signature verification")
 	}
 }
 
@@ -692,7 +767,7 @@ func TestSnapshotByteCapAndBroadcastUpdatePushSplit(t *testing.T) {
 	}
 
 	hub := NewHub(&cfg, logging.NewLogger("error"), st, nil, nil, nil, nil, nil)
-	cl := newClient(hub, nil, "127.0.0.1")
+	cl := newClient(hub, nil, "127.0.0.1", nil)
 	cl.world = worldCtxState{active: true, serverID: wctx.ServerID, backendID: wctx.BackendID, dimensionID: wctx.DimensionID}
 	cl.sub = chunkSub{active: true, minX: -2, maxX: 5, minZ: -2, maxZ: 2}
 	hub.addClient(cl)
@@ -723,7 +798,7 @@ drainBroadcast:
 	}
 
 	// 2. sendSnapshotBatches truncates cleanly at MaxSnapshotBytesPerSubscribe + appends ErrLimitExceeded.
-	cl.sendSnapshotBatches(ctx, 99, cRes.StoredLayers)
+	cl.sendSnapshotBatches(ctx, 99, cRes.StoredLayers, false)
 	var snapCount, snapLayers, errCount int
 drainSnap:
 	for {
@@ -744,5 +819,121 @@ drainSnap:
 	if snapCount == 0 || snapLayers >= 40 || errCount != 1 {
 		t.Fatalf("expected truncated snapshot (<40 layers) + 1 ErrLimitExceeded, got batches=%d layers=%d errs=%d",
 			snapCount, snapLayers, errCount)
+	}
+}
+
+func TestBroadcastAlignmentBoundedAckAndFrameGuards(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.MaxMessageBytes = 4096 // safe outbound ack cap = 2048
+
+	mr, err := mirrors.NewStore(filepath.Join(dir, "mirrors.json"))
+	if err != nil {
+		t.Fatalf("mirrors.NewStore: %v", err)
+	}
+	if _, err := mr.Add("pepeland", []string{"mc.pepeland.net:25565"}); err != nil {
+		t.Fatalf("mirrors.Add: %v", err)
+	}
+	wl, err := auth.NewWhitelistStore(filepath.Join(dir, "whitelist.json"))
+	if err != nil {
+		t.Fatalf("whitelist.NewStore: %v", err)
+	}
+	sess := auth.NewSessionStore(30*time.Minute, 12*time.Hour)
+	hub := NewHub(&cfg, logging.NewLogger("error"), nil, wl, nil, sess, mr, nil)
+
+	cl := newClient(hub, nil, "127.0.0.1", nil)
+	cl.world = worldCtxState{
+		active: true, serverID: 1, backendID: 1, dimensionID: "minecraft:overworld",
+		normalizedAddr: "mc.pepeland.net:25565",
+	}
+	cl.sub = chunkSub{active: true, minX: 0, maxX: 0, minZ: 0, maxZ: 0}
+	hub.addClient(cl)
+
+	// 1. BroadcastDrawing & BroadcastEdit stay index-aligned if leading stored layer fails toWireLayer.
+	mixed := []storage.StoredLayer{
+		{DrawingID: 10, AuthorUUID: "not-a-uuid", BlockX: 0, BlockZ: 0, ChunkX: 0, ChunkZ: 0, Width: 16, Height: 16},
+		{DrawingID: 10, AuthorUUID: "11111111-1111-1111-1111-111111111111", BlockX: 1, BlockZ: 1, ChunkX: 0, ChunkZ: 0, Width: 16, Height: 16},
+	}
+	hub.BroadcastDrawing(1, 1, "minecraft:overworld", mixed)
+	select {
+	case item := <-cl.sendCh:
+		f, _ := protocol.DecodeFrame(item.frame)
+		if f.Type != protocol.MsgUpdatePush || binary.BigEndian.Uint32(f.Payload[0:4]) != 1 {
+			t.Fatalf("expected 1 UpdatePush layer after skipped malformed UUID layer, got %+v", f)
+		}
+	default:
+		t.Fatal("expected UpdatePush in sendCh after BroadcastDrawing")
+	}
+
+	hub.BroadcastEdit(1, 1, "minecraft:overworld", 10, mixed)
+	var gotDelete, gotUpdate bool
+	for i := 0; i < 2; i++ {
+		select {
+		case item := <-cl.sendCh:
+			f, _ := protocol.DecodeFrame(item.frame)
+			if f.Type == protocol.MsgDeletePush {
+				gotDelete = true
+			} else if f.Type == protocol.MsgUpdatePush {
+				gotUpdate = true
+			}
+		default:
+		}
+	}
+	if !gotDelete || !gotUpdate {
+		t.Fatalf("expected DeletePush + aligned UpdatePush from BroadcastEdit (del=%v upd=%v)", gotDelete, gotUpdate)
+	}
+
+	// 2. Oversized admin ack returns ErrLimitExceeded cleanly instead of enqueuing > safe tunnel frame.
+	cl.enqueueBoundedAck(77, "mirror list", make([]byte, 3000))
+	select {
+	case item := <-cl.sendCh:
+		f, _ := protocol.DecodeFrame(item.frame)
+		if f.Type != protocol.MsgError || binary.BigEndian.Uint16(f.Payload[0:2]) != protocol.ErrLimitExceeded {
+			t.Fatalf("expected ErrLimitExceeded for oversized ack frame, got %+v", f)
+		}
+	default:
+		t.Fatal("expected ErrLimitExceeded in sendCh")
+	}
+
+	// 3. handleRestore resets context cleanly if the player's mirror was removed.
+	if _, err := mr.Remove("pepeland", nil, true); err != nil {
+		t.Fatalf("mirrors.Remove: %v", err)
+	}
+	cl.handleRestore(context.Background(), protocol.Frame{
+		Version:   protocol.ProtocolVersion,
+		Type:      protocol.MsgRestore,
+		RequestID: 88,
+		Payload:   []byte{protocol.RestoreActionList, 0, 0, 0, 0, 0, 0, 0, 0},
+	})
+	select {
+	case item := <-cl.sendCh:
+		f, _ := protocol.DecodeFrame(item.frame)
+		if f.Type != protocol.MsgError || binary.BigEndian.Uint16(f.Payload[0:2]) != protocol.ErrUnknownServer {
+			t.Fatalf("expected ErrUnknownServer in handleRestore after mirror removal, got %+v", f)
+		}
+	default:
+		t.Fatal("expected ErrUnknownServer from handleRestore")
+	}
+
+	// 4. handleFrame stops immediately (returns false) on strict username violation in MsgAuth.
+	authClient := newClient(hub, nil, "127.0.0.1", nil)
+	authClient.helloDone = true
+	authPayload := bytes.NewBuffer(nil)
+	authPayload.WriteByte(protocol.AuthModeMojang)
+	_ = binary.Write(authPayload, binary.BigEndian, uint16(len("bad user!")))
+	authPayload.WriteString("bad user!")
+	if cont := authClient.handleFrame(context.Background(), protocol.Frame{
+		Version: protocol.ProtocolVersion, Type: protocol.MsgAuth, RequestID: 99, Payload: authPayload.Bytes(),
+	}); cont {
+		t.Fatal("expected handleFrame to return false and close connection on invalid Mojang username")
+	}
+	select {
+	case item := <-authClient.sendCh:
+		f, _ := protocol.DecodeFrame(item.frame)
+		if f.Type != protocol.MsgError || binary.BigEndian.Uint16(f.Payload[0:2]) != protocol.ErrBadProtocol {
+			t.Fatalf("expected ErrBadProtocol close frame, got %+v", f)
+		}
+	default:
+		t.Fatal("expected close error frame on invalid username")
 	}
 }

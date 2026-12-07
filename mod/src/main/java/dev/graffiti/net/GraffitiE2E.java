@@ -46,7 +46,7 @@ public final class GraffitiE2E {
     private static final BigInteger BASE31 = BigInteger.valueOf(CODE_ALPHABET.length());
     private static final BigInteger U80_LIMIT = BigInteger.ONE.shiftLeft(INVITE_FINGERPRINT_BYTES * 8);
 
-    private static final byte[] TRANSCRIPT_DOMAIN = "graffiti-e2e-v1\0".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] TRANSCRIPT_DOMAIN = "graffiti-e2e-v2\0".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] KEY_INFO_DOMAIN = "graffiti-e2e-v1-keys\0".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] MOJANG_SERVER_ID_DOMAIN = "graffiti-mojang-v1\0".getBytes(StandardCharsets.US_ASCII);
 
@@ -246,10 +246,25 @@ public final class GraffitiE2E {
             byte[] serverEcdhPub32,
             byte[] serverRandom16,
             String roomCode) {
+        return handshakeTranscript(
+                nodePub32, clientEcdhPub32, clientRandom16, serverEcdhPub32, serverRandom16,
+                roomCode, GraffitiProtocol.PROTOCOL_MIN_VERSION, GraffitiProtocol.PROTOCOL_MAX_VERSION, GraffitiProtocol.PROTOCOL_MAX_VERSION);
+    }
+
+    public static byte[] handshakeTranscript(
+            byte[] nodePub32,
+            byte[] clientEcdhPub32,
+            byte[] clientRandom16,
+            byte[] serverEcdhPub32,
+            byte[] serverRandom16,
+            String roomCode,
+            int clientMinVersion,
+            int clientMaxVersion,
+            int selectedVersion) {
         byte[] codeBytes = (roomCode == null ? "" : roomCode).getBytes(StandardCharsets.UTF_8);
         try {
             ByteArrayOutputStream raw = new ByteArrayOutputStream(
-                    TRANSCRIPT_DOMAIN.length + KEY_SIZE * 3 + RANDOM_SIZE * 2 + 2 + codeBytes.length);
+                    TRANSCRIPT_DOMAIN.length + KEY_SIZE * 3 + RANDOM_SIZE * 2 + 2 + codeBytes.length + 6);
             DataOutputStream out = new DataOutputStream(raw);
             out.write(TRANSCRIPT_DOMAIN);
             out.write(nodePub32);
@@ -259,6 +274,9 @@ public final class GraffitiE2E {
             out.write(serverRandom16);
             out.writeShort(codeBytes.length);
             out.write(codeBytes);
+            out.writeShort(clientMinVersion);
+            out.writeShort(clientMaxVersion);
+            out.writeShort(selectedVersion);
             out.flush();
             return raw.toByteArray();
         } catch (IOException e) {
@@ -313,6 +331,10 @@ public final class GraffitiE2E {
     }
 
     public static ClientInitiator newInitiator(String roomCode) throws GeneralSecurityException {
+        return newInitiator(roomCode, GraffitiProtocol.PROTOCOL_MIN_VERSION, GraffitiProtocol.PROTOCOL_MAX_VERSION);
+    }
+
+    public static ClientInitiator newInitiator(String roomCode, int clientMinVersion, int clientMaxVersion) throws GeneralSecurityException {
         KeyPairGenerator kpg = KeyPairGenerator.getInstance("X25519");
         KeyPair kp = kpg.generateKeyPair();
         byte[] spki = kp.getPublic().getEncoded();
@@ -323,7 +345,7 @@ public final class GraffitiE2E {
         byte[] clientEcdhPub = Arrays.copyOfRange(spki, X25519_SPKI_PREFIX.length, spki.length);
         byte[] rnd = new byte[RANDOM_SIZE];
         SECURE_RANDOM.nextBytes(rnd);
-        return new ClientInitiator(kp, clientEcdhPub, rnd, roomCode == null ? "" : roomCode);
+        return new ClientInitiator(kp, clientEcdhPub, rnd, roomCode == null ? "" : roomCode, clientMinVersion, clientMaxVersion);
     }
 
     /** Одноразовый клиентский инициатор E2E-рукопожатия. */
@@ -332,12 +354,22 @@ public final class GraffitiE2E {
         private final byte[] clientEcdhPub;
         private final byte[] clientRandom;
         private final String roomCode;
+        private final int clientMinVersion;
+        private final int clientMaxVersion;
 
-        private ClientInitiator(KeyPair keyPair, byte[] clientEcdhPub, byte[] clientRandom, String roomCode) {
+        private ClientInitiator(
+                KeyPair keyPair,
+                byte[] clientEcdhPub,
+                byte[] clientRandom,
+                String roomCode,
+                int clientMinVersion,
+                int clientMaxVersion) {
             this.keyPair = keyPair;
             this.clientEcdhPub = clientEcdhPub;
             this.clientRandom = clientRandom;
             this.roomCode = roomCode;
+            this.clientMinVersion = clientMinVersion;
+            this.clientMaxVersion = clientMaxVersion;
         }
 
         public byte[] clientEcdhPub() {
@@ -352,11 +384,28 @@ public final class GraffitiE2E {
             return roomCode;
         }
 
+        public int clientMinVersion() {
+            return clientMinVersion;
+        }
+
+        public int clientMaxVersion() {
+            return clientMaxVersion;
+        }
+
         public Session complete(
                 byte[] nodePub32,
                 byte[] serverEcdhPub32,
                 byte[] serverRandom16,
                 byte[] signature64) throws GeneralSecurityException {
+            return complete(nodePub32, serverEcdhPub32, serverRandom16, signature64, clientMaxVersion);
+        }
+
+        public Session complete(
+                byte[] nodePub32,
+                byte[] serverEcdhPub32,
+                byte[] serverRandom16,
+                byte[] signature64,
+                int selectedVersion) throws GeneralSecurityException {
             if (nodePub32 == null || nodePub32.length != KEY_SIZE
                     || serverEcdhPub32 == null || serverEcdhPub32.length != KEY_SIZE
                     || serverRandom16 == null || serverRandom16.length != RANDOM_SIZE
@@ -364,14 +413,15 @@ public final class GraffitiE2E {
                 throw new GeneralSecurityException("Malformed E2EResponse key material");
             }
 
-            // 1. Проверяем Ed25519 подпись узла по полному транскрипту рукопожатия.
+            // 1. Проверяем Ed25519 подпись узла по полному транскрипту рукопожатия (включая версии протокола).
             byte[] edSpki = new byte[ED25519_SPKI_PREFIX.length + KEY_SIZE];
             System.arraycopy(ED25519_SPKI_PREFIX, 0, edSpki, 0, ED25519_SPKI_PREFIX.length);
             System.arraycopy(nodePub32, 0, edSpki, ED25519_SPKI_PREFIX.length, KEY_SIZE);
             PublicKey nodeEdKey = KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(edSpki));
 
             byte[] transcript = handshakeTranscript(
-                    nodePub32, clientEcdhPub, clientRandom, serverEcdhPub32, serverRandom16, roomCode);
+                    nodePub32, clientEcdhPub, clientRandom, serverEcdhPub32, serverRandom16,
+                    roomCode, clientMinVersion, clientMaxVersion, selectedVersion);
             Signature verifier = Signature.getInstance("Ed25519");
             verifier.initVerify(nodeEdKey);
             verifier.update(transcript);

@@ -8,9 +8,9 @@ import (
 	"strings"
 )
 
-// DefaultTrustedProxies возвращает список доверенных прокси по умолчанию (loopback + bridge Docker).
+// DefaultTrustedProxies возвращает список доверенных прокси по умолчанию (loopback + bridge Docker/Podman).
 func DefaultTrustedProxies() []string {
-	return []string{"127.0.0.1/32", "::1/128", "172.16.0.0/12"}
+	return []string{"127.0.0.1/32", "::1/128", "172.16.0.0/12", "10.88.0.0/16", "10.89.0.0/16"}
 }
 
 // TrustedProxies содержит проверенный набор CIDR-префиксов прокси-серверов,
@@ -116,6 +116,22 @@ func ResolveRemoteAddr(r *http.Request, trusted *TrustedProxies) string {
 		}
 	}
 	return peerAddr.String()
+}
+
+// UntrustedProxyHeaderPeer сообщает адрес непосредственного TCP-пира, если он прислал
+// заголовки X-Forwarded-For или X-Real-IP, но не входит в trusted.
+func UntrustedProxyHeaderPeer(r *http.Request, trusted *TrustedProxies) (string, bool) {
+	if r == nil || (r.Header.Get("X-Forwarded-For") == "" && r.Header.Get("X-Real-IP") == "") {
+		return "", false
+	}
+	peerAddr, ok := ParseAddrHost(r.RemoteAddr)
+	if !ok {
+		return "", false
+	}
+	if trusted != nil && trusted.Contains(peerAddr) {
+		return "", false
+	}
+	return peerAddr.String(), true
 }
 
 // IsLoopbackHost проверяет, указывает ли адрес прослушивания (host:port) на loopback-интерфейс.

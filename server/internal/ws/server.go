@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -25,6 +26,7 @@ import (
 const (
 	defaultMaxClients      = 1024
 	defaultMaxClientsPerIP = 16
+	defaultMaxPreAuthPerIP = 3
 	defaultPreAuthTimeout  = 12 * time.Second
 	defaultIdleReadTimeout = 180 * time.Second
 )
@@ -46,6 +48,7 @@ type Hub struct {
 	maxClients      int
 	maxClientsPerIP int
 	maxPreAuthConns int
+	maxPreAuthPerIP int
 	preAuthTimeout  time.Duration
 	idleReadTimeout time.Duration
 	trustedProxies  *e2e.TrustedProxies
@@ -54,12 +57,15 @@ type Hub struct {
 	nodeCode string
 	nodeName string
 
-	mu           sync.RWMutex
-	clients      map[*Client]struct{}
-	activeConns  int
-	preAuthConns int
-	ipConns      map[string]int
-	connectRL    map[string]*ipConnBucket
+	mu                     sync.RWMutex
+	clients                map[*Client]struct{}
+	clientWG               sync.WaitGroup
+	activeConns            int
+	preAuthConns           int
+	preAuthIPConns         map[string]int
+	ipConns                map[string]int
+	connectRL              map[string]*ipConnBucket
+	lastUntrustedProxyWarn atomic.Int64
 }
 
 type ipConnBucket struct {
@@ -107,7 +113,7 @@ func NewHub(
 		}
 	}
 
-	maxPreAuth := 16
+	maxPreAuth := 32
 	var trusted *e2e.TrustedProxies
 	if cfg != nil {
 		if cfg.MaxPreAuthConns > 0 {
@@ -136,11 +142,13 @@ func NewHub(
 		maxClients:      defaultMaxClients,
 		maxClientsPerIP: defaultMaxClientsPerIP,
 		maxPreAuthConns: maxPreAuth,
+		maxPreAuthPerIP: defaultMaxPreAuthPerIP,
 		preAuthTimeout:  defaultPreAuthTimeout,
 		idleReadTimeout: defaultIdleReadTimeout,
 		trustedProxies:  trusted,
 		nodeName:        initNodeName,
 		clients:         make(map[*Client]struct{}),
+		preAuthIPConns:  make(map[string]int),
 		ipConns:         make(map[string]int),
 		connectRL:       make(map[string]*ipConnBucket),
 	}
@@ -189,7 +197,7 @@ func (h *Hub) SetNodeMetadata(code, nodeName string, maxClients int) {
 	h.nodeMu.Unlock()
 	if maxClients > 0 {
 		h.mu.Lock()
-		h.maxClients = maxClients
+		h.maxClients = maxClients + 4
 		h.mu.Unlock()
 	}
 }
@@ -230,12 +238,30 @@ func (h *Hub) Start() error {
 	return nil
 }
 
-// Shutdown корректно закрывает все активные WebSocket-соединения и HTTP-сервер.
+// Shutdown корректно закрывает все активные WebSocket-соединения и HTTP-сервер,
+// ожидая завершения обработчиков перед закрытием БД.
 func (h *Hub) Shutdown(ctx context.Context) error {
 	for _, c := range h.snapshotClients() {
 		c.closeWith(websocket.StatusGoingAway, "server shutting down")
 	}
-	return h.httpServer.Shutdown(ctx)
+	var err error
+	if h.httpServer != nil {
+		err = h.httpServer.Shutdown(ctx)
+	}
+	done := make(chan struct{})
+	go func() {
+		h.clientWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return err
+	case <-ctx.Done():
+		if err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
 }
 
 // KickUUID немедленно разрывает активные сессии игрока (например, при удалении из whitelist).
@@ -296,27 +322,34 @@ func (h *Hub) NotifyBackendMerged(sourceID, targetID int64, targetName string) i
 	return notified
 }
 
-// BroadcastDrawing рассылает новый рисунок только подписанным клиентам из того же server/backend/dimension.
-func (h *Hub) BroadcastDrawing(serverID, backendID int64, dimensionID string, stored []storage.StoredLayer) {
-	if len(stored) == 0 {
-		return
-	}
-
+func (h *Hub) prepareBroadcastLayers(stored []storage.StoredLayer) ([]storage.StoredLayer, []protocol.WireLayer) {
+	validStored := make([]storage.StoredLayer, 0, len(stored))
 	wireLayers := make([]protocol.WireLayer, 0, len(stored))
 	for _, sl := range stored {
 		wl, err := toWireLayer(sl)
 		if err != nil {
 			continue
 		}
+		validStored = append(validStored, sl)
 		wireLayers = append(wireLayers, wl)
 	}
+	return validStored, wireLayers
+}
+
+// BroadcastDrawing рассылает новый рисунок только подписанным клиентам из того же server/backend/dimension.
+func (h *Hub) BroadcastDrawing(serverID, backendID int64, dimensionID string, stored []storage.StoredLayer) {
+	if len(stored) == 0 {
+		return
+	}
+
+	validStored, wireLayers := h.prepareBroadcastLayers(stored)
 	if len(wireLayers) == 0 {
 		return
 	}
 
 	maxCount, maxBytes := snapshotBatchLimits(h.cfg)
 	for _, c := range h.snapshotClients() {
-		filtered := c.filterSubscribedLayers(serverID, backendID, dimensionID, stored, wireLayers)
+		filtered := c.filterSubscribedLayers(serverID, backendID, dimensionID, validStored, wireLayers)
 		if len(filtered) > 0 {
 			for _, batch := range packWireLayerBatches(filtered, maxCount, maxBytes) {
 				c.enqueue(protocol.EncodeUpdatePush(protocol.UpdatePushMsg{Layers: batch}))
@@ -340,19 +373,14 @@ func (h *Hub) BroadcastDelete(serverID, backendID int64, dimensionID string, dra
 // даже там, где новых слоёв в подписке нет.
 func (h *Hub) BroadcastEdit(serverID, backendID int64, dimensionID string, drawingID int64, stored []storage.StoredLayer) {
 	deleteFrame := protocol.EncodeDeletePush(protocol.DeletePushMsg{DrawingID: drawingID})
-	wireLayers := make([]protocol.WireLayer, 0, len(stored))
-	for _, sl := range stored {
-		if wl, err := toWireLayer(sl); err == nil {
-			wireLayers = append(wireLayers, wl)
-		}
-	}
+	validStored, wireLayers := h.prepareBroadcastLayers(stored)
 	maxCount, maxBytes := snapshotBatchLimits(h.cfg)
 	for _, c := range h.snapshotClients() {
 		if !c.matchesWorld(serverID, backendID, dimensionID) {
 			continue
 		}
 		c.enqueue(deleteFrame)
-		if filtered := c.filterSubscribedLayers(serverID, backendID, dimensionID, stored, wireLayers); len(filtered) > 0 {
+		if filtered := c.filterSubscribedLayers(serverID, backendID, dimensionID, validStored, wireLayers); len(filtered) > 0 {
 			for _, batch := range packWireLayerBatches(filtered, maxCount, maxBytes) {
 				c.enqueue(protocol.EncodeUpdatePush(protocol.UpdatePushMsg{Layers: batch}))
 			}
@@ -514,17 +542,35 @@ func (h *Hub) ServeStream(ctx context.Context, conn FrameConn, clientAddr string
 		_ = conn.Close(websocket.StatusTryAgainLater, msg)
 		return
 	}
-	client := newClient(h, conn, clientAddr)
+	clientCtx, clientCancel := context.WithCancel(ctx)
+	defer clientCancel()
+	client := newClient(h, conn, clientAddr, clientCancel)
 	defer h.releaseConnSlot(clientAddr, client)
 
+	h.clientWG.Add(1)
+	defer h.clientWG.Done()
 	h.addClient(client)
 	defer h.removeClient(client)
 
-	client.run(ctx)
+	client.run(clientCtx)
+}
+
+func (h *Hub) resolveClientIP(r *http.Request) string {
+	if peer, untrusted := e2e.UntrustedProxyHeaderPeer(r, h.trustedProxies); untrusted && h.log != nil {
+		nowSec := time.Now().Unix()
+		prevSec := h.lastUntrustedProxyWarn.Load()
+		if nowSec-prevSec >= 60 && h.lastUntrustedProxyWarn.CompareAndSwap(prevSec, nowSec) {
+			h.log.Warn("ignoring forwarded IP headers from untrusted peer",
+				"peer", peer,
+				"hint", "add proxy CIDR to trusted_proxies if running behind a reverse proxy",
+			)
+		}
+	}
+	return e2e.ResolveRemoteAddr(r, h.trustedProxies)
 }
 
 func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
-	clientIP := e2e.ResolveRemoteAddr(r, h.trustedProxies)
+	clientIP := h.resolveClientIP(r)
 	if !h.allowConnectRate(clientIP) {
 		http.Error(w, "too many connection attempts from your IP", http.StatusTooManyRequests)
 		return
@@ -546,12 +592,16 @@ func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(h.cfg.MaxMessageBytes + 128)
 
-	client := newClient(h, newWSFrameConn(conn), clientIP)
+	clientCtx, clientCancel := context.WithCancel(r.Context())
+	defer clientCancel()
+	client := newClient(h, newWSFrameConn(conn), clientIP, clientCancel)
 	defer h.releaseConnSlot(clientIP, client)
+	h.clientWG.Add(1)
+	defer h.clientWG.Done()
 	h.addClient(client)
 	defer h.removeClient(client)
 
-	client.run(r.Context())
+	client.run(clientCtx)
 }
 
 func (h *Hub) allowConnectRate(clientIP string) bool {
@@ -595,21 +645,33 @@ func (h *Hub) reserveConnSlot(clientIP string) (int, string) {
 	if h.maxPreAuthConns > 0 && h.preAuthConns >= h.maxPreAuthConns {
 		return http.StatusServiceUnavailable, "too many unauthenticated handshakes in progress"
 	}
+	if h.maxPreAuthPerIP > 0 && limitKey != "" && h.preAuthIPConns[limitKey] >= h.maxPreAuthPerIP {
+		return http.StatusTooManyRequests, "too many unauthenticated connections from your IP"
+	}
 	if h.maxClientsPerIP > 0 && limitKey != "" && h.ipConns[limitKey] >= h.maxClientsPerIP {
 		return http.StatusTooManyRequests, "too many concurrent connections from your IP"
 	}
 	h.activeConns++
 	h.preAuthConns++
 	if limitKey != "" {
+		h.preAuthIPConns[limitKey]++
 		h.ipConns[limitKey]++
 	}
 	return 0, ""
 }
 
-func (h *Hub) releasePreAuthSlot() {
+func (h *Hub) releasePreAuthSlot(clientIP string) {
+	limitKey := e2e.NormalizeIPLimitKey(clientIP)
 	h.mu.Lock()
 	if h.preAuthConns > 0 {
 		h.preAuthConns--
+	}
+	if limitKey != "" {
+		if n := h.preAuthIPConns[limitKey]; n <= 1 {
+			delete(h.preAuthIPConns, limitKey)
+		} else {
+			h.preAuthIPConns[limitKey] = n - 1
+		}
 	}
 	h.mu.Unlock()
 }
@@ -621,8 +683,17 @@ func (h *Hub) releaseConnSlot(clientIP string, client *Client) {
 	if h.activeConns > 0 {
 		h.activeConns--
 	}
-	if stillPreAuth && h.preAuthConns > 0 {
-		h.preAuthConns--
+	if stillPreAuth {
+		if h.preAuthConns > 0 {
+			h.preAuthConns--
+		}
+		if limitKey != "" {
+			if n := h.preAuthIPConns[limitKey]; n <= 1 {
+				delete(h.preAuthIPConns, limitKey)
+			} else {
+				h.preAuthIPConns[limitKey] = n - 1
+			}
+		}
 	}
 	if limitKey != "" {
 		if n := h.ipConns[limitKey]; n <= 1 {

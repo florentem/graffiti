@@ -112,19 +112,28 @@ func TestE2ESessionEncryptDecryptAndRejectTamper(t *testing.T) {
 		t.Fatalf("NewClientInitiator: %v", err)
 	}
 
-	srvSess, srvEcdhPub, srvRnd, sig, err := AcceptHandshake(id, ci.ClientEcdhPub, ci.ClientRandom, "K7M4P2")
+	srvSess, srvEcdhPub, srvRnd, sig, err := AcceptHandshake(id, ci.ClientEcdhPub, ci.ClientRandom, "K7M4P2", 5, 6, 6)
 	if err != nil {
 		t.Fatalf("AcceptHandshake: %v", err)
 	}
 
-	cliSess, err := ci.Complete(id.PubKey, srvEcdhPub, srvRnd, sig)
+	cliSess, err := ci.Complete(id.PubKey, srvEcdhPub, srvRnd, sig, 6)
 	if err != nil {
 		t.Fatalf("ClientInitiator.Complete: %v", err)
 	}
 
+	// Relay downgrade tamper (client offered [5..6], relay forged v5 [5..5]) must fail signature!
+	_, srvEcdhDowngrade, srvRndDowngrade, sigDowngrade, err := AcceptHandshake(id, ci.ClientEcdhPub, ci.ClientRandom, "K7M4P2", 5, 5, 5)
+	if err != nil {
+		t.Fatalf("AcceptHandshake downgrade sim: %v", err)
+	}
+	if _, err := ci.Complete(id.PubKey, srvEcdhDowngrade, srvRndDowngrade, sigDowngrade, 5); err == nil {
+		t.Fatal("expected Ed25519 verification failure when signed client version range mismatches [5..6] vs [5..5]")
+	}
+
 	// Wrong room code must fail signature verification cleanly.
 	ciWrong, _ := NewClientInitiator("XXXXXX")
-	if _, err := ciWrong.Complete(id.PubKey, srvEcdhPub, srvRnd, sig); err == nil {
+	if _, err := ciWrong.Complete(id.PubKey, srvEcdhPub, srvRnd, sig, 6); err == nil {
 		t.Fatal("expected signature verification failure on wrong client transcript")
 	}
 
@@ -133,7 +142,7 @@ func TestE2ESessionEncryptDecryptAndRejectTamper(t *testing.T) {
 		t.Fatalf("MojangServerID mismatch: cli=%q srv=%q", cliSess.MojangServerID(), srvSess.MojangServerID())
 	}
 	ciDiffRoom, _ := NewClientInitiator("XXXXXX")
-	srvDiffRoom, _, _, _, _ := AcceptHandshake(id, ciDiffRoom.ClientEcdhPub, ciDiffRoom.ClientRandom, "XXXXXX")
+	srvDiffRoom, _, _, _, _ := AcceptHandshake(id, ciDiffRoom.ClientEcdhPub, ciDiffRoom.ClientRandom, "XXXXXX", 5, 6, 6)
 	if srvDiffRoom.MojangServerID() == srvSess.MojangServerID() {
 		t.Fatal("expected MojangServerID to differ per handshake/room")
 	}
@@ -177,7 +186,7 @@ func TestE2ESessionEncryptDecryptAndRejectTamper(t *testing.T) {
 	}
 
 	// Sanity check HKDF testability: zeroed EC scalar fails
-	if _, err := newSessionFromSharedSecret(true, make([]byte, 32), id.PubKey, ci.ClientEcdhPub, ci.ClientRandom, srvEcdhPub, srvRnd, ""); err == nil {
+	if _, err := newSessionFromSharedSecret(true, make([]byte, 32), id.PubKey, ci.ClientEcdhPub, ci.ClientRandom, srvEcdhPub, srvRnd, "", 5, 6, 6); err == nil {
 		t.Fatal("expected all-zero shared secret rejection")
 	}
 }
@@ -207,12 +216,12 @@ func TestCrossLanguageDeterministicVectors(t *testing.T) {
 	if inv, err := FormatInviteCode("K7M4P2", nodePub); err != nil || inv != "K7M4P2-2WRKEZ588GKQCD6XG" {
 		t.Fatalf("FormatInviteCode = %q, %v", inv, err)
 	}
-	transcript := HandshakeTranscript(nodePub, clientEcdh, clientRnd, serverEcdh, serverRnd, "K7M4P2")
+	transcript := HandshakeTranscript(nodePub, clientEcdh, clientRnd, serverEcdh, serverRnd, "K7M4P2", 5, 6, 6)
 	sum := sha256.Sum256(transcript)
-	if hex.EncodeToString(sum[:]) != "2c723a3443a841c7786df51f29160bd0e727922eca13b208e43b508d078597e2" {
+	if hex.EncodeToString(sum[:]) != "899f173cfd6eef98ad3da16f45d336c594fda8865950fca625f3dd7deb459a53" {
 		t.Fatalf("Transcript SHA-256 = %x", sum[:])
 	}
-	if got := DeriveMojangServerID(transcript); got != "b83bac5041f476946d8fe1a2cb877a1d" {
+	if got := DeriveMojangServerID(transcript); got != "a385d9e32e2f9a8f5b67770f95f36a65" {
 		t.Fatalf("DeriveMojangServerID = %q", got)
 	}
 }

@@ -43,3 +43,23 @@ func BackupSQLite(ctx context.Context, db *sql.DB, destPath string) error {
 	}
 	return nil
 }
+
+// OpenReadOnlySQLite opens a concurrent read-only pool over an initialized WAL SQLite database.
+func OpenReadOnlySQLite(ctx context.Context, dbPath string) (*sql.DB, error) {
+	trimmed := strings.TrimSpace(dbPath)
+	if trimmed == "" || trimmed == ":memory:" || strings.HasPrefix(trimmed, "file::memory:") {
+		return nil, nil
+	}
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=query_only(ON)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)", trimmed)
+	roDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open read-only SQLite: %w", err)
+	}
+	roDB.SetMaxOpenConns(4)
+	roDB.SetMaxIdleConns(4)
+	if err := roDB.PingContext(ctx); err != nil {
+		_ = roDB.Close()
+		return nil, fmt.Errorf("ping read-only SQLite: %w", err)
+	}
+	return roDB, nil
+}

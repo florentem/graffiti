@@ -26,6 +26,8 @@ const (
 	rconMaxPacketLen   = 4096
 	rconMaxBodyChunk   = 3800
 	rconMaxConns       = 8
+	rconMaxConnsPerIP  = 2
+	rconPreAuthTimeout = 10 * time.Second
 	rconReadTimeout    = 2 * time.Minute
 	rconWriteTimeout   = 10 * time.Second
 	rconMinPasswordLen = 8
@@ -50,10 +52,11 @@ type RconServer struct {
 	passHash [32]byte
 	log      *slog.Logger
 
-	mu     sync.Mutex
-	conns  map[net.Conn]struct{}
-	closed bool
-	wg     sync.WaitGroup
+	mu      sync.Mutex
+	conns   map[net.Conn]struct{}
+	ipConns map[string]int
+	closed  bool
+	wg      sync.WaitGroup
 
 	authMu    sync.Mutex
 	authFails map[string]rconAuthAttempt
@@ -71,12 +74,16 @@ func StartRconServer(ctx context.Context, listenAddr, password string, allowRemo
 	if err != nil {
 		return nil, fmt.Errorf("rcon listen %s: %w", listenAddr, err)
 	}
+	if allowRemote {
+		log.Warn("RCON remote access enabled without TLS transport encryption — bind behind SSH tunnel, WireGuard, or firewall", "addr", ln.Addr().String())
+	}
 	rs := &RconServer{
 		ln:        ln,
 		exec:      exec,
 		passHash:  sha256.Sum256([]byte(password)),
 		log:       log,
 		conns:     make(map[net.Conn]struct{}),
+		ipConns:   make(map[string]int),
 		authFails: make(map[string]rconAuthAttempt),
 	}
 	log.Info("RCON server started", "addr", ln.Addr().String())
@@ -143,25 +150,31 @@ func (rs *RconServer) acceptLoop(ctx context.Context) {
 		}
 
 		rs.mu.Lock()
-		if rs.closed || len(rs.conns) >= rconMaxConns {
+		if rs.closed || len(rs.conns) >= rconMaxConns || rs.ipConns[ipKey] >= rconMaxConnsPerIP {
 			rs.mu.Unlock()
 			_ = conn.Close()
 			continue
 		}
 		rs.conns[conn] = struct{}{}
+		rs.ipConns[ipKey]++
 		rs.mu.Unlock()
 
 		rs.wg.Add(1)
-		go func(c net.Conn) {
+		go func(c net.Conn, ip string) {
 			defer rs.wg.Done()
 			defer func() {
 				rs.mu.Lock()
 				delete(rs.conns, c)
+				if n := rs.ipConns[ip] - 1; n > 0 {
+					rs.ipConns[ip] = n
+				} else {
+					delete(rs.ipConns, ip)
+				}
 				rs.mu.Unlock()
 				_ = c.Close()
 			}()
 			rs.handleConn(ctx, c)
-		}(conn)
+		}(conn, ipKey)
 	}
 }
 
@@ -174,7 +187,11 @@ func (rs *RconServer) handleConn(ctx context.Context, conn net.Conn) {
 		if ctx.Err() != nil {
 			return
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(rconReadTimeout))
+		deadline := rconPreAuthTimeout
+		if authed {
+			deadline = rconReadTimeout
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(deadline))
 		reqID, pType, body, err := readRconPacket(conn)
 		if err != nil {
 			return

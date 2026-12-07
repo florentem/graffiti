@@ -768,12 +768,31 @@ func TestDeletedDrawingsRetentionByteQuotaAndPurge(t *testing.T) {
 		t.Fatalf("expected FIFO trash cap to keep exactly 3 drawings/layers, got drawings=%d layers=%d", drawingRows, layerRows)
 	}
 
-	// Админское удаление учитывается в MaxBytesPerPlayer до TTL, чтобы обойти квоту байт было нельзя.
-	resAdmin, err := st.CreateDrawing(ctx, CreateDrawingParams{
+	// Удаление активного рисунка освобождает активную квоту MaxBytesPerPlayer,
+	// тогда как корзина отдельно ограничивается через DeleteDrawingWithRetention и TTL.
+	resActive, err := st.CreateDrawing(ctx, CreateDrawingParams{
 		AuthorUUID: alex, AuthorName: "Alex",
 		ServerID: wctx.ServerID, BackendID: wctx.BackendID, DimensionID: wctx.DimensionID,
 		MaxLayersPerDrawing: 10, MaxTexelsPerDrawing: 10000,
-		MaxDrawingsPerPlayer: 1, MaxTexelsPerPlayer: 100000, MaxBytesPerPlayer: 64 * 1024,
+		MaxDrawingsPerPlayer: 2, MaxTexelsPerPlayer: 100000, MaxBytesPerPlayer: 1, // test lower byte limit after seeding
+		MaxLayersPerFace: 8, MaxLayersPerBlock: 24, MinResolution: 1, MaxResolution: 64,
+		Layers: []LayerInput{{
+			BlockX: 2, BlockY: 64, BlockZ: 2, SurfaceID: 0, Face: 2,
+			QuadVerts: MakeUnitFaceQuadVerts(2), TexelFormat: TexelFormatRGBA8BinaryAlpha,
+			Width: 16, Height: 16, BlockHash: 1, Texels: blob,
+		}},
+	})
+	if !errors.Is(err, ErrLimitBytes) {
+		t.Fatalf("expected ErrLimitBytes for tiny active limit, got %v", err)
+	}
+	_ = resActive
+
+	// Заполним квоту активных байтов ровно на 1 рисунок, затем удалим его и убедимся, что место освободилось сразу.
+	resOne, err := st.CreateDrawing(ctx, CreateDrawingParams{
+		AuthorUUID: alex, AuthorName: "Alex",
+		ServerID: wctx.ServerID, BackendID: wctx.BackendID, DimensionID: wctx.DimensionID,
+		MaxLayersPerDrawing: 10, MaxTexelsPerDrawing: 10000,
+		MaxDrawingsPerPlayer: 5, MaxTexelsPerPlayer: 100000, MaxBytesPerPlayer: 256,
 		MaxLayersPerFace: 8, MaxLayersPerBlock: 24, MinResolution: 1, MaxResolution: 64,
 		Layers: []LayerInput{{
 			BlockX: 2, BlockY: 64, BlockZ: 2, SurfaceID: 0, Face: 2,
@@ -782,25 +801,39 @@ func TestDeletedDrawingsRetentionByteQuotaAndPurge(t *testing.T) {
 		}},
 	})
 	if err != nil {
-		t.Fatalf("CreateDrawing before admin delete: %v", err)
+		t.Fatalf("CreateDrawing before quota free test: %v", err)
 	}
-	if _, err := st.DeleteDrawing(ctx, resAdmin.DrawingID, admin, true, wctx.ServerID, wctx.BackendID, wctx.DimensionID); err != nil {
-		t.Fatalf("admin delete: %v", err)
-	}
-	_, err = st.CreateDrawing(ctx, CreateDrawingParams{
+	if _, err := st.CreateDrawing(ctx, CreateDrawingParams{
 		AuthorUUID: alex, AuthorName: "Alex",
 		ServerID: wctx.ServerID, BackendID: wctx.BackendID, DimensionID: wctx.DimensionID,
 		MaxLayersPerDrawing: 10, MaxTexelsPerDrawing: 10000,
-		MaxDrawingsPerPlayer: 5, MaxTexelsPerPlayer: 100000, MaxBytesPerPlayer: resAdmin.StoredBytes * 2,
+		MaxDrawingsPerPlayer: 5, MaxTexelsPerPlayer: 100000, MaxBytesPerPlayer: resOne.StoredBytes,
 		MaxLayersPerFace: 8, MaxLayersPerBlock: 24, MinResolution: 1, MaxResolution: 64,
 		Layers: []LayerInput{{
 			BlockX: 3, BlockY: 64, BlockZ: 3, SurfaceID: 0, Face: 2,
 			QuadVerts: MakeUnitFaceQuadVerts(2), TexelFormat: TexelFormatRGBA8BinaryAlpha,
 			Width: 16, Height: 16, BlockHash: 1, Texels: blob,
 		}},
-	})
-	if !errors.Is(err, ErrLimitBytes) {
-		t.Fatalf("expected ErrLimitBytes when soft-deleted + active exceed MaxBytesPerPlayer, got %v", err)
+	}); !errors.Is(err, ErrLimitBytes) {
+		t.Fatalf("expected ErrLimitBytes at active quota limit, got %v", err)
+	}
+	if _, err := st.DeleteDrawingWithRetention(ctx, resOne.DrawingID, alex, false,
+		wctx.ServerID, wctx.BackendID, wctx.DimensionID, 5, 16*1024, 0); err != nil {
+		t.Fatalf("soft-delete active drawing: %v", err)
+	}
+	if _, err := st.CreateDrawing(ctx, CreateDrawingParams{
+		AuthorUUID: alex, AuthorName: "Alex",
+		ServerID: wctx.ServerID, BackendID: wctx.BackendID, DimensionID: wctx.DimensionID,
+		MaxLayersPerDrawing: 10, MaxTexelsPerDrawing: 10000,
+		MaxDrawingsPerPlayer: 5, MaxTexelsPerPlayer: 100000, MaxBytesPerPlayer: resOne.StoredBytes,
+		MaxLayersPerFace: 8, MaxLayersPerBlock: 24, MinResolution: 1, MaxResolution: 64,
+		Layers: []LayerInput{{
+			BlockX: 3, BlockY: 64, BlockZ: 3, SurfaceID: 0, Face: 2,
+			QuadVerts: MakeUnitFaceQuadVerts(2), TexelFormat: TexelFormatRGBA8BinaryAlpha,
+			Width: 16, Height: 16, BlockHash: 1, Texels: blob,
+		}},
+	}); err != nil {
+		t.Fatalf("expected CreateDrawing to succeed after deleting previous drawing freed MaxBytesPerPlayer, got %v", err)
 	}
 
 	// Состарим deleted_at и проверим PurgeExpiredDeletedDrawings.
@@ -811,7 +844,7 @@ func TestDeletedDrawingsRetentionByteQuotaAndPurge(t *testing.T) {
 	if err != nil || purged != 4 {
 		t.Fatalf("expected 4 purged expired drawings, got purged=%d err=%v", purged, err)
 	}
-	_ = st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM layers`).Scan(&layerRows)
+	_ = st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM layers WHERE drawing_id IN (SELECT id FROM drawings WHERE deleted_at IS NOT NULL)`).Scan(&layerRows)
 	if layerRows != 0 {
 		t.Fatalf("expected all expired layers deleted, remaining=%d", layerRows)
 	}
@@ -899,5 +932,60 @@ func TestSingleUntrustedPlayerCannotPoisonOrSplitBackend(t *testing.T) {
 	_ = st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM backends WHERE server_id = ?`, p1.ServerID).Scan(&backendCount)
 	if backendCount != 1 {
 		t.Fatalf("expected still 1 backend, got %d", backendCount)
+	}
+}
+
+func TestDecodedCanvasAreaCapRejectsTransparentLayerBomb(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "area-cap.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	wctx, err := st.ResolveWorldContext(ctx, WorldContextRequest{
+		ServerName: "srv", DimensionID: "minecraft:overworld", BiomeZoomSeed: 1,
+		MatchThreshold: 10, MismatchThreshold: 100, TrustedWriter: true,
+	})
+	if err != nil {
+		t.Fatalf("ResolveWorldContext: %v", err)
+	}
+
+	// 70 layers x 64x64 transparent texels (0 opaque texels) -> 286,720 total pixels > cap 262,144!
+	emptyTexels := makeCompressedRGBA(64, 0, false)
+	layers := make([]LayerInput, 0, 70)
+	for i := 0; i < 70; i++ {
+		layers = append(layers, LayerInput{
+			BlockX:      int32(i),
+			BlockY:      64,
+			BlockZ:      0,
+			SurfaceID:   0,
+			Face:        2,
+			QuadVerts:   MakeUnitFaceQuadVerts(2),
+			TexelFormat: TexelFormatRGBA8BinaryAlpha,
+			Width:       64,
+			Height:      64,
+			BlockHash:   1,
+			Texels:      emptyTexels,
+		})
+	}
+	_, err = st.CreateDrawing(ctx, CreateDrawingParams{
+		AuthorUUID:           "11111111-1111-1111-1111-111111111111",
+		AuthorName:           "BombTester",
+		ServerID:             wctx.ServerID,
+		BackendID:            wctx.BackendID,
+		DimensionID:          wctx.DimensionID,
+		MaxLayersPerDrawing:  128,
+		MaxTexelsPerDrawing:  10000,
+		MaxDrawingsPerPlayer: 10,
+		MaxTexelsPerPlayer:   100000,
+		MaxLayersPerFace:     8,
+		MaxLayersPerBlock:    24,
+		MinResolution:        1,
+		MaxResolution:        64,
+		Layers:               layers,
+	})
+	if !errors.Is(err, ErrInvalidLayerData) {
+		t.Fatalf("expected ErrInvalidLayerData on transparent decoded area bomb, got %v", err)
 	}
 }

@@ -21,10 +21,13 @@ services:
     mem_limit: 512m
     pids_limit: 128
     environment:
+      GOMEMLIMIT: "400MiB"
       GRAFFITI_MODE: "relay"
       GRAFFITI_LISTEN_ADDR: "0.0.0.0:8080"
       GRAFFITI_DATA_DIR: "/data"
       GRAFFITI_LOG_LEVEL: "${GRAFFITI_LOG_LEVEL:-info}"
+      GRAFFITI_TRUSTED_PROXIES: "${GRAFFITI_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.16.0.0/12,10.88.0.0/16,10.89.0.0/16}"
+      GRAFFITI_RELAY_PUBLIC_HOST: "${GRAFFITI_RELAY_PUBLIC_HOST:-}"
     expose:
       - "8080"
     volumes:
@@ -63,6 +66,7 @@ services:
       graffiti-relay:
         condition: service_healthy
     environment:
+      GOMEMLIMIT: "400MiB"
       GRAFFITI_MODE: "node"
       GRAFFITI_LISTEN_ADDR: "127.0.0.1:8080"
       GRAFFITI_DATA_DIR: "/data"

@@ -521,19 +521,31 @@ func (e *Executor) execBackup(ctx context.Context, args []string) (string, error
 		return "", errors.New("backup requires an initialized database store")
 	}
 
+	if strings.TrimSpace(e.dataDir) == "" {
+		return "", errors.New("backup requires configured data_dir")
+	}
+	absBackupsDir, err := filepath.Abs(filepath.Join(e.dataDir, "backups"))
+	if err != nil {
+		return "", fmt.Errorf("resolve backups directory: %w", err)
+	}
+
 	destPath := ""
 	if len(args) == 1 {
-		destPath = strings.TrimSpace(args[0])
-	} else {
-		if e.dataDir == "" {
-			return "", errors.New("usage: backup <path> (data_dir is not configured)")
+		rawArg := strings.TrimSpace(args[0])
+		if rawArg == "" || rawArg == "." || rawArg == ".." {
+			return "", errors.New("invalid backup path")
 		}
-		backupsDir := filepath.Join(e.dataDir, "backups")
+		if filepath.IsAbs(rawArg) {
+			destPath = rawArg
+		} else {
+			destPath = filepath.Join(absBackupsDir, rawArg)
+		}
+	} else {
 		stamp := time.Now().UTC().Format("20060102-150405")
-		destPath = filepath.Join(backupsDir, fmt.Sprintf("%s-%s.db", prefix, stamp))
+		destPath = filepath.Join(absBackupsDir, fmt.Sprintf("%s-%s.db", prefix, stamp))
 		if _, err := os.Stat(destPath); err == nil {
 			for i := 2; i < 1000; i++ {
-				cand := filepath.Join(backupsDir, fmt.Sprintf("%s-%s-%d.db", prefix, stamp, i))
+				cand := filepath.Join(absBackupsDir, fmt.Sprintf("%s-%s-%d.db", prefix, stamp, i))
 				if _, cErr := os.Stat(cand); errors.Is(cErr, os.ErrNotExist) {
 					destPath = cand
 					break
@@ -546,6 +558,14 @@ func (e *Executor) execBackup(ctx context.Context, args []string) (string, error
 	if err != nil {
 		return "", fmt.Errorf("resolve backup path: %w", err)
 	}
+	rel, err := filepath.Rel(absBackupsDir, absPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("backup destination must stay inside %s", absBackupsDir)
+	}
+	if err := ensureNoSymlinkEscape(absBackupsDir, absPath); err != nil {
+		return "", err
+	}
+
 	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -559,6 +579,56 @@ func (e *Executor) execBackup(ctx context.Context, args []string) (string, error
 		return "", err
 	}
 	return fmt.Sprintf("Node database hot backup written to %s", absPath), nil
+}
+
+func ensureNoSymlinkEscape(baseDir, targetPath string) error {
+	realBase := baseDir
+	if resolved, err := filepath.EvalSymlinks(baseDir); err == nil {
+		realBase = resolved
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("resolve backups symlink base: %w", err)
+	} else {
+		parentResolved, pErr := resolveNearestExistingDir(filepath.Dir(baseDir))
+		if pErr != nil {
+			return pErr
+		}
+		realBase = filepath.Join(parentResolved, filepath.Base(baseDir))
+	}
+	realParent, err := resolveNearestExistingDir(filepath.Dir(targetPath))
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(realBase, realParent)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel) {
+		return nil
+	}
+	// If baseDir did not exist yet, target parent resolving to the same parent of baseDir is also expected.
+	if _, statErr := os.Stat(baseDir); errors.Is(statErr, os.ErrNotExist) && realParent == filepath.Dir(realBase) {
+		return nil
+	}
+	return fmt.Errorf("backup path escapes backups directory %s via symlink", baseDir)
+}
+
+func resolveNearestExistingDir(dir string) (string, error) {
+	cur := dir
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			out := resolved
+			for i := len(tail) - 1; i >= 0; i-- {
+				out = filepath.Join(out, tail[i])
+			}
+			return out, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return dir, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 // execRestore — журнал удалений по всем мирам и восстановление с правами администратора.

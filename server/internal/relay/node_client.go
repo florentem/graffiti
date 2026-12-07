@@ -22,7 +22,10 @@ import (
 	"graffiti-server/internal/e2e"
 )
 
-const streamInitialCreditWindow = 32
+const (
+	streamInitialCreditWindow = 12
+	virtualStreamRecvQueue    = 128
+)
 
 // VirtualStream представляет один входящий поток игрока, мультиплексированный внутри WSS-туннеля.
 type VirtualStream struct {
@@ -139,7 +142,7 @@ func (vs *VirtualStream) WriteFrame(ctx context.Context, data []byte) error {
 func (vs *VirtualStream) Close(wsCode uint16, reason string) error {
 	vs.closeLocalOnly(wsCode, reason)
 	vs.client.detachStream(vs.StreamID)
-	vs.client.enqueueCtrl(EncodeCloseStream(vs.StreamID, wsCode, reason))
+	vs.client.enqueueCloseCtrl(EncodeCloseStream(vs.StreamID, wsCode, reason))
 	return nil
 }
 
@@ -188,6 +191,9 @@ type NodeClient struct {
 	activeTunnel  *websocket.Conn
 	ctrlCh        chan []byte
 	sendCh        chan []byte
+	ctrlWakeCh    chan struct{}
+	pendingCtrlMu sync.Mutex
+	pendingCtrls  [][]byte
 	streams       map[uint64]*VirtualStream
 	warnedDirty   bool
 	loggedWaitCfg bool
@@ -381,9 +387,13 @@ func (nc *NodeClient) Run(ctx context.Context) {
 				}
 			}
 			// Открываем постоянный WSS-туннель.
+			startedAt := time.Now()
 			err := nc.runTunnelOnce(ctx)
 			if ctx.Err() != nil {
 				return
+			}
+			if time.Since(startedAt) > 30*time.Second {
+				backoff = 2 * time.Second
 			}
 			nc.log.Warn("relay tunnel ended, will reconnect/recheck", "err", err, "retry_in", backoff)
 			// После разрыва проверим актуальный статус на релее (вдруг узел revoked/banned).
@@ -698,6 +708,7 @@ func (nc *NodeClient) runTunnelOnce(parentCtx context.Context) error {
 
 	ctrlCh := make(chan []byte, tunnelCtrlQueueSize)
 	sendCh := make(chan []byte, 512)
+	ctrlWakeCh := make(chan struct{}, 1)
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
@@ -706,6 +717,7 @@ func (nc *NodeClient) runTunnelOnce(parentCtx context.Context) error {
 	nc.activeTunnel = conn
 	nc.ctrlCh = ctrlCh
 	nc.sendCh = sendCh
+	nc.ctrlWakeCh = ctrlWakeCh
 	nc.mu.Unlock()
 
 	defer func() {
@@ -714,12 +726,16 @@ func (nc *NodeClient) runTunnelOnce(parentCtx context.Context) error {
 		nc.activeTunnel = nil
 		nc.ctrlCh = nil
 		nc.sendCh = nil
+		nc.ctrlWakeCh = nil
 		active := make([]*VirtualStream, 0, len(nc.streams))
 		for _, vs := range nc.streams {
 			active = append(active, vs)
 		}
 		nc.streams = make(map[uint64]*VirtualStream)
 		nc.mu.Unlock()
+		nc.pendingCtrlMu.Lock()
+		nc.pendingCtrls = nil
+		nc.pendingCtrlMu.Unlock()
 		for _, vs := range active {
 			vs.closeLocalOnly(uint16(websocket.StatusGoingAway), "tunnel closed")
 		}
@@ -729,7 +745,7 @@ func (nc *NodeClient) runTunnelOnce(parentCtx context.Context) error {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		nc.tunnelWriteLoop(ctx, cancel, conn, ctrlCh, sendCh)
+		nc.tunnelWriteLoop(ctx, cancel, conn, ctrlCh, sendCh, ctrlWakeCh)
 	}()
 	go func() {
 		defer wg.Done()
@@ -742,7 +758,7 @@ func (nc *NodeClient) runTunnelOnce(parentCtx context.Context) error {
 	return readErr
 }
 
-func (nc *NodeClient) tunnelWriteLoop(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn, ctrlCh, sendCh <-chan []byte) {
+func (nc *NodeClient) tunnelWriteLoop(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn, ctrlCh, sendCh <-chan []byte, ctrlWakeCh <-chan struct{}) {
 	writeFrame := func(frame []byte) bool {
 		wCtx, wCancel := context.WithTimeout(ctx, defaultRelayWriteTimeout)
 		err := conn.Write(wCtx, websocket.MessageBinary, frame)
@@ -765,6 +781,12 @@ func (nc *NodeClient) tunnelWriteLoop(ctx context.Context, cancel context.Cancel
 			continue
 		default:
 		}
+		if frame, ok := nc.popPendingCtrl(); ok {
+			if !writeFrame(frame) {
+				return
+			}
+			continue
+		}
 
 		select {
 		case <-ctx.Done():
@@ -773,6 +795,8 @@ func (nc *NodeClient) tunnelWriteLoop(ctx context.Context, cancel context.Cancel
 			if !writeFrame(frame) {
 				return
 			}
+		case <-ctrlWakeCh:
+			continue
 		case frame := <-sendCh:
 			if !writeFrame(frame) {
 				return
@@ -841,7 +865,7 @@ func (nc *NodeClient) tunnelReadLoop(ctx context.Context, conn *websocket.Conn) 
 				ClientAddr:   clientAddr,
 				client:       nc,
 				tunnelCtx:    ctx,
-				recvCh:       make(chan []byte, 64),
+				recvCh:       make(chan []byte, virtualStreamRecvQueue),
 				closedCh:     make(chan struct{}),
 				credits:      streamInitialCreditWindow,
 				creditWakeCh: make(chan struct{}, 1),
@@ -891,6 +915,44 @@ func (nc *NodeClient) detachStream(streamID uint64) *VirtualStream {
 	delete(nc.streams, streamID)
 	nc.mu.Unlock()
 	return vs
+}
+
+func (nc *NodeClient) popPendingCtrl() ([]byte, bool) {
+	nc.pendingCtrlMu.Lock()
+	defer nc.pendingCtrlMu.Unlock()
+	if len(nc.pendingCtrls) == 0 {
+		return nil, false
+	}
+	frame := nc.pendingCtrls[0]
+	copy(nc.pendingCtrls, nc.pendingCtrls[1:])
+	nc.pendingCtrls[len(nc.pendingCtrls)-1] = nil
+	nc.pendingCtrls = nc.pendingCtrls[:len(nc.pendingCtrls)-1]
+	return frame, true
+}
+
+func (nc *NodeClient) enqueueCloseCtrl(frame []byte) bool {
+	if nc.enqueueCtrl(frame) {
+		return true
+	}
+	nc.mu.RLock()
+	online := nc.tunnelOnline
+	wake := nc.ctrlWakeCh
+	nc.mu.RUnlock()
+	if !online {
+		return false
+	}
+	nc.pendingCtrlMu.Lock()
+	if len(nc.pendingCtrls) < 512 {
+		nc.pendingCtrls = append(nc.pendingCtrls, frame)
+	}
+	nc.pendingCtrlMu.Unlock()
+	if wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+	return true
 }
 
 func (nc *NodeClient) enqueueCtrl(frame []byte) bool {

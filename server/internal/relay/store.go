@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -26,6 +27,9 @@ const (
 
 	defaultMaxPendingPerIP = 3
 	defaultPendingTTL      = 72 * time.Hour
+	roomCodeCacheTTL       = 10 * time.Second
+	roomCodeCacheMax       = 2048
+	lastSeenWriteThrottle  = 5 * time.Minute
 )
 
 var (
@@ -88,10 +92,23 @@ type ApproveResult struct {
 	WasUpdate bool
 }
 
+type cachedRoomCode struct {
+	rec       NodeRecord
+	found     bool
+	expiresAt time.Time
+}
+
 // Store управляет SQLite-базой состояния релея (`relay.db`).
 type Store struct {
 	db         *sql.DB
+	roDB       *sql.DB
 	hmacSecret []byte
+
+	codeCacheMu sync.RWMutex
+	codeCache   map[string]cachedRoomCode
+
+	lastSeenMu  sync.Mutex
+	lastSeenMem map[string]int64
 }
 
 // OpenStore открывает relay.db, настраивает WAL, применяет схему и загружает/создаёт секрет HMAC IP.
@@ -132,16 +149,49 @@ func OpenStore(ctx context.Context, dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{db: db, hmacSecret: secret}, nil
+	roDB, err := e2e.OpenReadOnlySQLite(ctx, dbPath)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Store{
+		db:          db,
+		roDB:        roDB,
+		hmacSecret:  secret,
+		codeCache:   make(map[string]cachedRoomCode),
+		lastSeenMem: make(map[string]int64),
+	}, nil
+}
+
+func (s *Store) readDB() *sql.DB {
+	if s.roDB != nil {
+		return s.roDB
+	}
+	return s.db
+}
+
+func (s *Store) invalidateRoomCache() {
+	s.codeCacheMu.Lock()
+	s.codeCache = make(map[string]cachedRoomCode)
+	s.codeCacheMu.Unlock()
 }
 
 // Close выполняет checkpoint WAL и закрывает relay.db.
 func (s *Store) Close() error {
+	var firstErr error
+	if s.roDB != nil {
+		if err := s.roDB.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if s.db == nil {
-		return nil
+		return firstErr
 	}
 	_, _ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
-	return s.db.Close()
+	if err := s.db.Close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
 }
 
 // BackupTo создаёт консистентный hot-снимок relay.db через VACUUM INTO.
@@ -343,7 +393,11 @@ func (s *Store) SubmitApplication(
 		if err != nil {
 			return NodeRecord{}, false, err
 		}
-		return rec, true, tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return NodeRecord{}, false, err
+		}
+		s.invalidateRoomCache()
+		return rec, true, nil
 	}
 
 	if rec.Status == StatusBanned {
@@ -361,7 +415,11 @@ func (s *Store) SubmitApplication(
 				}
 				rec.HasPendingUpdate = false
 			}
-			return rec, false, tx.Commit()
+			if err := tx.Commit(); err != nil {
+				return NodeRecord{}, false, err
+			}
+			s.invalidateRoomCache()
+			return rec, false, nil
 		}
 		if rec.HasPendingUpdate && rec.DraftHash == regHash {
 			return rec, false, tx.Commit()
@@ -405,7 +463,11 @@ func (s *Store) SubmitApplication(
 		if err != nil {
 			return NodeRecord{}, false, err
 		}
-		return rec, true, tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return NodeRecord{}, false, err
+		}
+		s.invalidateRoomCache()
+		return rec, true, nil
 	}
 
 	// Статусы pending или rejected.
@@ -459,46 +521,92 @@ func (s *Store) SubmitApplication(
 	if err != nil {
 		return NodeRecord{}, false, err
 	}
-	return rec, true, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return NodeRecord{}, false, err
+	}
+	s.invalidateRoomCache()
+	return rec, true, nil
 }
 
-// TouchAndGetStatus обновляет last_seen_at_ms и возвращает статус узла.
+// TouchAndGetStatus периодически обновляет last_seen_at_ms (не чаще раз в 5 минут после первого касания) и возвращает статус узла.
 func (s *Store) TouchAndGetStatus(ctx context.Context, nodeID string) (NodeRecord, error) {
 	nowMs := time.Now().UnixMilli()
-	_, err := s.db.ExecContext(ctx, `UPDATE nodes SET last_seen_at_ms = ? WHERE node_id = ?`, nowMs, nodeID)
-	if err != nil {
-		return NodeRecord{}, err
-	}
-	rec, ok, err := s.GetByNodeID(ctx, nodeID)
+	rec, ok, err := getNodeByIDQuery(ctx, s.readDB(), strings.ToLower(strings.TrimSpace(nodeID)))
 	if err != nil {
 		return NodeRecord{}, err
 	}
 	if !ok {
 		return NodeRecord{}, ErrNotFound
 	}
+
+	shouldWrite := false
+	s.lastSeenMu.Lock()
+	if len(s.lastSeenMem) >= 4096 {
+		s.lastSeenMem = make(map[string]int64)
+	}
+	lastSaved, seen := s.lastSeenMem[rec.NodeID]
+	if !seen || nowMs-lastSaved >= int64(lastSeenWriteThrottle/time.Millisecond) {
+		s.lastSeenMem[rec.NodeID] = nowMs
+		shouldWrite = true
+	}
+	s.lastSeenMu.Unlock()
+
+	if shouldWrite {
+		if _, err := s.db.ExecContext(ctx, `UPDATE nodes SET last_seen_at_ms = ? WHERE node_id = ?`, nowMs, rec.NodeID); err != nil {
+			return NodeRecord{}, err
+		}
+		rec.LastSeenAtMs = nowMs
+	}
 	return rec, nil
 }
 
 // GetByNodeID возвращает узел по точному node_id.
 func (s *Store) GetByNodeID(ctx context.Context, nodeID string) (NodeRecord, bool, error) {
-	return getNodeByIDQuery(ctx, s.db, strings.ToLower(strings.TrimSpace(nodeID)))
+	return getNodeByIDQuery(ctx, s.readDB(), strings.ToLower(strings.TrimSpace(nodeID)))
 }
 
-// GetByRoomCode возвращает одобренный узел по короткому коду комнаты.
+// GetByRoomCode возвращает одобренный узел по короткому коду комнаты (с коротким in-memory кэшем).
 func (s *Store) GetByRoomCode(ctx context.Context, code string) (NodeRecord, bool, error) {
 	norm, err := e2e.NormalizeRoomCode(code)
 	if err != nil {
 		return NodeRecord{}, false, nil
 	}
-	row := s.db.QueryRowContext(ctx, selectNodeBase+` WHERE code = ? AND status = ?`, norm, StatusApproved)
+	now := time.Now()
+	s.codeCacheMu.RLock()
+	if cached, ok := s.codeCache[norm]; ok && now.Before(cached.expiresAt) {
+		s.codeCacheMu.RUnlock()
+		return cached.rec, cached.found, nil
+	}
+	s.codeCacheMu.RUnlock()
+
+	row := s.readDB().QueryRowContext(ctx, selectNodeBase+` WHERE code = ? AND status = ?`, norm, StatusApproved)
 	rec, err := scanNodeRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
+		s.putRoomCache(norm, NodeRecord{}, false, now.Add(roomCodeCacheTTL))
 		return NodeRecord{}, false, nil
 	}
 	if err != nil {
 		return NodeRecord{}, false, err
 	}
+	s.putRoomCache(norm, rec, true, now.Add(roomCodeCacheTTL))
 	return rec, true, nil
+}
+
+func (s *Store) putRoomCache(normCode string, rec NodeRecord, found bool, exp time.Time) {
+	s.codeCacheMu.Lock()
+	if len(s.codeCache) >= roomCodeCacheMax {
+		now := time.Now()
+		for k, v := range s.codeCache {
+			if !now.Before(v.expiresAt) {
+				delete(s.codeCache, k)
+			}
+		}
+		if len(s.codeCache) >= roomCodeCacheMax {
+			s.codeCache = make(map[string]cachedRoomCode)
+		}
+	}
+	s.codeCache[normCode] = cachedRoomCode{rec: rec, found: found, expiresAt: exp}
+	s.codeCacheMu.Unlock()
 }
 
 // ResolveSelector находит узел по коду комнаты, точному node_id или уникальному префиксу node_id (>= 4 символов).
@@ -615,10 +723,14 @@ func (s *Store) Approve(ctx context.Context, selector, expectedHash string) (App
 		if err != nil {
 			return ApproveResult{}, err
 		}
-		return ApproveResult{Record: updated, WasUpdate: true}, tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return ApproveResult{}, err
+		}
+		s.invalidateRoomCache()
+		return ApproveResult{Record: updated, WasUpdate: true}, nil
 	}
 
-	if rec.Draft.IsEmpty() {
+	if rec.Status != StatusPending || rec.Draft.IsEmpty() {
 		return ApproveResult{}, ErrNoPending
 	}
 
@@ -654,12 +766,16 @@ func (s *Store) Approve(ctx context.Context, selector, expectedHash string) (App
 	if err != nil {
 		return ApproveResult{}, err
 	}
-	return ApproveResult{Record: updated, WasUpdate: false}, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return ApproveResult{}, err
+	}
+	s.invalidateRoomCache()
+	return ApproveResult{Record: updated, WasUpdate: false}, nil
 }
 
 // Reject отклоняет ожидающую заявку или заявку на обновление (не останавливая уже одобренный узел).
 func (s *Store) Reject(ctx context.Context, selector, reason string) (NodeRecord, bool, error) {
-	rec, err := s.ResolveSelector(ctx, selector)
+	resolved, err := s.ResolveSelector(ctx, selector)
 	if err != nil {
 		return NodeRecord{}, false, err
 	}
@@ -674,6 +790,14 @@ func (s *Store) Reject(ctx context.Context, selector, reason string) (NodeRecord
 		return NodeRecord{}, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	rec, exists, err := getNodeByIDTx(ctx, tx, resolved.NodeID)
+	if err != nil {
+		return NodeRecord{}, false, err
+	}
+	if !exists {
+		return NodeRecord{}, false, ErrNotFound
+	}
 
 	if rec.Status == StatusApproved {
 		if !rec.HasPendingUpdate {
@@ -701,7 +825,11 @@ func (s *Store) Reject(ctx context.Context, selector, reason string) (NodeRecord
 		if err != nil {
 			return NodeRecord{}, false, err
 		}
-		return updated, true, tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return NodeRecord{}, false, err
+		}
+		s.invalidateRoomCache()
+		return updated, true, nil
 	}
 
 	if rec.Status != StatusPending {
@@ -726,12 +854,16 @@ func (s *Store) Reject(ctx context.Context, selector, reason string) (NodeRecord
 	if err != nil {
 		return NodeRecord{}, false, err
 	}
-	return updated, false, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return NodeRecord{}, false, err
+	}
+	s.invalidateRoomCache()
+	return updated, false, nil
 }
 
 // Revoke отзывает одобрение узла, очищает его код и переводит в rejected.
 func (s *Store) Revoke(ctx context.Context, selector, reason string) (NodeRecord, error) {
-	rec, err := s.ResolveSelector(ctx, selector)
+	resolved, err := s.ResolveSelector(ctx, selector)
 	if err != nil {
 		return NodeRecord{}, err
 	}
@@ -745,6 +877,14 @@ func (s *Store) Revoke(ctx context.Context, selector, reason string) (NodeRecord
 		return NodeRecord{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	rec, exists, err := getNodeByIDTx(ctx, tx, resolved.NodeID)
+	if err != nil {
+		return NodeRecord{}, err
+	}
+	if !exists {
+		return NodeRecord{}, ErrNotFound
+	}
 
 	_, err = tx.ExecContext(ctx, `
 		UPDATE nodes SET
@@ -766,12 +906,16 @@ func (s *Store) Revoke(ctx context.Context, selector, reason string) (NodeRecord
 	if err != nil {
 		return NodeRecord{}, err
 	}
-	return updated, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return NodeRecord{}, err
+	}
+	s.invalidateRoomCache()
+	return updated, nil
 }
 
 // Ban блокирует узел навсегда (до Unban) и удаляет его код.
 func (s *Store) Ban(ctx context.Context, selector, reason string) (NodeRecord, error) {
-	rec, err := s.ResolveSelector(ctx, selector)
+	resolved, err := s.ResolveSelector(ctx, selector)
 	if err != nil {
 		return NodeRecord{}, err
 	}
@@ -785,6 +929,14 @@ func (s *Store) Ban(ctx context.Context, selector, reason string) (NodeRecord, e
 		return NodeRecord{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	rec, exists, err := getNodeByIDTx(ctx, tx, resolved.NodeID)
+	if err != nil {
+		return NodeRecord{}, err
+	}
+	if !exists {
+		return NodeRecord{}, ErrNotFound
+	}
 
 	_, err = tx.ExecContext(ctx, `
 		UPDATE nodes SET
@@ -805,17 +957,18 @@ func (s *Store) Ban(ctx context.Context, selector, reason string) (NodeRecord, e
 	if err != nil {
 		return NodeRecord{}, err
 	}
-	return updated, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return NodeRecord{}, err
+	}
+	s.invalidateRoomCache()
+	return updated, nil
 }
 
 // Unban снимает бан, возвращая узел в rejected для возможной переподачи.
 func (s *Store) Unban(ctx context.Context, selector string) (NodeRecord, error) {
-	rec, err := s.ResolveSelector(ctx, selector)
+	resolved, err := s.ResolveSelector(ctx, selector)
 	if err != nil {
 		return NodeRecord{}, err
-	}
-	if rec.Status != StatusBanned {
-		return NodeRecord{}, errors.New("node is not banned")
 	}
 	nowMs := time.Now().UnixMilli()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -823,6 +976,17 @@ func (s *Store) Unban(ctx context.Context, selector string) (NodeRecord, error) 
 		return NodeRecord{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	rec, exists, err := getNodeByIDTx(ctx, tx, resolved.NodeID)
+	if err != nil {
+		return NodeRecord{}, err
+	}
+	if !exists {
+		return NodeRecord{}, ErrNotFound
+	}
+	if rec.Status != StatusBanned {
+		return NodeRecord{}, errors.New("node is not banned")
+	}
 
 	_, err = tx.ExecContext(ctx, `
 		UPDATE nodes SET status = ?, ban_reason = '', updated_at_ms = ? WHERE node_id = ?`,
@@ -838,7 +1002,11 @@ func (s *Store) Unban(ctx context.Context, selector string) (NodeRecord, error) 
 	if err != nil {
 		return NodeRecord{}, err
 	}
-	return updated, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return NodeRecord{}, err
+	}
+	s.invalidateRoomCache()
+	return updated, nil
 }
 
 // SetMaxClients обновляет лимит одновременных игроков для узла.
@@ -846,7 +1014,7 @@ func (s *Store) SetMaxClients(ctx context.Context, selector string, maxClients i
 	if maxClients <= 0 || maxClients > 4096 {
 		return NodeRecord{}, errors.New("max_clients must be between 1 and 4096")
 	}
-	rec, err := s.ResolveSelector(ctx, selector)
+	resolved, err := s.ResolveSelector(ctx, selector)
 	if err != nil {
 		return NodeRecord{}, err
 	}
@@ -856,6 +1024,14 @@ func (s *Store) SetMaxClients(ctx context.Context, selector string, maxClients i
 		return NodeRecord{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	rec, exists, err := getNodeByIDTx(ctx, tx, resolved.NodeID)
+	if err != nil {
+		return NodeRecord{}, err
+	}
+	if !exists {
+		return NodeRecord{}, ErrNotFound
+	}
 
 	_, err = tx.ExecContext(ctx, `
 		UPDATE nodes SET max_clients = ?, updated_at_ms = ? WHERE node_id = ?`,
@@ -874,7 +1050,11 @@ func (s *Store) SetMaxClients(ctx context.Context, selector string, maxClients i
 	if err != nil {
 		return NodeRecord{}, err
 	}
-	return updated, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return NodeRecord{}, err
+	}
+	s.invalidateRoomCache()
+	return updated, nil
 }
 
 // ListNodes возвращает список узлов (с опциональным фильтром статуса).

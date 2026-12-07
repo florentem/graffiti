@@ -62,6 +62,7 @@ type Config struct {
 	RelaySubmitCooldownSeconds   int              `json:"relay_submit_cooldown_seconds"`
 	RelayPollIntervalSeconds     int              `json:"relay_poll_interval_seconds"`
 	RelayForwardRealIP           bool             `json:"relay_forward_real_ip"`
+	RelayPublicHost              string           `json:"relay_public_host,omitempty"`
 	TrustedProxies               []string         `json:"trusted_proxies"`
 	MaxPreAuthConns              int              `json:"max_pre_auth_conns"`
 	RconEnabled                  bool             `json:"rcon_enabled"`
@@ -122,7 +123,7 @@ func Default() Config {
 		RelayPollIntervalSeconds:     30,
 		RelayForwardRealIP:           false,
 		TrustedProxies:               e2e.DefaultTrustedProxies(),
-		MaxPreAuthConns:              16,
+		MaxPreAuthConns:              32,
 		RconEnabled:                  false,
 		RconListenAddr:               "127.0.0.1:25575",
 		RconPassword:                 "",
@@ -387,6 +388,9 @@ func (c *Config) applyEnv() {
 	}
 	if v := strings.TrimSpace(os.Getenv("GRAFFITI_LOG_LEVEL")); v != "" {
 		c.LogLevel = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_RELAY_PUBLIC_HOST")); v != "" {
+		c.RelayPublicHost = v
 	}
 	if v := strings.TrimSpace(os.Getenv("GRAFFITI_TLS_ENABLED")); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {

@@ -355,12 +355,13 @@ func runNodeOrStandaloneMode(
 	}
 
 	return serveConsoleAndWait(ctx, cfg, exec, log, func() {
-		if hubStarted {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			if err := hub.Shutdown(shutdownCtx); err != nil {
-				log.Warn("error shutting down WebSocket server", "err", err)
-			}
-			cancel()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if err := hub.Shutdown(shutdownCtx); err != nil {
+			log.Warn("error shutting down WebSocket server", "err", err)
+		}
+		cancel()
+		if !hubStarted {
+			log.Debug("hub HTTP listener was inactive during shutdown; active relay streams drained")
 		}
 		if err := store.Close(); err != nil {
 			log.Error("error closing database", "err", err)

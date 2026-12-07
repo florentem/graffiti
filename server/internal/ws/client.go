@@ -56,11 +56,14 @@ type Client struct {
 	conn       FrameConn
 	remoteAddr string
 
-	sendCh    chan outboundItem
-	closeOnce sync.Once
-	cancel    context.CancelFunc
+	sendCh      chan outboundItem
+	sendBytesMu sync.Mutex
+	sendBytes   int
+	closeOnce   sync.Once
+	cancel      context.CancelFunc
 
 	contextRL     *tokenBucket
+	frameRL       *tokenBucket
 	createRL      *tokenBucket
 	fingerprintRL *tokenBucket
 	subscribeRL   *tokenBucket
@@ -89,22 +92,26 @@ type Client struct {
 }
 
 const (
-	maxSnapshotBatchBytes  = 512 * 1024
-	wireLayerBaseOverhead  = 112
-	maxAuthAttemptsPerConn = 3
-	mojangVerifyTimeout    = 15 * time.Second
+	maxSnapshotBatchBytes   = 512 * 1024
+	wireLayerBaseOverhead   = 112
+	maxAuthAttemptsPerConn  = 3
+	mojangVerifyTimeout     = 15 * time.Second
+	clientSendQueueSlots    = 64
+	maxClientSendQueueBytes = 16 * 1024 * 1024
 )
 
-func newClient(hub *Hub, conn FrameConn, remoteAddr string) *Client {
+func newClient(hub *Hub, conn FrameConn, remoteAddr string, cancel context.CancelFunc) *Client {
 	return &Client{
 		hub:           hub,
 		conn:          conn,
 		remoteAddr:    remoteAddr,
-		sendCh:        make(chan outboundItem, 256),
+		cancel:        cancel,
+		sendCh:        make(chan outboundItem, clientSendQueueSlots),
 		contextRL:     newTokenBucket(hub.cfg.WorldContextRatePerMin, hub.cfg.WorldContextBurst),
+		frameRL:       newTokenBucket(1200, 240),
 		createRL:      newTokenBucket(hub.cfg.CreateRatePerMin, hub.cfg.CreateBurst),
 		fingerprintRL: newTokenBucket(hub.cfg.FingerprintRatePerMin, hub.cfg.FingerprintBurst),
-		subscribeRL:   newTokenBucket(120, 20),
+		subscribeRL:   newTokenBucket(30, 5),
 		deleteRL:      newTokenBucket(60, 15),
 		whitelistRL:   newTokenBucket(30, 10),
 		mirrorRL:      newTokenBucket(60, 15),
@@ -112,9 +119,17 @@ func newClient(hub *Hub, conn FrameConn, remoteAddr string) *Client {
 }
 
 func (c *Client) run(parentCtx context.Context) {
-	ctx, cancel := context.WithCancel(parentCtx)
-	c.cancel = cancel
-	defer cancel()
+	ctx := parentCtx
+	var cancel context.CancelFunc
+	c.mu.Lock()
+	if c.cancel == nil {
+		ctx, cancel = context.WithCancel(parentCtx)
+		c.cancel = cancel
+	}
+	c.mu.Unlock()
+	if cancel != nil {
+		defer cancel()
+	}
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -124,7 +139,12 @@ func (c *Client) run(parentCtx context.Context) {
 	}()
 
 	c.readLoop(ctx)
-	cancel()
+	c.mu.RLock()
+	stopFn := c.cancel
+	c.mu.RUnlock()
+	if stopFn != nil {
+		stopFn()
+	}
 	wg.Wait()
 }
 
@@ -137,6 +157,7 @@ func (c *Client) writeLoop(ctx context.Context) {
 			if !ok {
 				return
 			}
+			c.releaseSendBytes(len(item.frame))
 			out := item.frame
 			protoVer := c.getProtoVersion()
 			if protoVer == 0 {
@@ -276,7 +297,10 @@ func (c *Client) readLoop(ctx context.Context) {
 			waitFlushClose(ctx)
 			return
 		}
-		c.handleFrame(ctx, innerFrame)
+		if !c.handleFrame(ctx, innerFrame) {
+			waitFlushClose(ctx)
+			return
+		}
 	}
 }
 
@@ -327,6 +351,9 @@ func (c *Client) handleE2EInit(frame protocol.Frame) bool {
 		msg.ClientEcdhPub[:],
 		msg.ClientRandom[:],
 		msg.RoomCode,
+		msg.MinVersion,
+		msg.MaxVersion,
+		negotiated,
 	)
 	if err != nil {
 		c.sendErrorAndCloseRaw(frame.RequestID, protocol.ErrBadProtocol, err.Error(),
@@ -378,32 +405,36 @@ func (c *Client) getE2ESession() *e2e.Session {
 	return sess
 }
 
-func (c *Client) handleFrame(ctx context.Context, frame protocol.Frame) {
+func (c *Client) handleFrame(ctx context.Context, frame protocol.Frame) bool {
+	if !c.frameRL.Allow() {
+		c.sendErrorAndClose(frame.RequestID, protocol.ErrRateLimited, "too many frames (rate limit)",
+			websocket.StatusPolicyViolation, "frame flood")
+		return false
+	}
 	if frame.Type == protocol.MsgHello {
-		c.handleHello(frame)
-		return
+		return c.handleHello(frame)
 	}
 	if !c.isHelloDone() {
 		c.sendError(frame.RequestID, protocol.ErrBadProtocol, "handshake (Hello) required first")
-		return
+		return true
 	}
 	if frame.Type == protocol.MsgAuth {
-		c.handleAuth(ctx, frame)
-		return
+		return c.handleAuth(ctx, frame)
 	}
 	if !c.isAuthenticated() {
 		c.sendError(frame.RequestID, protocol.ErrUnauthorized, "authentication required")
-		return
+		return true
 	}
 
 	// Проверяем актуальность whitelist при каждом действии и продлеваем токен.
-	if !c.ensureStillWhitelistedAndTouch(frame.RequestID) {
-		return
+	sessExp, ok := c.ensureStillWhitelistedAndTouch(frame.RequestID)
+	if !ok {
+		return false
 	}
 
 	switch frame.Type {
 	case protocol.MsgPing:
-		c.handlePing(frame)
+		return c.handlePing(frame, sessExp)
 	case protocol.MsgWorldContext:
 		c.handleWorldContext(ctx, frame)
 	case protocol.MsgChunkFingerprints:
@@ -425,26 +456,27 @@ func (c *Client) handleFrame(ctx context.Context, frame protocol.Frame) {
 	default:
 		c.sendError(frame.RequestID, protocol.ErrBadProtocol, fmt.Sprintf("unknown message type: %d", frame.Type))
 	}
+	return true
 }
 
-func (c *Client) handleHello(frame protocol.Frame) {
+func (c *Client) handleHello(frame protocol.Frame) bool {
 	negVer, cliMin, cliMax := c.getProtoRange()
 	hello, err := protocol.DecodeHelloWithVersion(negVer, frame.Payload)
 	if err != nil {
 		c.sendError(frame.RequestID, protocol.ErrBadProtocol, err.Error())
-		return
+		return true
 	}
 	if negVer >= 6 && (hello.MinVersion != cliMin || hello.MaxVersion != cliMax) {
 		c.sendErrorAndClose(frame.RequestID, protocol.ErrBadProtocol, "protocol range mismatch (possible downgrade)",
 			websocket.StatusPolicyViolation, "protocol range mismatch")
-		return
+		return false
 	}
 	c.mu.Lock()
 	if c.helloDone {
 		c.mu.Unlock()
 		c.sendErrorAndClose(frame.RequestID, protocol.ErrBadProtocol, "duplicate Hello handshake",
 			websocket.StatusProtocolError, "duplicate hello")
-		return
+		return false
 	}
 	c.mu.Unlock()
 
@@ -452,7 +484,7 @@ func (c *Client) handleHello(frame protocol.Frame) {
 	if sess == nil || sess.MojangServerID() == "" {
 		c.sendErrorAndCloseRaw(frame.RequestID, protocol.ErrBadProtocol, "E2E session required before Hello",
 			websocket.StatusProtocolError, "e2e required")
-		return
+		return false
 	}
 	serverID := sess.MojangServerID()
 	exp := time.Now().Add(time.Duration(c.hub.cfg.AuthChallengeTTLSeconds) * time.Second)
@@ -462,7 +494,7 @@ func (c *Client) handleHello(frame protocol.Frame) {
 		c.mu.Unlock()
 		c.sendErrorAndClose(frame.RequestID, protocol.ErrBadProtocol, "duplicate Hello handshake",
 			websocket.StatusProtocolError, "duplicate hello")
-		return
+		return false
 	}
 	c.helloDone = true
 	c.challengeID = serverID
@@ -477,20 +509,21 @@ func (c *Client) handleHello(frame protocol.Frame) {
 		ServerMinVersion:   protocol.ProtocolMinVersion,
 		ServerMaxVersion:   protocol.ProtocolVersion,
 	}))
+	return true
 }
 
-func (c *Client) handleAuth(ctx context.Context, frame protocol.Frame) {
+func (c *Client) handleAuth(ctx context.Context, frame protocol.Frame) bool {
 	msg, err := protocol.DecodeAuth(frame.Payload)
 	if err != nil {
 		c.sendError(frame.RequestID, protocol.ErrBadProtocol, err.Error())
-		return
+		return true
 	}
 
 	c.mu.Lock()
 	if c.authed {
 		c.mu.Unlock()
 		c.sendError(frame.RequestID, protocol.ErrBadProtocol, "already authenticated")
-		return
+		return true
 	}
 	c.authAttempts++
 	attempts := c.authAttempts
@@ -498,15 +531,15 @@ func (c *Client) handleAuth(ctx context.Context, frame protocol.Frame) {
 	if attempts > maxAuthAttemptsPerConn {
 		c.sendErrorAndClose(frame.RequestID, protocol.ErrUnauthorized, "too many authentication attempts",
 			websocket.StatusPolicyViolation, "too many auth attempts")
-		return
+		return false
 	}
 
 	switch msg.Mode {
 	case protocol.AuthModeMojang:
-		if !isValidMojangUsername(msg.Username) {
+		if !isStrictMinecraftUsername(msg.Username) {
 			c.sendErrorAndClose(frame.RequestID, protocol.ErrBadProtocol, "invalid Minecraft username",
 				websocket.StatusPolicyViolation, "invalid username")
-			return
+			return false
 		}
 		c.mu.Lock()
 		challenge := c.challengeID
@@ -517,7 +550,7 @@ func (c *Client) handleAuth(ctx context.Context, frame protocol.Frame) {
 
 		if challenge == "" || time.Now().After(challengeExp) {
 			c.sendError(frame.RequestID, protocol.ErrUnauthorized, "auth challenge expired, please reconnect")
-			return
+			return true
 		}
 
 		mojangCtx, mojangCancel := context.WithTimeout(ctx, mojangVerifyTimeout)
@@ -527,46 +560,47 @@ func (c *Client) handleAuth(ctx context.Context, frame protocol.Frame) {
 			if errors.Is(err, mojang.ErrNotFound) {
 				c.hub.log.Info("Mojang auth rejected", "remote", c.remoteAddr, "username", msg.Username)
 				c.sendError(frame.RequestID, protocol.ErrUnauthorized, "Mojang session verification failed")
-				return
+				return true
 			}
 			c.hub.log.Warn("Mojang sessionserver request failed", "err", err)
 			c.sendError(frame.RequestID, protocol.ErrInternal, "failed to contact Mojang sessionserver")
-			return
+			return true
 		}
 
 		if _, allowed := c.hub.whitelist.IsAllowed(prof.UUID); !allowed {
 			c.hub.log.Info("access denied: player is not whitelisted", "uuid", prof.UUID, "username", prof.Name)
 			c.sendErrorAndClose(frame.RequestID, protocol.ErrNotWhitelisted, "player is not whitelisted",
 				websocket.StatusPolicyViolation, "not whitelisted")
-			return
+			return false
 		}
 
 		_ = c.hub.whitelist.RefreshName(prof.UUID, prof.Name)
 		sess, err := c.hub.sessions.Issue(prof.UUID, prof.UUIDByte, prof.Name)
 		if err != nil {
 			c.sendError(frame.RequestID, protocol.ErrInternal, "failed to issue session")
-			return
+			return true
 		}
 		c.completeAuth(frame.RequestID, sess, "mojang")
 
 	case protocol.AuthModeToken:
 		uuidStr := bytesToUUIDString(msg.UUID)
+		sess, ok := c.hub.sessions.ValidateAndRefresh(uuidStr, msg.SessionToken)
+		if !ok {
+			c.sendError(frame.RequestID, protocol.ErrUnauthorized, "session token is invalid or expired")
+			return true
+		}
 		entry, allowed := c.hub.whitelist.IsAllowed(uuidStr)
 		if !allowed {
 			c.sendErrorAndClose(frame.RequestID, protocol.ErrNotWhitelisted, "player is not whitelisted",
 				websocket.StatusPolicyViolation, "not whitelisted")
-			return
-		}
-		sess, ok := c.hub.sessions.ValidateAndRefresh(uuidStr, msg.SessionToken)
-		if !ok {
-			c.sendError(frame.RequestID, protocol.ErrUnauthorized, "session token is invalid or expired")
-			return
+			return false
 		}
 		if sess.Name == "" && entry.Name != "" {
 			sess.Name = entry.Name
 		}
 		c.completeAuth(frame.RequestID, sess, "token")
 	}
+	return true
 }
 
 func (c *Client) completeAuth(reqID uint32, sess auth.Session, method string) {
@@ -592,27 +626,18 @@ func (c *Client) completeAuth(reqID uint32, sess auth.Session, method string) {
 	}))
 }
 
-func (c *Client) handlePing(frame protocol.Frame) {
+func (c *Client) handlePing(frame protocol.Frame, exp time.Time) bool {
 	ping, err := protocol.DecodePing(frame.Payload)
 	if err != nil {
 		c.sendError(frame.RequestID, protocol.ErrBadProtocol, err.Error())
-		return
-	}
-	c.mu.RLock()
-	tok := c.sessionToken
-	c.mu.RUnlock()
-
-	exp, ok := c.hub.sessions.Touch(tok)
-	if !ok {
-		c.sendErrorAndClose(frame.RequestID, protocol.ErrUnauthorized, "session expired, re-authentication required",
-			websocket.StatusPolicyViolation, "session expired")
-		return
+		return true
 	}
 	c.enqueue(protocol.EncodePong(frame.RequestID, protocol.PongMsg{
 		ClientTimeMs:     ping.ClientTimeMs,
 		ServerTimeMs:     time.Now().UnixMilli(),
 		SessionExpiresAt: exp.UnixMilli(),
 	}))
+	return true
 }
 
 func (c *Client) handleWorldContext(ctx context.Context, frame protocol.Frame) {
@@ -827,9 +852,10 @@ func (c *Client) handleSubscribe(ctx context.Context, frame protocol.Frame) {
 	}
 	c.mu.Unlock()
 
-	layers, err := c.hub.store.QueryLayersInChunks(
+	layers, dbTruncated, err := c.hub.store.QueryLayersInChunksLimited(
 		ctx, w.serverID, w.backendID, w.dimensionID,
 		msg.MinChunkX, msg.MaxChunkX, msg.MinChunkZ, msg.MaxChunkZ,
+		c.hub.cfg.MaxSnapshotBytesPerSubscribe,
 	)
 	if err != nil {
 		c.hub.log.Error("Snapshot query failed", "err", err)
@@ -837,16 +863,16 @@ func (c *Client) handleSubscribe(ctx context.Context, frame protocol.Frame) {
 		return
 	}
 
-	c.sendSnapshotBatches(ctx, frame.RequestID, layers)
+	c.sendSnapshotBatches(ctx, frame.RequestID, layers, dbTruncated)
 }
 
-func (c *Client) sendSnapshotBatches(ctx context.Context, reqID uint32, layers []storage.StoredLayer) {
+func (c *Client) sendSnapshotBatches(ctx context.Context, reqID uint32, layers []storage.StoredLayer, preTruncated bool) {
 	maxCount, maxBytes := snapshotBatchLimits(c.hub.cfg)
 	maxAreaBytes := c.hub.cfg.MaxSnapshotBytesPerSubscribe
 
 	wireLayers := make([]protocol.WireLayer, 0, len(layers))
 	var cumulativeBytes int64
-	truncated := false
+	truncated := preTruncated
 	for _, sl := range layers {
 		wl, err := toWireLayer(sl)
 		if err != nil {
@@ -862,6 +888,10 @@ func (c *Client) sendSnapshotBatches(ctx context.Context, reqID uint32, layers [
 	}
 
 	batches := packWireLayerBatches(wireLayers, maxCount, maxBytes)
+	if len(batches) > 65535 {
+		batches = batches[:65535]
+		truncated = true
+	}
 	totalBatches := uint16(len(batches))
 	for i, batch := range batches {
 		frame := protocol.EncodeSnapshot(reqID, protocol.SnapshotMsg{
@@ -917,6 +947,10 @@ func (c *Client) handleCreate(ctx context.Context, frame protocol.Frame) {
 
 	if !w.active {
 		c.sendError(frame.RequestID, protocol.ErrNoWorldContext, "WorldContext is not set")
+		return
+	}
+	if _, _, stillValid := c.hub.mirrors.Resolve(w.normalizedAddr); !stillValid {
+		c.resetWorldContext(frame.RequestID, "server mirror is no longer registered")
 		return
 	}
 	if _, _, stillValid := c.hub.mirrors.Resolve(w.normalizedAddr); !stillValid {
@@ -1008,6 +1042,10 @@ func (c *Client) handleEdit(ctx context.Context, frame protocol.Frame) {
 		c.resetWorldContext(frame.RequestID, "server mirror is no longer registered")
 		return
 	}
+	if _, _, stillValid := c.hub.mirrors.Resolve(w.normalizedAddr); !stillValid {
+		c.resetWorldContext(frame.RequestID, "server mirror is no longer registered")
+		return
+	}
 
 	_, maxEditBatchBytes := snapshotBatchLimits(c.hub.cfg)
 	res, err := c.hub.store.EditDrawing(ctx, storage.EditDrawingParams{
@@ -1083,6 +1121,10 @@ func (c *Client) handleRestore(ctx context.Context, frame protocol.Frame) {
 		c.sendError(frame.RequestID, protocol.ErrNoWorldContext, "WorldContext is not set")
 		return
 	}
+	if _, _, stillValid := c.hub.mirrors.Resolve(w.normalizedAddr); !stillValid {
+		c.resetWorldContext(frame.RequestID, "server mirror is no longer registered")
+		return
+	}
 	admin := c.hub.admins != nil && c.hub.admins.IsAdmin(uuidStr)
 	filter := storage.DeletedFilter{ServerID: w.serverID, BackendID: w.backendID, DimensionID: w.dimensionID}
 	if !admin {
@@ -1107,11 +1149,16 @@ func (c *Client) handleRestore(ctx context.Context, frame protocol.Frame) {
 				SizeX: d.MaxX - d.MinX + 1, SizeY: d.MaxY - d.MinY + 1, SizeZ: d.MaxZ - d.MinZ + 1,
 			}
 		}
-		c.enqueue(protocol.EncodeRestoreAck(frame.RequestID, protocol.RestoreAckMsg{Action: msg.Action, Entries: entries}))
+		c.enqueueBoundedAck(frame.RequestID, "restore list", protocol.EncodeRestoreAck(frame.RequestID, protocol.RestoreAckMsg{Action: msg.Action, Entries: entries}))
 		return
 	case protocol.RestoreActionLast:
 		list, _, err := c.hub.ListDeleted(ctx, filter)
-		if err != nil || len(list) == 0 {
+		if err != nil {
+			c.hub.log.Error("failed to look up last deleted drawing", "err", err)
+			c.sendError(frame.RequestID, protocol.ErrInternal, "failed to list deleted drawings")
+			return
+		}
+		if len(list) == 0 {
 			c.sendError(frame.RequestID, protocol.ErrNotFound, "no deleted drawings to restore in this world")
 			return
 		}
@@ -1174,6 +1221,10 @@ func (c *Client) handleDelete(ctx context.Context, frame protocol.Frame) {
 		c.resetWorldContext(frame.RequestID, "server mirror is no longer registered")
 		return
 	}
+	if _, _, stillValid := c.hub.mirrors.Resolve(w.normalizedAddr); !stillValid {
+		c.resetWorldContext(frame.RequestID, "server mirror is no longer registered")
+		return
+	}
 
 	maxDeletedBytes := c.hub.cfg.MaxDeletedBytesPerPlayer
 	if halfQuota := c.hub.cfg.MaxBytesPerPlayer / 2; halfQuota > 0 && (maxDeletedBytes <= 0 || maxDeletedBytes > halfQuota) {
@@ -1216,7 +1267,7 @@ func (c *Client) handleDelete(ctx context.Context, frame protocol.Frame) {
 	c.hub.BroadcastDelete(w.serverID, w.backendID, w.dimensionID, res.DrawingID)
 }
 
-func (c *Client) ensureStillWhitelistedAndTouch(reqID uint32) bool {
+func (c *Client) ensureStillWhitelistedAndTouch(reqID uint32) (time.Time, bool) {
 	c.mu.RLock()
 	uuidStr := c.uuidStr
 	tok := c.sessionToken
@@ -1225,14 +1276,15 @@ func (c *Client) ensureStillWhitelistedAndTouch(reqID uint32) bool {
 	if _, ok := c.hub.whitelist.IsAllowed(uuidStr); !ok {
 		c.sendErrorAndClose(reqID, protocol.ErrNotWhitelisted, "access revoked: removed from whitelist",
 			websocket.StatusPolicyViolation, "removed from whitelist")
-		return false
+		return time.Time{}, false
 	}
-	if _, ok := c.hub.sessions.Touch(tok); !ok {
+	exp, ok := c.hub.sessions.Touch(tok)
+	if !ok {
 		c.sendErrorAndClose(reqID, protocol.ErrUnauthorized, "session expired, Mojang re-authentication required",
 			websocket.StatusPolicyViolation, "session expired")
-		return false
+		return time.Time{}, false
 	}
-	return true
+	return exp, true
 }
 
 func (c *Client) isHelloDone() bool {
@@ -1283,7 +1335,7 @@ func (c *Client) setAuthenticated(sess auth.Session) {
 	c.sessionToken = sess.Token
 	c.mu.Unlock()
 	if releasePreAuth && c.hub != nil {
-		c.hub.releasePreAuthSlot()
+		c.hub.releasePreAuthSlot(c.remoteAddr)
 	}
 }
 
@@ -1303,19 +1355,6 @@ func (c *Client) resetWorldContext(reqID uint32, reason string) {
 	c.sub = chunkSub{}
 	c.mu.Unlock()
 	c.sendError(reqID, protocol.ErrUnknownServer, reason)
-}
-
-func isValidMojangUsername(name string) bool {
-	if len(name) < 1 || len(name) > 32 {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		ch := name[i]
-		if ch <= 0x20 || ch >= 0x7f {
-			return false
-		}
-	}
-	return true
 }
 
 func (c *Client) rebindMergedBackend(sourceID, targetID int64, targetName string) bool {
@@ -1365,51 +1404,111 @@ func (c *Client) filterSubscribedLayers(
 		return nil
 	}
 
+	n := min(len(stored), len(wire))
 	var matched []protocol.WireLayer
-	for i, sl := range stored {
-		if sub.contains(sl.ChunkX, sl.ChunkZ) {
+	for i := 0; i < n; i++ {
+		if sub.contains(stored[i].ChunkX, stored[i].ChunkZ) {
 			matched = append(matched, wire[i])
 		}
 	}
 	return matched
 }
 
-func (c *Client) enqueueRaw(frame []byte) {
+func (c *Client) enqueueBoundedAck(reqID uint32, label string, frame []byte) {
+	limit := 1024*1024 - 2048
+	if c.hub != nil && c.hub.cfg != nil && c.hub.cfg.MaxMessageBytes > 0 {
+		safe := int(c.hub.cfg.MaxMessageBytes) - 2048
+		if safe >= 1024 {
+			limit = safe
+		} else {
+			limit = max(512, int(c.hub.cfg.MaxMessageBytes)-128)
+		}
+	}
+	if len(frame) > limit {
+		c.hub.log.Warn("ack response exceeds safe tunnel frame limit", "kind", label, "bytes", len(frame), "limit", limit)
+		c.sendError(reqID, protocol.ErrLimitExceeded, fmt.Sprintf("%s response too large (%d bytes > limit %d)", label, len(frame), limit))
+		return
+	}
+	c.enqueue(frame)
+}
+
+func (c *Client) reserveSendBytes(n int) bool {
+	if n < 0 {
+		n = 0
+	}
+	c.sendBytesMu.Lock()
+	if c.sendBytes+n > maxClientSendQueueBytes {
+		c.sendBytesMu.Unlock()
+		return false
+	}
+	c.sendBytes += n
+	c.sendBytesMu.Unlock()
+	return true
+}
+
+func (c *Client) releaseSendBytes(n int) {
+	if n <= 0 {
+		return
+	}
+	c.sendBytesMu.Lock()
+	c.sendBytes -= n
+	if c.sendBytes < 0 {
+		c.sendBytes = 0
+	}
+	c.sendBytesMu.Unlock()
+}
+
+func (c *Client) tryEnqueueItem(item outboundItem) bool {
+	if !c.reserveSendBytes(len(item.frame)) {
+		return false
+	}
 	select {
-	case c.sendCh <- outboundItem{frame: frame, rawPlain: true}:
+	case c.sendCh <- item:
+		return true
 	default:
+		c.releaseSendBytes(len(item.frame))
+		return false
+	}
+}
+
+func (c *Client) enqueueRaw(frame []byte) {
+	if !c.tryEnqueueItem(outboundItem{frame: frame, rawPlain: true}) {
 		c.closeWith(websocket.StatusPolicyViolation, "slow consumer")
 	}
 }
 
 func (c *Client) enqueue(frame []byte) {
-	select {
-	case c.sendCh <- outboundItem{frame: frame}:
-	default:
+	if !c.tryEnqueueItem(outboundItem{frame: frame}) {
 		c.closeWith(websocket.StatusPolicyViolation, "slow consumer")
 	}
 }
 
-// enqueueWithBackpressure ждёт освобождения очереди отправки при потоковой передаче больших снапшотов,
+// enqueueWithBackpressure ждёт освобождения очереди отправки и байтового бюджета при передаче больших снапшотов,
 // отключая клиента только если за timeout не освободилось место.
 func (c *Client) enqueueWithBackpressure(ctx context.Context, frame []byte, timeout time.Duration) bool {
-	select {
-	case c.sendCh <- outboundItem{frame: frame}:
+	item := outboundItem{frame: frame}
+	if c.tryEnqueueItem(item) {
 		return true
-	case <-ctx.Done():
-		return false
-	default:
 	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case c.sendCh <- outboundItem{frame: frame}:
-		return true
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		c.closeWith(websocket.StatusPolicyViolation, "slow consumer")
-		return false
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		if c.tryEnqueueItem(item) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			c.closeWith(websocket.StatusPolicyViolation, "slow consumer")
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -1418,38 +1517,39 @@ func (c *Client) sendError(reqID uint32, code uint16, msg string) {
 }
 
 func (c *Client) sendErrorAndClose(reqID uint32, errCode uint16, msg string, wsCode websocket.StatusCode, wsReason string) {
-	select {
-	case c.sendCh <- outboundItem{
+	if !c.tryEnqueueItem(outboundItem{
 		frame:       protocol.EncodeError(reqID, errCode, msg),
 		closeAfter:  true,
 		closeCode:   wsCode,
 		closeReason: wsReason,
-	}:
-	default:
+	}) {
 		c.closeWith(wsCode, wsReason)
 	}
 }
 
 func (c *Client) sendErrorAndCloseRaw(reqID uint32, errCode uint16, msg string, wsCode websocket.StatusCode, wsReason string) {
-	select {
-	case c.sendCh <- outboundItem{
+	if !c.tryEnqueueItem(outboundItem{
 		frame:       protocol.EncodeError(reqID, errCode, msg),
 		rawPlain:    true,
 		closeAfter:  true,
 		closeCode:   wsCode,
 		closeReason: wsReason,
-	}:
-	default:
+	}) {
 		c.closeWith(wsCode, wsReason)
 	}
 }
 
 func (c *Client) closeWith(code websocket.StatusCode, reason string) {
 	c.closeOnce.Do(func() {
-		if c.cancel != nil {
-			c.cancel()
+		c.mu.RLock()
+		cancel := c.cancel
+		c.mu.RUnlock()
+		if cancel != nil {
+			cancel()
 		}
-		_ = c.conn.Close(code, reason)
+		if c.conn != nil {
+			_ = c.conn.Close(code, reason)
+		}
 	})
 }
 

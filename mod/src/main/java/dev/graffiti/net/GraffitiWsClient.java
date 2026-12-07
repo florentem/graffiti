@@ -22,6 +22,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -36,7 +37,7 @@ public final class GraffitiWsClient {
     private static final Logger LOGGER = LoggerFactory.getLogger("GraffitiWs");
     private static final long TOKEN_SAFETY_MARGIN_MS = 30_000L;
     private static final int MAX_OUTBOUND_QUEUE = 512;
-    private static final int MAX_INBOUND_FRAME_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_INBOUND_FRAME_BYTES = 2 * 1024 * 1024;
 
     /**
      * Абстракция Mojang-аутентификации (выделена для тестируемости).
@@ -147,6 +148,7 @@ public final class GraffitiWsClient {
     private final Listener listener;
     private final HttpClient httpClient;
     private final ScheduledExecutorService executor;
+    private final ExecutorService mojangExecutor;
     private final AtomicInteger requestIdGen = new AtomicInteger(1);
 
     private final Object lock = new Object();
@@ -173,7 +175,7 @@ public final class GraffitiWsClient {
     private MojangAuthenticator.SessionCredentials currentCredentials;
     private ScheduledFuture<?> pingTask;
 
-    private boolean pendingGracefulClose = false;
+    private volatile boolean pendingGracefulClose = false;
     private int pendingGracefulReqId = 0;
     private String pendingGracefulReason = "";
     private ScheduledFuture<?> gracefulCloseTimeoutTask;
@@ -199,6 +201,11 @@ public final class GraffitiWsClient {
         this.listener = Objects.requireNonNull(listener, "listener");
         this.executor = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "graffiti-ws");
+            t.setDaemon(true);
+            return t;
+        });
+        this.mojangExecutor = Executors.newFixedThreadPool(2, r -> {
+            Thread t = new Thread(r, "graffiti-mojang-auth");
             t.setDaemon(true);
             return t;
         });
@@ -347,6 +354,7 @@ public final class GraffitiWsClient {
 
         LOGGER.info("Connecting to Graffiti target {} ({})", target.displayTarget(), uri);
         httpClient.newWebSocketBuilder()
+                .subprotocols("graffiti.v1")
                 .connectTimeout(Duration.ofMillis(config.getConnectTimeoutMs()))
                 .buildAsync(uri, new WsSocketListener(minecraft, gen))
                 .whenComplete((ws, err) -> {
@@ -368,8 +376,8 @@ public final class GraffitiWsClient {
                                 initiator.clientEcdhPub(),
                                 initiator.clientRandom(),
                                 initiator.roomCode(),
-                                GraffitiProtocol.PROTOCOL_MIN_VERSION,
-                                GraffitiProtocol.PROTOCOL_MAX_VERSION);
+                                initiator.clientMinVersion(),
+                                initiator.clientMaxVersion());
                         sendBytesRaw(gen, initFrame);
                     }
                 });
@@ -537,6 +545,7 @@ public final class GraffitiWsClient {
         }
         disconnect(GraffitiText.tr("graffiti.ws.disconnect.shutdown"));
         executor.shutdownNow();
+        mojangExecutor.shutdownNow();
     }
 
     public boolean isAuthenticated() {
@@ -791,6 +800,7 @@ public final class GraffitiWsClient {
         boolean notify = false;
         CountDownLatch latchToRelease = null;
         Runnable nextConnect = null;
+        WebSocket toAbort = null;
         synchronized (lock) {
             if (gen != connectionGeneration) {
                 return;
@@ -809,6 +819,7 @@ public final class GraffitiWsClient {
             }
             outboundQueue.clear();
             sendInFlight = false;
+            toAbort = activeSocket;
             activeSocket = null;
             e2eInitiator = null;
             e2eSession = null;
@@ -825,6 +836,12 @@ public final class GraffitiWsClient {
                 state = ConnectionState.ERROR;
                 lastStatusMessage = reason;
                 notify = true;
+            }
+        }
+        if (toAbort != null) {
+            try {
+                toAbort.abort();
+            } catch (Exception ignored) {
             }
         }
         if (latchToRelease != null) {
@@ -1006,7 +1023,7 @@ public final class GraffitiWsClient {
                         "Protocol version negotiation mismatch: selected=" + resp.selectedVersion());
                 return;
             }
-            session = initiator.complete(resp.nodePubKey(), resp.serverEcdhPub(), resp.serverRandom(), resp.signature());
+            session = initiator.complete(resp.nodePubKey(), resp.serverEcdhPub(), resp.serverRandom(), resp.signature(), resp.selectedVersion());
             actualFp = GraffitiE2E.keyFingerprint(resp.nodePubKey());
         } catch (Exception e) {
             abortAndFail(gen, FailureKind.FRAME_ERROR, "E2E verification failed: " + e.getMessage());
@@ -1047,8 +1064,8 @@ public final class GraffitiWsClient {
                 nextReqId(),
                 clientModVersion,
                 negotiatedVer,
-                GraffitiProtocol.PROTOCOL_MIN_VERSION,
-                GraffitiProtocol.PROTOCOL_MAX_VERSION));
+                initiator.clientMinVersion(),
+                initiator.clientMaxVersion()));
     }
 
     private void failHostKeyMismatch(int gen, String nodeId) {
@@ -1130,26 +1147,24 @@ public final class GraffitiWsClient {
             return;
         }
 
-        // Выполняем joinServer со serverId, вычисленным локально из E2E-транскрипта (защита от relay-проброса Mojang).
+        // Выполняем joinServer на отдельном mojangExecutor, чтобы не блокировать executor WebSocket-событий и таймеров.
         CompletableFuture.runAsync(() -> {
+            synchronized (lock) {
+                if (gen != connectionGeneration || state != ConnectionState.AUTHENTICATING) {
+                    return;
+                }
+            }
             try {
                 authenticator.joinServer(minecraft, creds, transcriptServerId);
                 sendBytes(gen, GraffitiProtocol.encodeAuthMojang(nextReqId(), creds.username()));
             } catch (Exception e) {
                 boolean missingToken = creds.accessToken() == null || creds.accessToken().isBlank();
-                handleConnectFailure(
+                abortAndFail(
                         gen,
                         missingToken ? FailureKind.MISSING_MINECRAFT_TOKEN : FailureKind.MOJANG_AUTH_FAILED,
                         e.getMessage());
-                WebSocket toClose;
-                synchronized (lock) {
-                    toClose = gen == connectionGeneration ? activeSocket : null;
-                }
-                if (toClose != null) {
-                    toClose.abort();
-                }
             }
-        }, executor);
+        }, mojangExecutor);
     }
 
     private void handleAuthAck(int gen, byte[] payload) throws Exception {
@@ -1223,11 +1238,20 @@ public final class GraffitiWsClient {
                 return;
             }
             String pinKey = currentTarget != null ? currentTarget.pinKey() : "";
+            if (err.code() == GraffitiProtocol.ERR_UNAUTHORIZED) {
+                cachedSessions.remove(pinKey);
+            }
             if (state != ConnectionState.AUTHENTICATED
                     && err.code() == GraffitiProtocol.ERR_UNAUTHORIZED
                     && usedTokenAuthInAttempt
                     && !retriedAfterStaleToken) {
-                cachedSessions.remove(pinKey);
+                retriedAfterStaleToken = true;
+                retryTarget = currentTarget;
+                shouldFallbackToMojang = true;
+            } else if (state == ConnectionState.AUTHENTICATED
+                    && err.code() == GraffitiProtocol.ERR_UNAUTHORIZED
+                    && !retriedAfterStaleToken) {
+                // Истекла 12-часовая сессия: сбрасываем устаревший токен и разрешаем однократный перевход через Mojang.
                 retriedAfterStaleToken = true;
                 retryTarget = currentTarget;
                 shouldFallbackToMojang = true;
@@ -1254,10 +1278,10 @@ public final class GraffitiWsClient {
 
         if (shouldFallbackToMojang && retryTarget != null) {
             final GraffitiConfig.ConnectionTarget t = retryTarget;
-            LOGGER.info("Cached session token rejected ({}), re-authenticating via Mojang", err.message());
+            LOGGER.info("Session rejected/expired ({}), re-authenticating via Mojang", err.message());
             executor.execute(() -> {
                 synchronized (lock) {
-                    if (currentCredentials != null) {
+                    if (gen == connectionGeneration && currentCredentials != null && !pendingGracefulClose) {
                         startConnectLocked(minecraft, currentCredentials, t);
                     }
                 }
@@ -1318,6 +1342,13 @@ public final class GraffitiWsClient {
         @Override
         public void onOpen(WebSocket webSocket) {
             webSocket.request(1);
+        }
+
+        @Override
+        public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+            webSocket.abort();
+            abortAndFail(gen, FailureKind.FRAME_ERROR, "Unexpected text WebSocket frame");
+            return null;
         }
 
         @Override

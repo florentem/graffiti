@@ -187,7 +187,7 @@ func (c *Client) handleWhitelistList(reqID uint32) {
 			Name: entry.Name,
 		})
 	}
-	c.enqueue(protocol.EncodeWhitelistAck(reqID, protocol.WhitelistAckMsg{
+	c.enqueueBoundedAck(reqID, "whitelist list", protocol.EncodeWhitelistAck(reqID, protocol.WhitelistAckMsg{
 		Action:  protocol.AdminActionList,
 		Entries: wire,
 	}))
@@ -255,7 +255,7 @@ func (c *Client) handleMirrorAdd(reqID uint32, adminName, rawServer string, rawA
 		"added", added,
 	)
 
-	c.enqueue(protocol.EncodeMirrorAck(reqID, protocol.MirrorAckMsg{
+	c.enqueueBoundedAck(reqID, "mirror list", protocol.EncodeMirrorAck(reqID, protocol.MirrorAckMsg{
 		Action:       protocol.AdminActionAdd,
 		Changed:      len(added) > 0,
 		TargetServer: serverName,
@@ -296,7 +296,7 @@ func (c *Client) handleMirrorRemove(reqID uint32, adminName, rawServer string, r
 		"invalidated_clients", invalidated,
 	)
 
-	c.enqueue(protocol.EncodeMirrorAck(reqID, protocol.MirrorAckMsg{
+	c.enqueueBoundedAck(reqID, "mirror list", protocol.EncodeMirrorAck(reqID, protocol.MirrorAckMsg{
 		Action:          protocol.AdminActionRemove,
 		Changed:         len(removed) > 0,
 		RemoveAll:       removeAll,
@@ -308,7 +308,7 @@ func (c *Client) handleMirrorRemove(reqID uint32, adminName, rawServer string, r
 }
 
 func (c *Client) handleMirrorList(reqID uint32) {
-	c.enqueue(protocol.EncodeMirrorAck(reqID, protocol.MirrorAckMsg{
+	c.enqueueBoundedAck(reqID, "mirror list", protocol.EncodeMirrorAck(reqID, protocol.MirrorAckMsg{
 		Action:  protocol.AdminActionList,
 		Servers: c.snapshotMirrorServers(),
 	}))

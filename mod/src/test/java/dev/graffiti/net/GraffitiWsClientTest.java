@@ -438,7 +438,7 @@ class GraffitiWsClientTest {
                 client.connect(null, target, true);
                 assertTrue(listener.authedLatch.await(3, TimeUnit.SECONDS));
                 assertEquals("House Of Friends", client.getConnectedNodeName());
-                assertNotNull(cfg.getPinnedNodeKey("room:K7M4P2"));
+                assertNotNull(cfg.getPinnedNodeKey(cfg.roomPinKey("K7M4P2")));
             } finally {
                 client.shutdown();
             }
@@ -610,7 +610,7 @@ class GraffitiWsClientTest {
                     byte[] srvEcdhRaw = Arrays.copyOfRange(srvSpki, X25519_SPKI_PREFIX.length, srvSpki.length);
                     byte[] srvRnd = new byte[16];
                     new SecureRandom().nextBytes(srvRnd);
-                    byte[] transcript = GraffitiE2E.handshakeTranscript(nodePubRaw, cliEcdh, cliRnd, srvEcdhRaw, srvRnd, "");
+                    byte[] transcript = GraffitiE2E.handshakeTranscript(nodePubRaw, cliEcdh, cliRnd, srvEcdhRaw, srvRnd, "", 5, 6, 5);
                     Signature signer = Signature.getInstance("Ed25519");
                     signer.initSign(hostId.getPrivate());
                     signer.update(transcript);
