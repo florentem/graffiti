@@ -1186,6 +1186,7 @@ public final class GraffitiWsClient {
             isAdmin = ack.isAdmin();
             authenticatedUuid = ack.uuid();
             authenticatedUsername = ack.username();
+            retriedAfterStaleToken = false;
             failureKind = FailureKind.NONE;
             state = ConnectionState.AUTHENTICATED;
             lastStatusMessage = GraffitiText.tr("graffiti.ws.status.authenticated", ack.username());

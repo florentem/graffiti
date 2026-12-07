@@ -937,3 +937,33 @@ func TestBroadcastAlignmentBoundedAckAndFrameGuards(t *testing.T) {
 		t.Fatal("expected close error frame on invalid username")
 	}
 }
+
+type shutdownDummyConn struct{}
+
+func (shutdownDummyConn) ReadFrame(ctx context.Context) ([]byte, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (shutdownDummyConn) WriteFrame(context.Context, []byte) error { return nil }
+
+func (shutdownDummyConn) Close(websocket.StatusCode, string) error { return nil }
+
+func TestHubShutdownRejectsLateWorkerWithoutWaitGroupRace(t *testing.T) {
+	cfg := config.Default()
+	hub := NewHub(&cfg, logging.NewLogger("error"), nil, nil, nil, nil, nil, nil)
+
+	if err := hub.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if status, _ := hub.reserveConnSlot("127.0.0.1"); status == 0 {
+		t.Fatal("expected reserveConnSlot to reject new connection after Shutdown")
+	}
+	// Even calling registerClientWorker directly after Shutdown must return false cleanly without WaitGroup panic.
+	cl := newClient(hub, shutdownDummyConn{}, "127.0.0.1", nil)
+	if hub.registerClientWorker(cl) {
+		hub.clientWG.Done()
+		hub.removeClient(cl)
+		t.Fatal("expected registerClientWorker to return false after Shutdown")
+	}
+}

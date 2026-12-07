@@ -410,7 +410,7 @@ func (s *Server) PushMetaUpdate(rec NodeRecord) {
 		return
 	}
 	t.updateMeta(rec.Approved.NodeName, rec.MaxClients)
-	t.enqueueCtrl(EncodeMetaUpdate(rec.MaxClients, rec.Approved.NodeName))
+	t.tryEnqueueCtrlNonFatal(EncodeMetaUpdate(rec.MaxClients, rec.Approved.NodeName))
 }
 
 // KickNode немедленно отключает активный туннель узла (при revoke или ban).
@@ -1097,24 +1097,6 @@ func (ts *tunnelSession) getStream(streamID uint64) *roomStream {
 	return rs
 }
 
-func (ts *tunnelSession) enqueueCtrl(frame []byte) bool {
-	ts.mu.RLock()
-	closed := ts.closed
-	ts.mu.RUnlock()
-	if closed {
-		return false
-	}
-	select {
-	case ts.ctrlCh <- frame:
-		return true
-	default:
-		ts.close(websocket.StatusGoingAway, "tunnel control queue overflow")
-		return false
-	}
-}
-
-// tryEnqueueOpenCtrl ставит OpenStream без убийства туннеля при перегрузке служебного канала:
-// отказываем только новому подключению, не роняя действующих игроков.
 func (ts *tunnelSession) tryEnqueueOpenCtrl(frame []byte) bool {
 	ts.mu.RLock()
 	closed := ts.closed
@@ -1321,14 +1303,14 @@ func (ts *tunnelSession) readLoop(ctx context.Context) {
 
 		switch frame.Kind {
 		case TunnelKindPing:
-			ts.enqueueCtrl(EncodeTunnelFrame(0, TunnelKindPong, frame.Payload))
+			ts.tryEnqueueCtrlNonFatal(EncodeTunnelFrame(0, TunnelKindPong, frame.Payload))
 		case TunnelKindPong:
 			// keepalive ack
 		case TunnelKindData:
 			if rs := ts.getStream(frame.StreamID); rs != nil {
 				rs.enqueueData(frame.Payload)
 			} else if frame.StreamID != 0 {
-				ts.enqueueCtrl(EncodeCloseStream(frame.StreamID, uint16(websocket.StatusGoingAway), "client stream closed"))
+				ts.tryEnqueueCtrlNonFatal(EncodeCloseStream(frame.StreamID, uint16(websocket.StatusGoingAway), "client stream closed"))
 			}
 		case TunnelKindClose:
 			code, reason, err := DecodeCloseStream(frame.Payload)
@@ -1362,6 +1344,7 @@ type roomStream struct {
 
 	outMu       sync.Mutex
 	outBytes    int
+	outClosed   bool
 	nodeCredits int
 
 	upMu    sync.Mutex
@@ -1455,6 +1438,7 @@ func (rs *roomStream) releaseAllOutBytes() {
 	rs.outMu.Lock()
 	rem := rs.outBytes
 	rs.outBytes = 0
+	rs.outClosed = true
 	rs.outMu.Unlock()
 	if rem > 0 && rs.server != nil {
 		rs.server.totalOutBytes.Add(-int64(rem))
@@ -1495,6 +1479,10 @@ func (rs *roomStream) enqueueData(payload []byte) {
 	}
 
 	rs.outMu.Lock()
+	if rs.outClosed {
+		rs.outMu.Unlock()
+		return
+	}
 	if rs.nodeCredits <= 0 {
 		rs.outMu.Unlock()
 		rs.tunnel.tryEnqueueCtrlNonFatal(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "stream flow control violated"))

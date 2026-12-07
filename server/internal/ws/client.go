@@ -953,10 +953,6 @@ func (c *Client) handleCreate(ctx context.Context, frame protocol.Frame) {
 		c.resetWorldContext(frame.RequestID, "server mirror is no longer registered")
 		return
 	}
-	if _, _, stillValid := c.hub.mirrors.Resolve(w.normalizedAddr); !stillValid {
-		c.resetWorldContext(frame.RequestID, "server mirror is no longer registered")
-		return
-	}
 
 	_, maxBatchBytes := snapshotBatchLimits(c.hub.cfg)
 	res, err := c.hub.store.CreateDrawing(ctx, storage.CreateDrawingParams{
@@ -1036,10 +1032,6 @@ func (c *Client) handleEdit(ctx context.Context, frame protocol.Frame) {
 
 	if !w.active {
 		c.sendError(frame.RequestID, protocol.ErrNoWorldContext, "WorldContext is not set")
-		return
-	}
-	if _, _, stillValid := c.hub.mirrors.Resolve(w.normalizedAddr); !stillValid {
-		c.resetWorldContext(frame.RequestID, "server mirror is no longer registered")
 		return
 	}
 	if _, _, stillValid := c.hub.mirrors.Resolve(w.normalizedAddr); !stillValid {
@@ -1215,10 +1207,6 @@ func (c *Client) handleDelete(ctx context.Context, frame protocol.Frame) {
 	isAdmin := c.hub.admins != nil && c.hub.admins.IsAdmin(uuidStr)
 	if !w.active {
 		c.sendError(frame.RequestID, protocol.ErrNoWorldContext, "WorldContext is not set")
-		return
-	}
-	if _, _, stillValid := c.hub.mirrors.Resolve(w.normalizedAddr); !stillValid {
-		c.resetWorldContext(frame.RequestID, "server mirror is no longer registered")
 		return
 	}
 	if _, _, stillValid := c.hub.mirrors.Resolve(w.normalizedAddr); !stillValid {

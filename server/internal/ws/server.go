@@ -58,6 +58,7 @@ type Hub struct {
 	nodeName string
 
 	mu                     sync.RWMutex
+	shuttingDown           bool
 	clients                map[*Client]struct{}
 	clientWG               sync.WaitGroup
 	activeConns            int
@@ -241,6 +242,9 @@ func (h *Hub) Start() error {
 // Shutdown корректно закрывает все активные WebSocket-соединения и HTTP-сервер,
 // ожидая завершения обработчиков перед закрытием БД.
 func (h *Hub) Shutdown(ctx context.Context) error {
+	h.mu.Lock()
+	h.shuttingDown = true
+	h.mu.Unlock()
 	for _, c := range h.snapshotClients() {
 		c.closeWith(websocket.StatusGoingAway, "server shutting down")
 	}
@@ -547,9 +551,11 @@ func (h *Hub) ServeStream(ctx context.Context, conn FrameConn, clientAddr string
 	client := newClient(h, conn, clientAddr, clientCancel)
 	defer h.releaseConnSlot(clientAddr, client)
 
-	h.clientWG.Add(1)
+	if !h.registerClientWorker(client) {
+		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+		return
+	}
 	defer h.clientWG.Done()
-	h.addClient(client)
 	defer h.removeClient(client)
 
 	client.run(clientCtx)
@@ -596,9 +602,11 @@ func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	defer clientCancel()
 	client := newClient(h, newWSFrameConn(conn), clientIP, clientCancel)
 	defer h.releaseConnSlot(clientIP, client)
-	h.clientWG.Add(1)
+	if !h.registerClientWorker(client) {
+		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+		return
+	}
 	defer h.clientWG.Done()
-	h.addClient(client)
 	defer h.removeClient(client)
 
 	client.run(clientCtx)
@@ -639,6 +647,9 @@ func (h *Hub) reserveConnSlot(clientIP string) (int, string) {
 	limitKey := e2e.NormalizeIPLimitKey(clientIP)
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.shuttingDown {
+		return http.StatusServiceUnavailable, "server shutting down"
+	}
 	if h.maxClients > 0 && h.activeConns >= h.maxClients {
 		return http.StatusServiceUnavailable, "server connection limit reached"
 	}
@@ -703,6 +714,18 @@ func (h *Hub) releaseConnSlot(clientIP string, client *Client) {
 		}
 	}
 	h.mu.Unlock()
+}
+
+func (h *Hub) registerClientWorker(c *Client) bool {
+	h.mu.Lock()
+	if h.shuttingDown {
+		h.mu.Unlock()
+		return false
+	}
+	h.clients[c] = struct{}{}
+	h.clientWG.Add(1)
+	h.mu.Unlock()
+	return true
 }
 
 func (h *Hub) addClient(c *Client) {

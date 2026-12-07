@@ -951,8 +951,15 @@ func TestDecodedCanvasAreaCapRejectsTransparentLayerBomb(t *testing.T) {
 		t.Fatalf("ResolveWorldContext: %v", err)
 	}
 
-	// 70 layers x 64x64 transparent texels (0 opaque texels) -> 286,720 total pixels > cap 262,144!
-	emptyTexels := makeCompressedRGBA(64, 0, false)
+	// 70 layers x 64x64 with 1 valid opaque texel each (70 opaque << MaxTexelsPerDrawing=10000),
+	// so every layer passes per-layer validation, while total decoded area = 286,720 > cap 262,144!
+	rawSparse := make([]byte, 64*64*4)
+	rawSparse[0], rawSparse[1], rawSparse[2], rawSparse[3] = 127, 178, 56, 255
+	var sparseBuf bytes.Buffer
+	zw := zlib.NewWriter(&sparseBuf)
+	_, _ = zw.Write(rawSparse)
+	_ = zw.Close()
+	sparseTexels := sparseBuf.Bytes()
 	layers := make([]LayerInput, 0, 70)
 	for i := 0; i < 70; i++ {
 		layers = append(layers, LayerInput{
@@ -966,7 +973,7 @@ func TestDecodedCanvasAreaCapRejectsTransparentLayerBomb(t *testing.T) {
 			Width:       64,
 			Height:      64,
 			BlockHash:   1,
-			Texels:      emptyTexels,
+			Texels:      sparseTexels,
 		})
 	}
 	_, err = st.CreateDrawing(ctx, CreateDrawingParams{
@@ -985,7 +992,7 @@ func TestDecodedCanvasAreaCapRejectsTransparentLayerBomb(t *testing.T) {
 		MaxResolution:        64,
 		Layers:               layers,
 	})
-	if !errors.Is(err, ErrInvalidLayerData) {
-		t.Fatalf("expected ErrInvalidLayerData on transparent decoded area bomb, got %v", err)
+	if !errors.Is(err, ErrInvalidLayerData) || !strings.Contains(err.Error(), "decoded canvas area") {
+		t.Fatalf("expected ErrInvalidLayerData mentioning decoded canvas area, got %v", err)
 	}
 }
