@@ -1718,14 +1718,18 @@ func (rs *roomStream) pump(parentCtx context.Context) {
 			if unacked <= 0 {
 				return true
 			}
-			granted := unacked
-			if rs.tunnel.tryEnqueueCtrlNonFatal(EncodeStreamCredit(rs.streamID, uint32(granted))) {
-				rs.outMu.Lock()
-				rs.nodeCredits += granted
-				if rs.nodeCredits > streamInitialCreditWindow*4 {
-					rs.nodeCredits = streamInitialCreditWindow * 4
-				}
-				rs.outMu.Unlock()
+			// Grant nodeCredits in relay accounting BEFORE exposing TunnelKindCredit to the tunnel
+			// writer so fast loopback/Docker replies cannot hit enqueueData with stale zero credits.
+			rs.outMu.Lock()
+			newCredits := rs.nodeCredits + unacked
+			if newCredits > streamInitialCreditWindow*4 {
+				newCredits = streamInitialCreditWindow * 4
+			}
+			granted := newCredits - rs.nodeCredits
+			rs.nodeCredits = newCredits
+			rs.outMu.Unlock()
+
+			if granted <= 0 || rs.tunnel.tryEnqueueCtrlNonFatal(EncodeStreamCredit(rs.streamID, uint32(granted))) {
 				unacked = 0
 				failedCreditRetries = 0
 				if creditRetryTimer != nil {
@@ -1734,6 +1738,13 @@ func (rs *roomStream) pump(parentCtx context.Context) {
 				creditRetryCh = nil
 				return true
 			}
+
+			rs.outMu.Lock()
+			rs.nodeCredits -= granted
+			if rs.nodeCredits < 0 {
+				rs.nodeCredits = 0
+			}
+			rs.outMu.Unlock()
 			failedCreditRetries++
 			if failedCreditRetries >= 200 {
 				rs.sendCloseUpstreamOnce(ctx, websocket.StatusPolicyViolation, "stream credit replenish timeout")
@@ -1774,7 +1785,9 @@ func (rs *roomStream) pump(parentCtx context.Context) {
 				}
 				unacked++
 				if unacked >= streamCreditBatch || len(rs.sendCh) == 0 {
-					flushCredits()
+					if !flushCredits() && failedCreditRetries >= 200 {
+						return
+					}
 				}
 			}
 		}
