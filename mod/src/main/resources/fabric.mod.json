@@ -5,7 +5,7 @@
   "name": "Graffiti",
   "description": "Multiplayer block-face graffiti mod for Minecraft 26.3 (Fabric client).",
   "authors": [
-    "Graffiti"
+    "florentem"
   ],
   "contact": {
     "homepage": "https://github.com/florentem/graffiti",
@@ -13,6 +13,7 @@
     "issues": "https://github.com/florentem/graffiti/issues"
   },
   "license": "MIT",
+  "icon": "assets/graffiti/icon.png",
   "environment": "client",
   "entrypoints": {
     "client": [

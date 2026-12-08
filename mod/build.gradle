@@ -41,6 +41,13 @@ tasks.withType(JavaCompile).configureEach {
 	it.options.release = 25
 }
 
+def archiveBase = base.archivesName.get()
+jar {
+	from("../LICENSE") {
+		rename { "${it}_${archiveBase}" }
+	}
+}
+
 java {
 	withSourcesJar()
 	sourceCompatibility = JavaVersion.VERSION_25

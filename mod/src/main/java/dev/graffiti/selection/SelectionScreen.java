@@ -6,13 +6,17 @@ import dev.graffiti.camera.FrozenCameraSnapshot;
 import dev.graffiti.config.GraffitiConfig;
 import dev.graffiti.i18n.GraffitiText;
 import dev.graffiti.raycast.ModelRaycaster;
+import dev.graffiti.ui.UiIcons;
 import dev.graffiti.world.WorldContextManager;
+import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
 
 import java.util.List;
 import java.util.Optional;
@@ -42,6 +46,7 @@ public final class SelectionScreen extends Screen {
     private static final int CORNER_HANDLE_RADIUS_PX = 8;
     private static final int EDGE_HANDLE_RADIUS_PX = 5;
     private static final int AVAILABILITY_SAMPLE_GRID = 22;
+    private static final int BOTTOM_BTN_H = 22;
 
     private final GraffitiConfig config;
     private final WorldContextManager worldContextManager;
@@ -70,6 +75,9 @@ public final class SelectionScreen extends Screen {
     private Button drawButton;
     private Button cancelButton;
     private Button templateButton;
+    private int drawBtnBaseW = 138;
+    private int templateBtnBaseW = 118;
+    private int cancelBtnBaseW = 108;
 
     public SelectionScreen(
             GraffitiConfig config,
@@ -99,25 +107,35 @@ public final class SelectionScreen extends Screen {
             }
         }
 
-        int barY = Math.max(8, height - 28);
+        int barY = Math.max(8, height - BOTTOM_BTN_H - 8);
+        Component drawLabel = Component.translatable("graffiti.selection.btn.draw");
+        Component templateLabel = Component.translatable("graffiti.selection.btn.templates");
+        Component cancelLabel = Component.translatable("graffiti.selection.btn.cancel");
 
-        drawButton = addRenderableWidget(Button.builder(
-                        Component.translatable("graffiti.selection.btn.draw"),
-                        btn -> enterDrawingStudio())
-                .bounds(0, barY, 126, 20)
-                .build());
+        drawBtnBaseW = Math.max(134, UiIcons.ICON_SIZE + 4 + font.width(drawLabel) + 18);
+        templateBtnBaseW = Math.max(114, UiIcons.ICON_SIZE + 4 + font.width(templateLabel) + 18);
+        cancelBtnBaseW = Math.max(106, UiIcons.ICON_SIZE + 4 + font.width(cancelLabel) + 18);
 
-        templateButton = addRenderableWidget(Button.builder(
-                        Component.translatable("graffiti.selection.btn.templates"),
-                        btn -> controller.openTemplateEditor(minecraft))
-                .bounds(0, barY, 110, 20)
-                .build());
+        drawButton = addRenderableWidget(new IconTextButton(
+                0, barY, drawBtnBaseW, BOTTOM_BTN_H,
+                UiIcons.TOOL_ROUND_BRUSH,
+                drawLabel,
+                btn -> enterDrawingStudio()));
+        drawButton.setTooltip(Tooltip.create(Component.translatable("graffiti.selection.tooltip.draw")));
 
-        cancelButton = addRenderableWidget(Button.builder(
-                        Component.translatable("graffiti.selection.btn.cancel"),
-                        btn -> controller.closeAndUnfreeze(minecraft))
-                .bounds(0, barY, 96, 20)
-                .build());
+        templateButton = addRenderableWidget(new IconTextButton(
+                0, barY, templateBtnBaseW, BOTTOM_BTN_H,
+                UiIcons.TAB_TEMPLATES,
+                templateLabel,
+                btn -> controller.openTemplateEditor(minecraft)));
+        templateButton.setTooltip(Tooltip.create(Component.translatable("graffiti.selection.tooltip.templates")));
+
+        cancelButton = addRenderableWidget(new IconTextButton(
+                0, barY, cancelBtnBaseW, BOTTOM_BTN_H,
+                UiIcons.ACTION_EXIT,
+                cancelLabel,
+                btn -> controller.closeAndUnfreeze(minecraft)));
+        cancelButton.setTooltip(Tooltip.create(Component.translatable("graffiti.selection.tooltip.cancel")));
 
         layoutButtons();
     }
@@ -408,13 +426,28 @@ public final class SelectionScreen extends Screen {
         boolean validWin = isValidWindow();
         drawButton.active = validWin;
 
-        int barY = Math.max(8, height - 28);
+        int barY = Math.max(8, height - BOTTOM_BTN_H - 8);
         int gap = 8;
-        int totalW = 126 + 110 + 96 + gap * 2;
+        int availW = Math.max(90, width - 12);
+        int desiredTotal = drawBtnBaseW + templateBtnBaseW + cancelBtnBaseW + gap * 2;
+        int dw = drawBtnBaseW;
+        int tw = templateBtnBaseW;
+        int cw = cancelBtnBaseW;
+        if (desiredTotal > availW) {
+            int availBtns = Math.max(72, availW - gap * 2);
+            int baseSum = drawBtnBaseW + templateBtnBaseW + cancelBtnBaseW;
+            dw = Math.max(24, (int) Math.floor(drawBtnBaseW * (double) availBtns / baseSum));
+            tw = Math.max(24, (int) Math.floor(templateBtnBaseW * (double) availBtns / baseSum));
+            cw = Math.max(24, availBtns - dw - tw);
+        }
+        int totalW = dw + tw + cw + gap * 2;
         int x = Math.max(6, (width - totalW) / 2);
+        drawButton.setWidth(dw);
+        templateButton.setWidth(tw);
+        cancelButton.setWidth(cw);
         drawButton.setPosition(x, barY);
-        templateButton.setPosition(x + 126 + gap, barY);
-        cancelButton.setPosition(x + 126 + 110 + gap * 2, barY);
+        templateButton.setPosition(x + dw + gap, barY);
+        cancelButton.setPosition(x + dw + tw + gap * 2, barY);
     }
 
     private boolean isSquareEffective(boolean shiftHeld) {
@@ -587,5 +620,22 @@ public final class SelectionScreen extends Screen {
         gui.fill(x2 - r, y1 - r, x2 + r + 1, y1 + r + 1, color);
         gui.fill(x1 - r, y2 - r, x1 + r + 1, y2 + r + 1, color);
         gui.fill(x2 - r, y2 - r, x2 + r + 1, y2 + r + 1, color);
+    }
+
+    private final class IconTextButton extends Button {
+        private final Identifier icon;
+
+        IconTextButton(int x, int y, int w, int h, Identifier icon, Component label, OnPress onPress) {
+            super(x, y, w, h, label, onPress, DEFAULT_NARRATION);
+            this.icon = icon;
+        }
+
+        @Override
+        protected void extractContents(GuiGraphicsExtractor gui, int mouseX, int mouseY, float partialTick) {
+            extractDefaultSprite(gui);
+            Font f = SelectionScreen.this.font;
+            int col = active ? 0xFFFFFFFF : 0xFFA0A0A0;
+            UiIcons.drawIconAndText(gui, f, icon, getMessage().getString(), getX(), getY(), getWidth(), getHeight(), col, col, true);
+        }
     }
 }

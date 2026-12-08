@@ -24,8 +24,8 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
-import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.phys.Vec3;
 import org.lwjgl.sdl.SDLMouse;
 
@@ -59,8 +59,8 @@ public final class GraffitiDrawingScreen extends Screen {
         TEMPLATES
     }
 
-    // Шире палитры (117): три вкладки «Кисти / Слои (N) / Шаблоны» должны помещаться с подписями.
-    private static final int SIDE_PANEL_W = 148;
+    // Шире палитры (117), чтобы в 2 колонки помещались «Рамка» / «Выход» с иконками 16×16.
+    private static final int SIDE_PANEL_W = 152;
     private static final int SWATCH_COLS = 9;
     private static final int SWATCH_ROWS = 7;
     private static final int LAYER_ROW_H = 17;
@@ -261,10 +261,12 @@ public final class GraffitiDrawingScreen extends Screen {
         }
         renderZoomMatte(gui);
         renderPlacementOverlay(gui, mouseX, mouseY);
+        int uiMx = dialog == null ? mouseX : -1;
+        int uiMy = dialog == null ? mouseY : -1;
         if (panelsVisible) {
-            renderUnifiedSidePanel(gui, mouseX, mouseY);
+            renderUnifiedSidePanel(gui, uiMx, uiMy);
         }
-        renderPanelsToggleButton(gui, mouseX, mouseY);
+        renderPanelsToggleButton(gui, uiMx, uiMy);
         renderTopBanner(gui);
         renderBrushCursor(gui, mouseX, mouseY);
 
@@ -761,25 +763,7 @@ public final class GraffitiDrawingScreen extends Screen {
         lastZoneOnlineSynced = onlineSynced;
         lastZoneIsAdmin = isAdmin;
 
-        List<GraffitiWorldStore.DrawingSummary> candidates;
-        if (onlineSynced) {
-            List<GraffitiWorldStore.DrawingSummary> serverAll = worldStore.getDrawingSummaries(true, false);
-            if (isAdmin) {
-                candidates = serverAll;
-            } else {
-                UUID playerUuid = controller.getAuthenticatedPlayerUuid();
-                String playerName = controller.getAuthenticatedPlayerName();
-                List<GraffitiWorldStore.DrawingSummary> ownOnly = new ArrayList<>(serverAll.size());
-                for (GraffitiWorldStore.DrawingSummary summary : serverAll) {
-                    if (summary.isOwnedBy(playerUuid, playerName)) {
-                        ownOnly.add(summary);
-                    }
-                }
-                candidates = ownOnly;
-            }
-        } else {
-            candidates = worldStore.getDrawingSummaries(false, true);
-        }
+        List<GraffitiWorldStore.DrawingSummary> candidates = collectZoneCandidates(worldStore, onlineSynced);
 
         List<ZoneDrawingMatcher.ZoneDrawingInfo> matchedAsc = ZoneDrawingMatcher.findIntersectingDrawings(
                 minecraft,
@@ -806,10 +790,27 @@ public final class GraffitiDrawingScreen extends Screen {
             dragTarget = UiDragTarget.NONE;
             if (wasDeleting) {
                 setBanner(GraffitiText.tr("graffiti.drawing.banner.deleted"), 1800L);
-            } else if (adminJustRevoked) {
+            }
+        }
+        if (adminJustRevoked) {
+            ZoneDrawingMatcher.ZoneDrawingInfo sel = findSelectedDrawing();
+            if (pendingDeleteTarget != null && !canDeleteDrawing(sel)) {
+                pendingDeleteTarget = null;
+            }
+            if (activeTab == PanelTab.LAYERS || (sel != null && !isOwnDrawing(sel))) {
                 setBanner(GraffitiText.tr("graffiti.drawing.banner.admin_revoked"), 2500L);
             }
         }
+    }
+
+    static List<GraffitiWorldStore.DrawingSummary> collectZoneCandidates(GraffitiWorldStore store, boolean onlineSynced) {
+        return onlineSynced
+                ? store.getDrawingSummaries(true, false)
+                : store.getDrawingSummaries(false, true);
+    }
+
+    static boolean canDeleteLayer(boolean local, boolean onlineAdmin, boolean ownDrawing) {
+        return local || onlineAdmin || ownDrawing;
     }
 
     private boolean isReadOnlyPreview() {
@@ -853,6 +854,10 @@ public final class GraffitiDrawingScreen extends Screen {
         if (selected == null) {
             return;
         }
+        if (!canDeleteDrawing(selected)) {
+            setBanner(GraffitiText.tr("graffiti.drawing.layers.delete_own_only"), 2400L);
+            return;
+        }
         if (Objects.equals(pendingDeleteTarget, selected.previewTarget())) {
             return;
         }
@@ -873,6 +878,10 @@ public final class GraffitiDrawingScreen extends Screen {
             pendingDeleteTarget = null;
             setBanner(GraffitiText.tr("graffiti.drawing.banner.delete_send_failed"), 2200L);
         }
+    }
+
+    private boolean canDeleteDrawing(ZoneDrawingMatcher.ZoneDrawingInfo info) {
+        return info != null && canDeleteLayer(info.local(), controller.isOnlineAdmin(), isOwnDrawing(info));
     }
 
     private boolean isOwnDrawing(ZoneDrawingMatcher.ZoneDrawingInfo info) {
@@ -1016,20 +1025,27 @@ public final class GraffitiDrawingScreen extends Screen {
                 boolean hovered = row.contains(mx, my);
                 gui.fill(row.x() + 1, row.y() + 1, row.right() - 1, row.bottom(),
                         selected ? 0xFF2E323B : (hovered ? 0xFF1F2229 : ((v & 1) == 0 ? 0xFF131519 : 0xFF101215)));
-                gui.text(font, ellipsize(name, row.w() - 8), row.x() + 4, row.y() + 3, selected ? 0xFFFFFFFF : 0xFFD1D5DB, false);
+                gui.text(font, UiDraw.ellipsize(font, name, row.w() - 8), row.x() + 4, row.y() + 3, selected ? 0xFFFFFFFF : 0xFFD1D5DB, false);
             }
         }
         UiDraw.border(gui, list.x(), list.y(), list.right(), list.bottom(), 0xFF282B31);
 
         if (placingTemplate != null) {
-            renderActionButton(gui, templateApplyBtn, GraffitiText.tr("graffiti.drawing.templates.apply"), mx, my, true, 0xFF15803D, 0xFF22C55E);
-            renderActionButton(gui, templateCancelBtn, GraffitiText.tr("graffiti.drawing.templates.cancel"), mx, my, true, 0xFF38191D, 0xFF991B1B);
+            UiIcons.renderActionButton(gui, font, templateApplyBtn, UiIcons.ACTION_CONFIRM, null,
+                    Component.translatable("graffiti.drawing.tooltip.template_apply"), mx, my, true, 0xFF15803D, 0xFF22C55E);
+            UiIcons.renderActionButton(gui, font, templateCancelBtn, UiIcons.ACTION_EXIT, null,
+                    Component.translatable("graffiti.drawing.tooltip.template_cancel"), mx, my, true, 0xFF38191D, 0xFF991B1B);
             gui.text(font, GraffitiText.tr("graffiti.drawing.templates.hint1"), templateListRect.x(), templateHintY, 0xFF9CA3AF, false);
             gui.text(font, GraffitiText.tr("graffiti.drawing.templates.hint2"), templateListRect.x(), templateHintY + 10, 0xFF9CA3AF, false);
         } else {
             boolean hasSel = selectedTemplateName != null;
-            renderActionButton(gui, templatePlaceBtn, GraffitiText.tr("graffiti.drawing.templates.place"), mx, my, hasSel && !isReadOnlyPreview(), 0xFF1E2025, 0xFF22C55E);
-            renderActionButton(gui, templateDeleteBtn, GraffitiText.tr("graffiti.drawing.btn.delete"), mx, my, hasSel, 0xFF2B1518, 0xFFB91C1C);
+            boolean canPlace = hasSel && !isReadOnlyPreview();
+            UiIcons.renderActionButton(gui, font, templatePlaceBtn, UiIcons.TEMPLATE_PLACE, null,
+                    Component.translatable(canPlace ? "graffiti.drawing.tooltip.template_place" : "graffiti.drawing.tooltip.template_place_disabled"),
+                    mx, my, canPlace, 0xFF1E2025, 0xFF22C55E);
+            UiIcons.renderActionButton(gui, font, templateDeleteBtn, UiIcons.ACTION_DELETE, null,
+                    Component.translatable(hasSel ? "graffiti.drawing.tooltip.template_delete" : "graffiti.drawing.tooltip.template_delete_disabled"),
+                    mx, my, hasSel, 0xFF2B1518, 0xFFB91C1C);
             gui.text(font, GraffitiText.tr("graffiti.drawing.templates.hint_editor"), templateListRect.x(), templateHintY, 0xFF6B7280, false);
         }
     }
@@ -1335,12 +1351,18 @@ public final class GraffitiDrawingScreen extends Screen {
     }
 
     private void renderPanelsToggleButton(GuiGraphicsExtractor gui, int mx, int my) {
-        boolean hover = panelsToggleRect.contains(mx, my);
-        int bg = hover ? 0xEE23262C : 0xCC141518;
-        gui.fill(panelsToggleRect.x(), panelsToggleRect.y(), panelsToggleRect.right(), panelsToggleRect.bottom(), bg);
-        drawBorder(gui, panelsToggleRect.x(), panelsToggleRect.y(), panelsToggleRect.right(), panelsToggleRect.bottom(), 1, 0xFF3C4048);
-        String label = GraffitiText.tr(panelsVisible ? "graffiti.drawing.panel.hide" : "graffiti.drawing.panel.show");
-        gui.centeredText(font, label, panelsToggleRect.x() + panelsToggleRect.w() / 2, panelsToggleRect.y() + 4, 0xFFE4E6EA);
+        UiIcons.renderActionButton(
+                gui,
+                font,
+                panelsToggleRect,
+                panelsVisible ? UiIcons.PANEL_HIDE : UiIcons.PANEL_SHOW,
+                GraffitiText.tr(panelsVisible ? "graffiti.drawing.panel.hide" : "graffiti.drawing.panel.show"),
+                Component.translatable(panelsVisible ? "graffiti.drawing.panel.hide_tooltip" : "graffiti.drawing.panel.show_tooltip"),
+                mx,
+                my,
+                true,
+                0xCC141518,
+                0xFF3C4048);
     }
 
     private void renderUnifiedSidePanel(GuiGraphicsExtractor gui, int mx, int my) {
@@ -1365,11 +1387,14 @@ public final class GraffitiDrawingScreen extends Screen {
                     Optional.empty(), mx, my);
         }
 
-        renderTabButton(gui, tabBrushesRect, tabBrushesLabel(), activeTab == PanelTab.BRUSHES, mx, my);
+        renderTabButton(gui, tabBrushesRect, UiIcons.TAB_BRUSHES, null,
+                Component.translatable("graffiti.drawing.tab.brushes"), activeTab == PanelTab.BRUSHES, mx, my);
         if (controller.canManageLayers()) {
-            renderTabButton(gui, tabLayersRect, tabLayersLabel(), activeTab == PanelTab.LAYERS, mx, my);
+            renderTabButton(gui, tabLayersRect, UiIcons.TAB_LAYERS, String.valueOf(zoneDrawingsDesc.size()),
+                    Component.translatable("graffiti.drawing.tab.layers", zoneDrawingsDesc.size()), activeTab == PanelTab.LAYERS, mx, my);
         }
-        renderTabButton(gui, tabTemplatesRect, tabTemplatesLabel(), activeTab == PanelTab.TEMPLATES, mx, my);
+        renderTabButton(gui, tabTemplatesRect, UiIcons.TAB_TEMPLATES, null,
+                Component.translatable("graffiti.drawing.tab.templates"), activeTab == PanelTab.TEMPLATES, mx, my);
         gui.fill(sidePanelRect.x() + 7, tabBrushesRect.bottom() + 2, sidePanelRect.right() - 7, tabBrushesRect.bottom() + 3, 0xFF282B31);
 
         if (activeTab == PanelTab.LAYERS && controller.canManageLayers()) {
@@ -1380,34 +1405,40 @@ public final class GraffitiDrawingScreen extends Screen {
             renderBrushesTab(gui, mx, my);
         }
 
-        // Общие действия внизу панели.
+        // Разделитель и общие действия внизу панели.
+        gui.fill(sidePanelRect.x() + 7, confirmBtnRect.y() - 5, sidePanelRect.right() - 7, confirmBtnRect.y() - 4, 0xFF282B31);
         boolean canConfirm = !isReadOnlyPreview() && (surfaceCanvas.hasPaintedPixels() || editingTarget != null);
-        renderActionButton(gui, confirmBtnRect, GraffitiText.tr("graffiti.drawing.btn.confirm"), mx, my, canConfirm, 0xFF15803D, 0xFF22C55E);
-        renderActionButton(gui, reframeBtnRect, GraffitiText.tr("graffiti.drawing.btn.reframe"), mx, my, true, 0xFF1E2025, 0xFF454952);
-        renderActionButton(gui, cancelBtnRect, GraffitiText.tr("graffiti.drawing.btn.cancel"), mx, my, true, 0xFF38191D, 0xFF991B1B);
+        UiIcons.renderActionButton(gui, font, confirmBtnRect, UiIcons.ACTION_CONFIRM, GraffitiText.tr("graffiti.drawing.btn.confirm"),
+                Component.translatable("graffiti.drawing.tooltip.confirm"), mx, my, canConfirm, 0xFF15803D, 0xFF22C55E);
+        UiIcons.renderActionButton(gui, font, reframeBtnRect, UiIcons.ACTION_REFRAME, GraffitiText.tr("graffiti.drawing.btn.reframe"),
+                Component.translatable("graffiti.drawing.tooltip.reframe"), mx, my, true, 0xFF1E2025, 0xFF454952);
+        UiIcons.renderActionButton(gui, font, cancelBtnRect, UiIcons.ACTION_EXIT, GraffitiText.tr("graffiti.drawing.btn.cancel"),
+                Component.translatable("graffiti.drawing.tooltip.cancel"), mx, my, true, 0xFF38191D, 0xFF991B1B);
     }
 
-    private void renderTabButton(GuiGraphicsExtractor gui, Rect r, String label, boolean selected, int mx, int my) {
+    private void renderTabButton(
+            GuiGraphicsExtractor gui,
+            Rect r,
+            Identifier icon,
+            String badge,
+            Component tooltip,
+            boolean selected,
+            int mx,
+            int my) {
         boolean hovered = r.contains(mx, my);
         int bg = selected ? 0xFF2D3139 : (hovered ? 0xFF202329 : 0xFF15171B);
         int border = selected ? 0xFFE5E7EB : (hovered ? 0xFF6B707C : 0xFF2B2E35);
-        int textColor = selected ? 0xFFF9FAFB : 0xFFA1A6B3;
+        int fg = selected ? 0xFFF9FAFB : (hovered ? 0xFFE5E7EB : 0xFFA1A6B3);
         gui.fill(r.x(), r.y(), r.right(), r.bottom(), bg);
         drawBorder(gui, r.x(), r.y(), r.right(), r.bottom(), 1, border);
-        // Подпись никогда не выходит за кнопку: если не влезает — обрезается многоточием.
-        gui.centeredText(font, ellipsize(label, r.w() - 4), r.x() + r.w() / 2, r.y() + 4, textColor);
-    }
-
-    private String tabBrushesLabel() {
-        return GraffitiText.tr("graffiti.drawing.tab.brushes");
-    }
-
-    private String tabLayersLabel() {
-        return GraffitiText.tr("graffiti.drawing.tab.layers", zoneDrawingsDesc.size());
-    }
-
-    private String tabTemplatesLabel() {
-        return GraffitiText.tr("graffiti.drawing.tab.templates");
+        if (badge != null && !badge.isEmpty()) {
+            UiIcons.drawIconAndText(gui, font, icon, badge, r.x(), r.y(), r.w(), r.h(), fg, fg, false);
+        } else {
+            UiIcons.drawIconCentered(gui, icon, r.x(), r.y(), r.w(), r.h(), fg);
+        }
+        if (hovered) {
+            gui.setTooltipForNextFrame(font, List.of(tooltip), Optional.empty(), mx, my);
+        }
     }
 
     /**
@@ -1454,10 +1485,7 @@ public final class GraffitiDrawingScreen extends Screen {
             int border = selected ? 0xFFF3F4F6 : (hovered ? 0xFF6B707C : 0xFF2B2E35);
             gui.fill(r.x(), r.y(), r.right(), r.bottom(), bg);
             drawBorder(gui, r.x(), r.y(), r.right(), r.bottom(), 1, border);
-
-            int iconX = r.x() + (r.w() - 16) / 2;
-            int iconY = r.y() + (r.h() - 16) / 2;
-            gui.blit(RenderPipelines.GUI_TEXTURED, tool.iconTexture(), iconX, iconY, 0.0f, 0.0f, 16, 16, 16, 16);
+            UiIcons.drawIconCentered(gui, tool.iconTexture(), r.x(), r.y(), r.w(), r.h(), selected || hovered ? 0xFFFFFFFF : 0xFFD4D7DD);
         }
         if (hoveredTool != null) {
             gui.setTooltipForNextFrame(font, List.of(Component.translatable(hoveredTool.translationKey())), Optional.empty(), mx, my);
@@ -1468,11 +1496,14 @@ public final class GraffitiDrawingScreen extends Screen {
         gui.text(font, sizeLabel, sizeSliderRect.x(), sizeSliderRect.y() - 10, 0xFFD1D5DB, false);
         renderSlider(gui, sizeSliderRect, (brushRadiusGuiPx - 1.0f) / 31.0f, 0xFFD4D7DD);
 
-        // 3. История мазков (Отм. / Повт. / Сброс).
+        // 3. История мазков (иконки Отменить / Повторить / Сбросить).
         boolean unlocked = !isReadOnlyPreview();
-        renderActionButton(gui, undoBtnRect, GraffitiText.tr("graffiti.drawing.btn.undo"), mx, my, unlocked && surfaceCanvas.canUndo(), 0xFF1E2025, 0xFF454952);
-        renderActionButton(gui, redoBtnRect, GraffitiText.tr("graffiti.drawing.btn.redo"), mx, my, unlocked && surfaceCanvas.canRedo(), 0xFF1E2025, 0xFF454952);
-        renderActionButton(gui, clearBtnRect, GraffitiText.tr("graffiti.drawing.btn.clear"), mx, my, unlocked && surfaceCanvas.hasPaintedPixels(), 0xFF3B191E, 0xFFB91C1C);
+        UiIcons.renderActionButton(gui, font, undoBtnRect, UiIcons.ACTION_UNDO, null,
+                Component.translatable("graffiti.drawing.tooltip.undo"), mx, my, unlocked && surfaceCanvas.canUndo(), 0xFF1E2025, 0xFF454952);
+        UiIcons.renderActionButton(gui, font, redoBtnRect, UiIcons.ACTION_REDO, null,
+                Component.translatable("graffiti.drawing.tooltip.redo"), mx, my, unlocked && surfaceCanvas.canRedo(), 0xFF1E2025, 0xFF454952);
+        UiIcons.renderActionButton(gui, font, clearBtnRect, UiIcons.ACTION_DELETE, null,
+                Component.translatable("graffiti.drawing.tooltip.clear"), mx, my, unlocked && surfaceCanvas.hasPaintedPixels(), 0xFF3B191E, 0xFFB91C1C);
 
         gui.fill(sidePanelRect.x() + 7, dividerY, sidePanelRect.right() - 7, dividerY + 1, 0xFF282B31);
 
@@ -1481,11 +1512,12 @@ public final class GraffitiDrawingScreen extends Screen {
     }
 
     private void renderLayersTab(GuiGraphicsExtractor gui, int mx, int my) {
-        // 1. Кнопка «Новый слой».
+        // 1. Кнопка «Новый слой» / «Отменить правку».
         boolean newSelected = !isReadOnlyPreview();
         boolean newHover = newLayerBtnRect.contains(mx, my);
-        int newBg = newSelected ? 0xFF2B2F37 : (newHover ? 0xFF202329 : 0xFF17191E);
-        int newBorder = newSelected ? 0xFFF3F4F6 : (newHover ? 0xFF6B707C : 0xFF32353D);
+        int newBg = newSelected ? (editingTarget != null ? 0xFF38191D : 0xFF2B2F37) : (newHover ? 0xFF202329 : 0xFF17191E);
+        int newBorder = newSelected ? (editingTarget != null ? 0xFF991B1B : 0xFFF3F4F6) : (newHover ? 0xFF6B707C : 0xFF32353D);
+        int newFg = newSelected ? 0xFFF9FAFB : 0xFFD1D5DB;
         gui.fill(newLayerBtnRect.x(), newLayerBtnRect.y(), newLayerBtnRect.right(), newLayerBtnRect.bottom(), newBg);
         drawBorder(gui, newLayerBtnRect.x(), newLayerBtnRect.y(), newLayerBtnRect.right(), newLayerBtnRect.bottom(), 1, newBorder);
         String newLabel = GraffitiText.tr(editingTarget != null
@@ -1493,8 +1525,23 @@ public final class GraffitiDrawingScreen extends Screen {
                 : (surfaceCanvas.hasPaintedPixels()
                         ? "graffiti.drawing.btn.new_layer_dirty"
                         : "graffiti.drawing.btn.new_layer"));
-        gui.centeredText(font, newLabel, newLayerBtnRect.x() + newLayerBtnRect.w() / 2, newLayerBtnRect.y() + 5,
-                newSelected ? 0xFFF9FAFB : 0xFFD1D5DB);
+        UiIcons.drawIconAndText(
+                gui,
+                font,
+                editingTarget != null ? UiIcons.ACTION_EXIT : UiIcons.LAYER_NEW,
+                newLabel,
+                newLayerBtnRect.x(),
+                newLayerBtnRect.y(),
+                newLayerBtnRect.w(),
+                newLayerBtnRect.h(),
+                newFg,
+                newFg,
+                false);
+        if (newHover) {
+            gui.setTooltipForNextFrame(font, List.of(Component.translatable(
+                    editingTarget != null ? "graffiti.drawing.tooltip.cancel_edit" : "graffiti.drawing.tooltip.new_layer")),
+                    Optional.empty(), mx, my);
+        }
 
         gui.text(font, GraffitiText.tr("graffiti.drawing.layers.header"), layerListRect.x(), layerHeaderY, 0xFF9CA3AF, false);
 
@@ -1502,10 +1549,7 @@ public final class GraffitiDrawingScreen extends Screen {
         gui.fill(layerListRect.x(), layerListRect.y(), layerListRect.right(), layerListRect.bottom(), 0xFF0D0E11);
 
         if (zoneDrawingsDesc.isEmpty()) {
-            String emptyKey = (controller.isOnlineSynced() && !controller.isOnlineAdmin())
-                    ? "graffiti.drawing.layers.empty_own"
-                    : "graffiti.drawing.layers.empty";
-            gui.centeredText(font, GraffitiText.tr(emptyKey),
+            gui.centeredText(font, GraffitiText.tr("graffiti.drawing.layers.empty"),
                     layerListRect.x() + layerListRect.w() / 2,
                     layerListRect.y() + (layerListRect.h() - 8) / 2, 0xFF6B7280);
         } else {
@@ -1540,9 +1584,9 @@ public final class GraffitiDrawingScreen extends Screen {
                 String seqTag = "#" + info.seq();
                 int seqW = font.width(seqTag);
                 int maxAuthorW = rowRect.w() - 12 - prefixW - seqW - 6;
-                String authorText = ellipsize(displayAuthor(info.authorName()), Math.max(20, maxAuthorW));
-                gui.text(font, authorText, rowRect.x() + 7 + prefixW, rowRect.y() + 5,
-                        selected ? 0xFFFFFFFF : 0xFFD1D5DB, false);
+                String authorText = UiDraw.ellipsize(font, displayAuthor(info.authorName()), Math.max(20, maxAuthorW));
+                int authorColor = selected ? 0xFFFFFFFF : (isOwnDrawing(info) ? 0xFFE5E7EB : 0xFF9CA3AF);
+                gui.text(font, authorText, rowRect.x() + 7 + prefixW, rowRect.y() + 5, authorColor, false);
                 gui.text(font, seqTag, rowRect.right() - seqW - 3, rowRect.y() + 5, 0xFF6B7280, false);
             }
 
@@ -1581,15 +1625,17 @@ public final class GraffitiDrawingScreen extends Screen {
                     layerInfoRect.x() + layerInfoRect.w() / 2, layerInfoRect.y() + 4, 0xFF6B7280);
             gui.centeredText(font, GraffitiText.tr("graffiti.drawing.layers.select_hint_bottom"),
                     layerInfoRect.x() + layerInfoRect.w() / 2, layerInfoRect.y() + 13, 0xFF6B7280);
-            renderActionButton(gui, editLayerBtnRect, GraffitiText.tr("graffiti.drawing.btn.edit"),
-                    mx, my, false, 0xFF1E2025, 0xFF454952);
-            renderActionButton(gui, deleteLayerBtnRect, GraffitiText.tr("graffiti.drawing.btn.delete"),
-                    mx, my, false, 0xFF2B1518, 0xFF4B252A);
+            UiIcons.renderActionButton(gui, font, editLayerBtnRect, UiIcons.LAYER_EDIT, null,
+                    Component.translatable("graffiti.drawing.tooltip.edit_disabled"), mx, my, false, 0xFF1E2025, 0xFF454952);
+            UiIcons.renderActionButton(gui, font, deleteLayerBtnRect, UiIcons.ACTION_DELETE, null,
+                    Component.translatable("graffiti.drawing.tooltip.delete_disabled"), mx, my, false, 0xFF2B1518, 0xFF4B252A);
         } else {
-            String authorLine = ellipsize(
+            String authorLine = UiDraw.ellipsize(
+                    font,
                     GraffitiText.tr("graffiti.drawing.layers.info.author", displayAuthor(selected.authorName())),
                     layerInfoRect.w() - 8);
-            String metaLine = ellipsize(
+            String metaLine = UiDraw.ellipsize(
+                    font,
                     GraffitiText.tr("graffiti.drawing.layers.info.meta",
                             selected.orderIndex(), selected.totalCount(), selected.seq(), selected.surfaceCount()),
                     layerInfoRect.w() - 8);
@@ -1598,20 +1644,17 @@ public final class GraffitiDrawingScreen extends Screen {
 
             boolean deleting = Objects.equals(pendingDeleteTarget, selected.previewTarget());
             boolean ownDrawing = isOwnDrawing(selected);
-            renderActionButton(gui, editLayerBtnRect, GraffitiText.tr("graffiti.drawing.btn.edit"),
+            boolean canDelete = canDeleteDrawing(selected);
+            UiIcons.renderActionButton(
+                    gui, font, editLayerBtnRect, UiIcons.LAYER_EDIT, null,
+                    Component.translatable(!ownDrawing ? "graffiti.drawing.layers.edit_own_only" : "graffiti.drawing.tooltip.edit"),
                     mx, my, ownDrawing && !deleting, 0xFF1E2025, 0xFF60A5FA);
-            if (!ownDrawing && editLayerBtnRect.contains(mx, my)) {
-                gui.setTooltipForNextFrame(font, List.of(Component.translatable("graffiti.drawing.layers.edit_own_only")),
-                        Optional.empty(), mx, my);
-            }
-            renderActionButton(
-                    gui,
-                    deleteLayerBtnRect,
-                    GraffitiText.tr(deleting ? "graffiti.drawing.btn.deleting" : "graffiti.drawing.btn.delete"),
-                    mx, my,
-                    !deleting,
-                    0xFF691920,
-                    0xFFDC2626);
+            UiIcons.renderActionButton(
+                    gui, font, deleteLayerBtnRect, UiIcons.ACTION_DELETE, null,
+                    Component.translatable(deleting
+                            ? "graffiti.drawing.btn.deleting"
+                            : (!canDelete ? "graffiti.drawing.layers.delete_own_only" : "graffiti.drawing.tooltip.delete_layer")),
+                    mx, my, canDelete && !deleting, 0xFF691920, 0xFFDC2626);
         }
     }
 
@@ -1967,7 +2010,7 @@ public final class GraffitiDrawingScreen extends Screen {
         }
 
         boolean showTabs = true;
-        int panelH = showTabs ? 270 : 262;
+        int panelH = 292;
         int defaultPanelTop = height >= panelH + 28 ? Math.max(24, (height - panelH) / 2) : Math.max(2, (height - panelH) / 2);
 
         int maxPanelX = Math.max(2, width - SIDE_PANEL_W - 2);
@@ -1996,11 +2039,14 @@ public final class GraffitiDrawingScreen extends Screen {
         sidePanelRect = new Rect(px, panelTop, SIDE_PANEL_W, panelH);
         dragHandleRect = new Rect(px + 1, panelTop + 1, SIDE_PANEL_W - 2, 10);
 
-        int toggleW = 86;
-        int toggleH = 15;
+        String hideToggleText = GraffitiText.tr("graffiti.drawing.panel.hide");
+        String showToggleText = GraffitiText.tr("graffiti.drawing.panel.show");
+        int rawToggleW = Math.max(96, UiIcons.ICON_SIZE + 3 + Math.max(font.width(hideToggleText), font.width(showToggleText)) + 12);
+        int toggleW = Math.min(Math.max(24, width - 12), rawToggleW);
+        int toggleH = 20;
         int toggleX = Math.max(6, Math.min(width - toggleW - 6, px));
         int toggleY = 6;
-        if (panelTop < 24) {
+        if (panelTop < toggleH + 10) {
             if (panelTop + panelH + toggleH + 6 <= height) {
                 toggleY = panelTop + panelH + 4;
             } else if (px >= toggleW + 14) {
@@ -2017,25 +2063,21 @@ public final class GraffitiDrawingScreen extends Screen {
         int contentTopY;
         if (showTabs) {
             boolean layers = controller.canManageLayers();
-            String[] labels = layers
-                    ? new String[]{tabBrushesLabel(), tabLayersLabel(), tabTemplatesLabel()}
-                    : new String[]{tabBrushesLabel(), tabTemplatesLabel()};
-            int[] natural = new int[labels.length];
-            for (int i = 0; i < labels.length; i++) {
-                natural[i] = font.width(labels[i]) + 8;
-            }
+            int[] natural = layers
+                    ? new int[]{24, 24 + font.width(String.valueOf(zoneDrawingsDesc.size())) + 3, 24}
+                    : new int[]{24, 24};
             int gap = 3;
-            int[] w = fitTabWidths(natural, innerW - gap * (labels.length - 1));
-            Rect[] rects = new Rect[labels.length];
+            int[] w = fitTabWidths(natural, innerW - gap * (natural.length - 1));
+            Rect[] rects = new Rect[natural.length];
             int x = innerX;
-            for (int i = 0; i < labels.length; i++) {
-                rects[i] = new Rect(x, panelTop + 13, w[i], 15);
+            for (int i = 0; i < natural.length; i++) {
+                rects[i] = new Rect(x, panelTop + 13, w[i], 18);
                 x += w[i] + gap;
             }
             tabBrushesRect = rects[0];
             tabLayersRect = layers ? rects[1] : Rect.EMPTY;
-            tabTemplatesRect = rects[labels.length - 1];
-            contentTopY = panelTop + 32;
+            tabTemplatesRect = rects[natural.length - 1];
+            contentTopY = panelTop + 36;
         } else {
             tabBrushesRect = new Rect(0, 0, 0, 0);
             tabLayersRect = new Rect(0, 0, 0, 0);
@@ -2044,7 +2086,7 @@ public final class GraffitiDrawingScreen extends Screen {
 
         // Инструменты: иконки в ряд по ширине палитры.
         int toolSize = 21;
-        int toolH = showTabs ? 21 : 22;
+        int toolH = 21;
         int toolGap = 3;
         int toolsTotalW = toolRects.length * toolSize + (toolRects.length - 1) * toolGap;
         int toolsStartX = px + (SIDE_PANEL_W - toolsTotalW) / 2;
@@ -2052,54 +2094,54 @@ public final class GraffitiDrawingScreen extends Screen {
         for (int i = 0; i < toolRects.length; i++) {
             toolRects[i] = new Rect(toolsStartX + i * (toolSize + toolGap), curY, toolSize, toolH);
         }
-        curY += toolH + (showTabs ? 12 : 14);
+        curY += toolH + 12;
 
         sizeSliderRect = new Rect(innerX, curY, innerW, 8);
         curY += 12;
 
-        // Отм. / Повт. / Сброс.
+        // Отменить / Повторить / Сбросить.
         int histGap = 3;
         int histW = (innerW - histGap * 2) / 3;
-        undoBtnRect = new Rect(innerX, curY, histW, 15);
-        redoBtnRect = new Rect(innerX + histW + histGap, curY, histW, 15);
-        clearBtnRect = new Rect(innerX + (histW + histGap) * 2, curY, innerW - (histW + histGap) * 2, 15);
-        curY += showTabs ? 18 : 19;
+        undoBtnRect = new Rect(innerX, curY, histW, 20);
+        redoBtnRect = new Rect(innerX + histW + histGap, curY, histW, 20);
+        clearBtnRect = new Rect(innerX + (histW + histGap) * 2, curY, innerW - (histW + histGap) * 2, 20);
+        curY += 24;
 
         dividerY = curY;
-        curY += showTabs ? 4 : 5;
+        curY += 4;
 
         palette.layout(innerX, innerW, px + SIDE_PANEL_W / 2, curY);
 
         // Компоновка вкладки «Слои».
         int layerY = contentTopY;
-        newLayerBtnRect = new Rect(innerX, layerY, innerW, 17);
-        layerY += 20;
+        newLayerBtnRect = new Rect(innerX, layerY, innerW, 20);
+        layerY += 24;
         layerHeaderY = layerY;
-        layerY += 11;
+        layerY += 10;
         layerListRect = new Rect(innerX, layerY, innerW, LAYER_ROW_H * VISIBLE_LAYER_ROWS);
-        layerY += layerListRect.h() + 3;
+        layerY += layerListRect.h() + 4;
         layerInfoRect = new Rect(innerX, layerY, innerW, 24);
         int layerBtnW = (innerW - 3) / 2;
-        editLayerBtnRect = new Rect(innerX, layerY + 26, layerBtnW, 17);
-        deleteLayerBtnRect = new Rect(innerX + layerBtnW + 3, layerY + 26, innerW - layerBtnW - 3, 17);
+        editLayerBtnRect = new Rect(innerX, layerY + 27, layerBtnW, 20);
+        deleteLayerBtnRect = new Rect(innerX + layerBtnW + 3, layerY + 27, innerW - layerBtnW - 3, 20);
 
         // Компоновка вкладки «Шаблоны».
         int tplY = contentTopY;
         templateListRect = new Rect(innerX, tplY, innerW, TEMPLATE_ROW_H * VISIBLE_TEMPLATE_ROWS);
         tplY += templateListRect.h() + 4;
         int halfW = (innerW - 3) / 2;
-        templatePlaceBtn = new Rect(innerX, tplY, halfW, 15);
-        templateDeleteBtn = new Rect(innerX + halfW + 3, tplY, innerW - halfW - 3, 15);
-        templateApplyBtn = new Rect(innerX, tplY, halfW, 15);
-        templateCancelBtn = new Rect(innerX + halfW + 3, tplY, innerW - halfW - 3, 15);
-        templateHintY = tplY + 19;
+        templatePlaceBtn = new Rect(innerX, tplY, halfW, 20);
+        templateDeleteBtn = new Rect(innerX + halfW + 3, tplY, innerW - halfW - 3, 20);
+        templateApplyBtn = new Rect(innerX, tplY, halfW, 20);
+        templateCancelBtn = new Rect(innerX + halfW + 3, tplY, innerW - halfW - 3, 20);
+        templateHintY = tplY + 25;
 
         // Общие кнопки внизу панели.
-        int bottomAreaTop = panelTop + panelH - 38;
-        confirmBtnRect = new Rect(innerX, bottomAreaTop, innerW, 15);
+        int bottomAreaTop = panelTop + panelH - 48;
+        confirmBtnRect = new Rect(innerX, bottomAreaTop, innerW, 20);
         int actW = (innerW - 4) / 2;
-        reframeBtnRect = new Rect(innerX, bottomAreaTop + 18, actW, 15);
-        cancelBtnRect = new Rect(innerX + actW + 4, bottomAreaTop + 18, innerW - actW - 4, 15);
+        reframeBtnRect = new Rect(innerX, bottomAreaTop + 23, actW, 20);
+        cancelBtnRect = new Rect(innerX + actW + 4, bottomAreaTop + 23, innerW - actW - 4, 20);
 
         layoutInitialized = true;
         lastLayoutWidth = width;
@@ -2116,43 +2158,11 @@ public final class GraffitiDrawingScreen extends Screen {
         lastLayoutViewWindow = viewWindow;
     }
 
-    private String ellipsize(String text, int maxWidth) {
-        if (text == null || text.isEmpty() || font.width(text) <= maxWidth) {
-            return text == null ? "" : text;
-        }
-        String ellipsis = "…";
-        int ellipsisW = font.width(ellipsis);
-        int avail = Math.max(0, maxWidth - ellipsisW);
-        int end = text.length();
-        while (end > 0 && font.width(text.substring(0, end)) > avail) {
-            end--;
-        }
-        return text.substring(0, end) + ellipsis;
-    }
-
     private void renderSlider(GuiGraphicsExtractor gui, Rect r, float fraction, int fillColor) {
         gui.fill(r.x(), r.y(), r.right(), r.bottom(), 0xFF0B0C0E);
         int clampedW = Math.max(2, Math.round(Math.max(0.0f, Math.min(1.0f, fraction)) * r.w()));
         gui.fill(r.x(), r.y(), r.x() + clampedW, r.bottom(), fillColor);
         drawBorder(gui, r.x(), r.y(), r.right(), r.bottom(), 1, 0xFF34373E);
-    }
-
-    private void renderActionButton(
-            GuiGraphicsExtractor gui,
-            Rect r,
-            String text,
-            int mx,
-            int my,
-            boolean enabled,
-            int baseBg,
-            int accentBorder) {
-        boolean hovered = enabled && r.contains(mx, my);
-        int bg = !enabled ? 0xFF15171B : (hovered ? lightenRgb(baseBg, 18) : baseBg);
-        int border = !enabled ? 0xFF23262C : (hovered ? 0xFFE5E7EB : accentBorder);
-        int textColor = enabled ? 0xFFF3F4F6 : 0xFF6B7280;
-        gui.fill(r.x(), r.y(), r.right(), r.bottom(), bg);
-        drawBorder(gui, r.x(), r.y(), r.right(), r.bottom(), 1, border);
-        gui.centeredText(font, text, r.x() + r.w() / 2, r.y() + (r.h() - 8) / 2, textColor);
     }
 
     private int currentActiveArgb() {
@@ -2256,14 +2266,6 @@ public final class GraffitiDrawingScreen extends Screen {
             systemCursorHidden = shouldHide;
         } catch (Throwable ignored) {
         }
-    }
-
-    private static int lightenRgb(int argb, int delta) {
-        int a = (argb >>> 24) & 0xFF;
-        int r = Math.min(255, ((argb >> 16) & 0xFF) + delta);
-        int g = Math.min(255, ((argb >> 8) & 0xFF) + delta);
-        int b = Math.min(255, (argb & 0xFF) + delta);
-        return (a << 24) | (r << 16) | (g << 8) | b;
     }
 
     private static void drawBorder(GuiGraphicsExtractor gui, int x1, int y1, int x2, int y2, int t, int color) {

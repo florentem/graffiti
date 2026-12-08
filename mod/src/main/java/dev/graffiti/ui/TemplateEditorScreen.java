@@ -14,7 +14,6 @@ import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
-import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
@@ -36,7 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class TemplateEditorScreen extends Screen {
     public static final int CANVAS_SIZE = 320;
     private static final int BLOCK_PX = 16;
-    private static final int PANEL_W = 132;
+    private static final int PANEL_W = 152;
     private static final double MAX_SCALE = 40.0;
     private static final double ZOOM_STEP = 1.25;
     private static final AtomicInteger TEX_SEQ = new AtomicInteger();
@@ -80,6 +79,8 @@ public final class TemplateEditorScreen extends Screen {
 
     private Rect panel = Rect.EMPTY;
     private Rect area = Rect.EMPTY;
+    private int dividerY;
+    private int bottomDividerY;
     private final Rect[] toolRects = new Rect[BrushTool.values().length];
     private Rect sizeSlider = Rect.EMPTY;
     private Rect undoBtn = Rect.EMPTY;
@@ -131,8 +132,10 @@ public final class TemplateEditorScreen extends Screen {
         if (canvas.consumeDirtyFlag()) {
             uploadCanvas();
         }
+        int uiMx = (dialog == null && nameBox == null) ? mx : -1;
+        int uiMy = (dialog == null && nameBox == null) ? my : -1;
         renderCanvas(gui, mx, my);
-        renderPanel(gui, mx, my);
+        renderPanel(gui, uiMx, uiMy);
         renderBanner(gui);
         if (nameBox != null) {
             renderNamePromptBackdrop(gui);
@@ -707,8 +710,7 @@ public final class TemplateEditorScreen extends Screen {
             }
             gui.fill(r.x(), r.y(), r.right(), r.bottom(), selected ? 0xFF33363E : (hover ? 0xFF24272D : 0xFF191B1F));
             UiDraw.border(gui, r.x(), r.y(), r.right(), r.bottom(), selected ? 0xFFF3F4F6 : (hover ? 0xFF6B707C : 0xFF2B2E35));
-            gui.blit(RenderPipelines.GUI_TEXTURED, tools[i].iconTexture(), r.x() + (r.w() - 16) / 2, r.y() + (r.h() - 16) / 2,
-                    0.0f, 0.0f, 16, 16, 16, 16);
+            UiIcons.drawIconCentered(gui, tools[i].iconTexture(), r.x(), r.y(), r.w(), r.h(), selected || hover ? 0xFFFFFFFF : 0xFFD4D7DD);
         }
         if (hovered != null) {
             gui.setTooltipForNextFrame(font, List.of(Component.translatable(hovered.translationKey())), Optional.empty(), mx, my);
@@ -720,24 +722,24 @@ public final class TemplateEditorScreen extends Screen {
         gui.fill(sizeSlider.x(), sizeSlider.y(), sizeSlider.x() + fillW, sizeSlider.bottom(), 0xFFD4D7DD);
         UiDraw.border(gui, sizeSlider.x(), sizeSlider.y(), sizeSlider.right(), sizeSlider.bottom(), 0xFF34373E);
 
-        button(gui, undoBtn, GraffitiText.tr("graffiti.drawing.btn.undo"), mx, my, canvas.canUndo(), 0xFF1E2025, 0xFF454952);
-        button(gui, redoBtn, GraffitiText.tr("graffiti.drawing.btn.redo"), mx, my, canvas.canRedo(), 0xFF1E2025, 0xFF454952);
-        button(gui, clearBtn, GraffitiText.tr("graffiti.drawing.btn.clear"), mx, my, canvas.hasPaintedPixels(), 0xFF3B191E, 0xFFB91C1C);
+        UiIcons.renderActionButton(gui, font, undoBtn, UiIcons.ACTION_UNDO, null,
+                Component.translatable("graffiti.drawing.tooltip.undo"), mx, my, canvas.canUndo(), 0xFF1E2025, 0xFF454952);
+        UiIcons.renderActionButton(gui, font, redoBtn, UiIcons.ACTION_REDO, null,
+                Component.translatable("graffiti.drawing.tooltip.redo"), mx, my, canvas.canRedo(), 0xFF1E2025, 0xFF454952);
+        UiIcons.renderActionButton(gui, font, clearBtn, UiIcons.ACTION_DELETE, null,
+                Component.translatable("graffiti.drawing.tooltip.clear"), mx, my, canvas.hasPaintedPixels(), 0xFF3B191E, 0xFFB91C1C);
 
+        gui.fill(panel.x() + 7, dividerY, panel.right() - 7, dividerY + 1, 0xFF282B31);
         palette.render(gui, font, mx, my);
+        gui.fill(panel.x() + 7, bottomDividerY, panel.right() - 7, bottomDividerY + 1, 0xFF282B31);
 
-        button(gui, saveBtn, GraffitiText.tr("graffiti.template.btn.save"), mx, my, canvas.hasPaintedPixels(), 0xFF15803D, 0xFF22C55E);
-        button(gui, exitBtn, GraffitiText.tr("graffiti.template.btn.exit"), mx, my, true, 0xFF38191D, 0xFF991B1B);
+        UiIcons.renderActionButton(gui, font, saveBtn, UiIcons.ACTION_CONFIRM, GraffitiText.tr("graffiti.template.btn.save"),
+                Component.translatable("graffiti.template.tooltip.save"), mx, my, canvas.hasPaintedPixels(), 0xFF15803D, 0xFF22C55E);
+        UiIcons.renderActionButton(gui, font, exitBtn, UiIcons.ACTION_EXIT, GraffitiText.tr("graffiti.template.btn.exit"),
+                Component.translatable("graffiti.template.tooltip.exit"), mx, my, true, 0xFF38191D, 0xFF991B1B);
 
         String hint = GraffitiText.tr("graffiti.template.hint");
         gui.text(font, hint, Math.max(area.x() + 4, area.right() - font.width(hint) - 4), area.bottom() - 11, 0xFF6B7280, false);
-    }
-
-    private void button(GuiGraphicsExtractor gui, Rect r, String text, int mx, int my, boolean enabled, int bg, int accent) {
-        boolean hover = enabled && r.contains(mx, my);
-        gui.fill(r.x(), r.y(), r.right(), r.bottom(), !enabled ? 0xFF15171B : (hover ? (bg | 0x00121212) : bg));
-        UiDraw.border(gui, r.x(), r.y(), r.right(), r.bottom(), !enabled ? 0xFF23262C : (hover ? 0xFFE5E7EB : accent));
-        gui.centeredText(font, text, r.x() + r.w() / 2, r.y() + (r.h() - 8) / 2, enabled ? 0xFFF3F4F6 : 0xFF6B7280);
     }
 
     private void renderNamePromptBackdrop(GuiGraphicsExtractor gui) {
@@ -762,7 +764,7 @@ public final class TemplateEditorScreen extends Screen {
     }
 
     private void layout() {
-        int panelH = 262;
+        int panelH = 278;
         int px = 6;
         int py = Math.max(4, (height - panelH) / 2);
         panel = new Rect(px, py, PANEL_W, panelH);
@@ -783,14 +785,17 @@ public final class TemplateEditorScreen extends Screen {
         sizeSlider = new Rect(innerX, y, innerW, 8);
         y += 12;
         int histW = (innerW - 6) / 3;
-        undoBtn = new Rect(innerX, y, histW, 15);
-        redoBtn = new Rect(innerX + histW + 3, y, histW, 15);
-        clearBtn = new Rect(innerX + (histW + 3) * 2, y, innerW - (histW + 3) * 2, 15);
-        y += 20;
+        undoBtn = new Rect(innerX, y, histW, 20);
+        redoBtn = new Rect(innerX + histW + 3, y, histW, 20);
+        clearBtn = new Rect(innerX + (histW + 3) * 2, y, innerW - (histW + 3) * 2, 20);
+        y += 24;
+        dividerY = y;
+        y += 4;
         y = palette.layout(innerX, innerW, px + PANEL_W / 2, y);
-        y += 6;
-        saveBtn = new Rect(innerX, y, innerW, 15);
-        exitBtn = new Rect(innerX, y + 18, innerW, 15);
+        bottomDividerY = y + 4;
+        y += 8;
+        saveBtn = new Rect(innerX, y, innerW, 20);
+        exitBtn = new Rect(innerX, y + 23, innerW, 20);
     }
 
     private void setBanner(String text, long ms) {
