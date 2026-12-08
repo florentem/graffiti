@@ -138,6 +138,12 @@ Environment overrides: `GRAFFITI_RCON_ENABLED=true`, `GRAFFITI_RCON_LISTEN_ADDR=
 - **Client mod (`mod/`):** Minecraft `26.3`, Java `25`, Fabric Loader `>=0.20.1`, Fabric API `0.166.2+26.3`, Fabric Loom `1.19.7`, MIT.
 - **Server (`server/`):** Go `1.26`, SQLite WAL (`modernc.org/sqlite`), WebSocket (`github.com/coder/websocket`), built-in `X25519` / `Ed25519` / `AES-256-GCM` E2E.
 
+### Mod Features (In-Game)
+- **Perspective 3D Drawing (`G`):** freezes the camera cleanly around any selected wall or `BlockEntity` zone, optically zooms in, and lets players paint persistent pixel layers directly onto block faces (plus Ctrl+wheel zoom and MMB pan).
+- **Tools & Palette:** round/square spray brushes (`1`–`2`), eraser (`3`), color picker/eyedropper (`4`/`I`, RMB, or `Alt+click` sampling painted or world textures), flood fill (`5`/`B`), straight lines (`Shift`), adjustable brush size (`[`/`]` or wheel), undo/redo (`Ctrl+Z/Y`), 63 base map-art colors × 3 tones (`189` colors) + 9 saved favorite slots.
+- **Perspective PNG Templates (`G -> T`):** built-in 2D pixel editor for reusable templates saved locally (`.minecraft/config/graffiti/templates/`), projected onto walls via interactive 4-corner perspective placement.
+- **Layer Inspection, Authorship & Editing (*Layers* tab):** every player can inspect any player's nearby drawings in isolated read-only mode to see authorship and details; owners can edit their own art (`Edit`), delete/restore recently deleted drawings (`/graffiti restore`), and moderators can clean up any layer.
+
 ### Client Commands & Security
 - **Invite code binding** (saved per normalized MC server address in `.minecraft/config/graffiti-client.json` — no hardcoded default code):
   - `/graffiti code <CODE-FINGERPRINT>` — bind an invite code (6-char room code + 80-bit key fingerprint) to the current multiplayer server & connect
