@@ -1095,3 +1095,109 @@ func TestAdminDeleteQuotaAntiBypassAndStorageHardening(t *testing.T) {
 		t.Fatalf("expected ErrLimitBackends for untrusted caller exceeding MaxBackendsPerServer, got %v", err)
 	}
 }
+
+func TestExternalBoundDriftRefreshCounterpartAndMerge(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "ext_drift.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Seed 150 spawn chunks on backend-1 via xaero:-696316760.
+	origFPs := make([]ChunkFingerprint, 0, 150)
+	for i := int32(0); i < 150; i++ {
+		origFPs = append(origFPs, ChunkFingerprint{ChunkX: i, ChunkZ: 0, Hash: int64(1000 + i)})
+	}
+	b1, err := st.ResolveWorldContext(ctx, WorldContextRequest{
+		ServerName: "pepeland", DimensionID: "minecraft:overworld", BiomeZoomSeed: 4141009,
+		ExternalWorldID: "xaero:-696316760", ViaLogin: true, Fingerprints: origFPs,
+		MatchThreshold: 10, MismatchThreshold: 100, TrustedWriter: true,
+	})
+	if err != nil {
+		t.Fatalf("b1 resolve: %v", err)
+	}
+
+	// Simulate counterpart worldinfo:-696316760 connecting BEFORE chunks are scanned (0 FPs) — must alias to b1!
+	aliasCtx, err := st.ResolveWorldContext(ctx, WorldContextRequest{
+		ServerName: "pepeland", DimensionID: "minecraft:overworld", BiomeZoomSeed: 4141009,
+		ExternalWorldID: "worldinfo:-696316760", ViaLogin: true, Fingerprints: nil,
+		MatchThreshold: 10, MismatchThreshold: 100, TrustedWriter: false,
+	})
+	if err != nil {
+		t.Fatalf("alias resolve: %v", err)
+	}
+	if aliasCtx.BackendID != b1.BackendID || aliasCtx.ResolutionMethod != "external_id_counterpart_alias" {
+		t.Fatalf("expected counterpart alias to backend %d, got %+v", b1.BackendID, aliasCtx)
+	}
+
+	// Also create a separate backend-2 on the same seed (e.g. a legacy split) containing some stale overlapping chunks
+	// plus its own distinct region, so AllowRebind=true would see a decoy candidate, whereas AllowRebind=false keeps b1.
+	decoyFPs := make([]ChunkFingerprint, 0, 25)
+	for i := int32(500); i < 525; i++ {
+		decoyFPs = append(decoyFPs, ChunkFingerprint{ChunkX: i, ChunkZ: 500, Hash: int64(800000 + i)})
+	}
+	decoy, err := st.ResolveWorldContext(ctx, WorldContextRequest{
+		ServerName: "pepeland", DimensionID: "minecraft:overworld", BiomeZoomSeed: 4141009,
+		ExternalWorldID: "xaero:9999999", ViaLogin: true, Fingerprints: decoyFPs,
+		MatchThreshold: 10, MismatchThreshold: 100, TrustedWriter: true,
+	})
+	if err != nil {
+		t.Fatalf("decoy resolve: %v", err)
+	}
+	if decoy.BackendID == b1.BackendID {
+		t.Fatalf("expected distinct decoy backend, got same %d", decoy.BackendID)
+	}
+	if _, _, _, err := st.RecordFingerprintsWithOptions(
+		ctx, decoy.ServerID, decoy.BackendID, decoy.DimensionID, 4141009, origFPs[:25],
+		0, 0, 10, 100, "admin-uuid", true, 2,
+		RecordFingerprintsOptions{AllowRebind: false, RefreshCanonical: false},
+	); err != nil {
+		t.Fatalf("seed decoy overlap: %v", err)
+	}
+
+	rebuiltFPs := make([]ChunkFingerprint, 0, 150)
+	for i := int32(0); i < 150; i++ {
+		h := int64(1000 + i)
+		if i >= 25 {
+			h = int64(900000 + i)
+		}
+		rebuiltFPs = append(rebuiltFPs, ChunkFingerprint{ChunkX: i, ChunkZ: 0, Hash: h})
+	}
+	res, _, _, err := st.RecordFingerprintsWithOptions(
+		ctx, b1.ServerID, b1.BackendID, b1.DimensionID, 4141009, rebuiltFPs,
+		0, 0, 10, 100, "admin-uuid", true, 2,
+		RecordFingerprintsOptions{AllowRebind: false, RefreshCanonical: true},
+	)
+	if err != nil {
+		t.Fatalf("RecordFingerprintsWithOptions: %v", err)
+	}
+	if res.Rebound || res.BackendID != b1.BackendID {
+		t.Fatalf("externalBound world must not rebind to %+v", res)
+	}
+	var updatedHash int64
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT fingerprint FROM backend_fingerprints WHERE backend_id = ? AND chunk_x = 149 AND chunk_z = 0`,
+		b1.BackendID,
+	).Scan(&updatedHash); err != nil || updatedHash != 900149 {
+		t.Fatalf("expected refreshed canonical hash 900149, got %d (err=%v)", updatedHash, err)
+	}
+
+	// Merging decoy (with artificially newer updated_at on chunk 0) into b1 must keep the newer timestamp hash.
+	if _, err := st.db.ExecContext(ctx,
+		`UPDATE backend_fingerprints SET fingerprint = 777777, updated_at = updated_at + 60000 WHERE backend_id = ? AND chunk_x = 0 AND chunk_z = 0`,
+		decoy.BackendID,
+	); err != nil {
+		t.Fatalf("bump decoy timestamp: %v", err)
+	}
+	if _, err := st.MergeBackends(ctx, decoy.BackendID, b1.BackendID); err != nil {
+		t.Fatalf("MergeBackends: %v", err)
+	}
+	var mergedHash int64
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT fingerprint FROM backend_fingerprints WHERE backend_id = ? AND chunk_x = 0 AND chunk_z = 0`,
+		b1.BackendID,
+	).Scan(&mergedHash); err != nil || mergedHash != 777777 {
+		t.Fatalf("expected MergeBackends to prefer newer fingerprint 777777, got %d (err=%v)", mergedHash, err)
+	}
+}

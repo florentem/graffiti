@@ -39,6 +39,7 @@ type worldCtxState struct {
 	backendName    string
 	dimensionID    string
 	biomeZoomSeed  int64
+	externalBound  bool
 	seenMatch      int
 	seenMismatch   int
 }
@@ -711,6 +712,7 @@ func (c *Client) handleWorldContext(ctx context.Context, frame protocol.Frame) {
 
 	c.mu.Lock()
 	prev := c.world
+	externalBound := msg.ExternalWorldID != "" && res.ResolutionMethod != "external_id_cap_fallback"
 	c.world = worldCtxState{
 		active:         true,
 		serverID:       res.ServerID,
@@ -720,6 +722,7 @@ func (c *Client) handleWorldContext(ctx context.Context, frame protocol.Frame) {
 		backendName:    res.BackendName,
 		dimensionID:    res.DimensionID,
 		biomeZoomSeed:  msg.BiomeZoomSeed,
+		externalBound:  externalBound,
 	}
 	// Повторный WorldContext того же мира (клиент уточнил ID мира и т.п.) подписку не сбрасывает:
 	// клиент на такой ContextAck не переподписывается, и без подписки рассылки до него бы не доходили.
@@ -767,7 +770,7 @@ func (c *Client) handleChunkFingerprints(ctx context.Context, frame protocol.Fra
 		return
 	}
 
-	res, newMatch, newMismatch, err := c.hub.store.RecordFingerprints(
+	res, newMatch, newMismatch, err := c.hub.store.RecordFingerprintsWithOptions(
 		ctx,
 		w.serverID,
 		w.backendID,
@@ -781,6 +784,10 @@ func (c *Client) handleChunkFingerprints(ctx context.Context, frame protocol.Fra
 		uuidStr,
 		isAdmin,
 		c.hub.cfg.FingerprintConsensusPlayers,
+		storage.RecordFingerprintsOptions{
+			AllowRebind:      !w.externalBound,
+			RefreshCanonical: isAdmin && w.externalBound,
+		},
 	)
 	if err != nil {
 		c.hub.log.Warn("failed to record chunk fingerprints", "err", err)

@@ -124,7 +124,8 @@ func (s *Store) ResolveWorldContext(ctx context.Context, req WorldContextRequest
 	}
 
 	if !skipWrite {
-		if err := recordFingerprintsTx(ctx, tx, backendID, req.DimensionID, validFPs, req.PlayerUUID, req.TrustedWriter, req.MinConsensus, now); err != nil {
+		refreshCanonical := req.TrustedWriter && strings.TrimSpace(req.ExternalWorldID) != ""
+		if err := recordFingerprintsTx(ctx, tx, backendID, req.DimensionID, validFPs, req.PlayerUUID, req.TrustedWriter, req.MinConsensus, refreshCanonical, now); err != nil {
 			return WorldContextResult{}, err
 		}
 	}
@@ -141,6 +142,12 @@ func (s *Store) ResolveWorldContext(ctx context.Context, req WorldContextRequest
 		DimensionID:      req.DimensionID,
 		ResolutionMethod: method,
 	}, nil
+}
+
+// RecordFingerprintsOptions управляет допустимостью rebind/split и обновлением канонических отпечатков.
+type RecordFingerprintsOptions struct {
+	AllowRebind      bool
+	RefreshCanonical bool
 }
 
 // RecordFingerprints сохраняет новые отпечатки чанков (с кворумом для обычных игроков) и при конфликте
@@ -160,6 +167,31 @@ func (s *Store) RecordFingerprints(
 	trusted bool,
 	minConsensus int,
 ) (FingerprintCheckResult, int, int, error) {
+	return s.RecordFingerprintsWithOptions(
+		ctx, serverID, backendID, dimensionID, biomeZoomSeed, fps,
+		seenMatch, seenMismatch, matchThreshold, mismatchThreshold,
+		playerUUID, trusted, minConsensus,
+		RecordFingerprintsOptions{AllowRebind: true, RefreshCanonical: false},
+	)
+}
+
+// RecordFingerprintsWithOptions сохраняет отпечатки чанков с явным контролем rebind/split и обновления кэша.
+func (s *Store) RecordFingerprintsWithOptions(
+	ctx context.Context,
+	serverID int64,
+	backendID int64,
+	dimensionID string,
+	biomeZoomSeed int64,
+	fps []ChunkFingerprint,
+	seenMatch int,
+	seenMismatch int,
+	matchThreshold int,
+	mismatchThreshold int,
+	playerUUID string,
+	trusted bool,
+	minConsensus int,
+	opts RecordFingerprintsOptions,
+) (FingerprintCheckResult, int, int, error) {
 	validFPs := filterValidFingerprints(fps)
 	if len(validFPs) == 0 {
 		return FingerprintCheckResult{BackendID: backendID}, seenMatch, seenMismatch, nil
@@ -172,75 +204,90 @@ func (s *Store) RecordFingerprints(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	m, mm, err := compareFingerprintsTx(ctx, tx, backendID, dimensionID, validFPs)
-	if err != nil {
-		return FingerprintCheckResult{}, seenMatch, seenMismatch, err
-	}
-	totalMatch := seenMatch + m
-	totalMismatch := seenMismatch + mm
-
-	// Проверяем, не разошлись ли чанки с текущим предварительно выбранным бэкендом.
-	if totalMismatch-totalMatch*2 > mismatchThreshold {
-		candidates, err := listBackendsBySeedTx(ctx, tx, serverID, biomeZoomSeed)
+	if opts.AllowRebind {
+		m, mm, err := compareFingerprintsTx(ctx, tx, backendID, dimensionID, validFPs)
 		if err != nil {
 			return FingerprintCheckResult{}, seenMatch, seenMismatch, err
 		}
+		totalMatch := seenMatch + m
+		totalMismatch := seenMismatch + mm
 
-		var chosen *backendRow
-		chosenScore := -1 << 30
-		for i := range candidates {
-			cand := &candidates[i]
-			if cand.id == backendID {
-				continue
-			}
-			cm, cmm, err := compareFingerprintsTx(ctx, tx, cand.id, dimensionID, validFPs)
+		// Проверяем, не разошлись ли чанки с текущим предварительно выбранным бэкендом.
+		if totalMismatch-totalMatch*2 > mismatchThreshold {
+			candidates, err := listBackendsBySeedTx(ctx, tx, serverID, biomeZoomSeed)
 			if err != nil {
 				return FingerprintCheckResult{}, seenMatch, seenMismatch, err
 			}
-			if cmm-cm*2 > mismatchThreshold {
-				continue
-			}
-			score := cm - cmm*2
-			if score > matchThreshold && score > chosenScore {
-				chosen = cand
-				chosenScore = score
-			}
-		}
 
-		var newID int64
-		var newName string
-		var method string
-		if chosen != nil {
-			newID = chosen.id
-			newName = chosen.name
-			method = "fingerprint_rebind"
-		} else {
-			if !trusted {
-				// Не даём одному не-админу дробить общий мир или портить отпечатки при конфликте.
-				return FingerprintCheckResult{BackendID: backendID}, seenMatch, seenMismatch, nil
+			var chosen *backendRow
+			chosenScore := -1 << 30
+			for i := range candidates {
+				cand := &candidates[i]
+				if cand.id == backendID {
+					continue
+				}
+				cm, cmm, err := compareFingerprintsTx(ctx, tx, cand.id, dimensionID, validFPs)
+				if err != nil {
+					return FingerprintCheckResult{}, seenMatch, seenMismatch, err
+				}
+				if cmm-cm*2 > mismatchThreshold {
+					continue
+				}
+				score := cm - cmm*2
+				if score > matchThreshold && score > chosenScore {
+					chosen = cand
+					chosenScore = score
+				}
 			}
-			newID, newName, err = createBackendTx(ctx, tx, serverID, biomeZoomSeed, now)
-			if err != nil {
+
+			var newID int64
+			var newName string
+			var method string
+			if chosen != nil {
+				newID = chosen.id
+				newName = chosen.name
+				method = "fingerprint_rebind"
+			} else {
+				if !trusted {
+					// Не даём одному не-админу дробить общий мир или портить отпечатки при конфликте.
+					return FingerprintCheckResult{BackendID: backendID}, seenMatch, seenMismatch, nil
+				}
+				newID, newName, err = createBackendTx(ctx, tx, serverID, biomeZoomSeed, now)
+				if err != nil {
+					return FingerprintCheckResult{}, seenMatch, seenMismatch, err
+				}
+				method = "fingerprint_split"
+			}
+			if err := recordFingerprintsTx(ctx, tx, newID, dimensionID, validFPs, playerUUID, trusted, minConsensus, opts.RefreshCanonical, now); err != nil {
 				return FingerprintCheckResult{}, seenMatch, seenMismatch, err
 			}
-			method = "fingerprint_split"
+			if err := tx.Commit(); err != nil {
+				return FingerprintCheckResult{}, seenMatch, seenMismatch, err
+			}
+			return FingerprintCheckResult{
+				BackendID:        newID,
+				BackendName:      newName,
+				Rebound:          true,
+				ResolutionMethod: method,
+				AddedCount:       len(validFPs),
+			}, 0, 0, nil
 		}
-		if err := recordFingerprintsTx(ctx, tx, newID, dimensionID, validFPs, playerUUID, trusted, minConsensus, now); err != nil {
+
+		if err := recordFingerprintsTx(ctx, tx, backendID, dimensionID, validFPs, playerUUID, trusted, minConsensus, opts.RefreshCanonical, now); err != nil {
 			return FingerprintCheckResult{}, seenMatch, seenMismatch, err
 		}
 		if err := tx.Commit(); err != nil {
 			return FingerprintCheckResult{}, seenMatch, seenMismatch, err
 		}
+
 		return FingerprintCheckResult{
-			BackendID:        newID,
-			BackendName:      newName,
-			Rebound:          true,
-			ResolutionMethod: method,
-			AddedCount:       len(validFPs),
-		}, 0, 0, nil
+			BackendID:  backendID,
+			AddedCount: len(validFPs),
+		}, totalMatch, totalMismatch, nil
 	}
 
-	if err := recordFingerprintsTx(ctx, tx, backendID, dimensionID, validFPs, playerUUID, trusted, minConsensus, now); err != nil {
+	// Авторитативная привязка по external_world_id: rebind/split отключены, разрешаем обновление устаревших чанков для доверенного писателя.
+	if err := recordFingerprintsTx(ctx, tx, backendID, dimensionID, validFPs, playerUUID, trusted, minConsensus, opts.RefreshCanonical, now); err != nil {
 		return FingerprintCheckResult{}, seenMatch, seenMismatch, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -250,7 +297,7 @@ func (s *Store) RecordFingerprints(
 	return FingerprintCheckResult{
 		BackendID:  backendID,
 		AddedCount: len(validFPs),
-	}, totalMatch, totalMismatch, nil
+	}, seenMatch, seenMismatch, nil
 }
 
 // ListBackends возвращает список бэкендов (опционально с фильтром по логическому серверу).
@@ -414,9 +461,13 @@ func (s *Store) MergeBackends(ctx context.Context, sourceID, targetID int64) (in
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT OR IGNORE INTO backend_fingerprints(backend_id, dimension_id, chunk_x, chunk_z, fingerprint, updated_at)
+		INSERT INTO backend_fingerprints(backend_id, dimension_id, chunk_x, chunk_z, fingerprint, updated_at)
 		SELECT ?, dimension_id, chunk_x, chunk_z, fingerprint, updated_at
 		FROM backend_fingerprints WHERE backend_id = ?
+		ON CONFLICT(backend_id, dimension_id, chunk_x, chunk_z) DO UPDATE SET
+			fingerprint = excluded.fingerprint,
+			updated_at = excluded.updated_at
+		WHERE excluded.updated_at > backend_fingerprints.updated_at
 	`, targetID, sourceID); err != nil {
 		return 0, err
 	}
@@ -498,6 +549,35 @@ func resolveByExternalIDTx(
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return 0, "", "", false, err
+	}
+
+	// 2b. Эквивалентный префикс того же внешнего ID (xaero:<id> <-> worldinfo:<id>) при совпадении сида
+	// и отсутствии конфликта отпечатков: объединяем до появления полных чанков, чтобы не плодить дубль.
+	if altExtID, ok := counterpartExternalID(req.ExternalWorldID); ok {
+		var altBackendID int64
+		var altSeed int64
+		var altName string
+		err := tx.QueryRowContext(ctx, `
+			SELECT eb.backend_id, b.biome_zoom_seed, b.name
+			FROM backend_external_bindings eb
+			INNER JOIN backends b ON b.id = eb.backend_id
+			WHERE eb.server_id = ? AND eb.external_world_id = ? AND eb.dimension_id = ?
+			LIMIT 1
+		`, serverID, altExtID, req.DimensionID).Scan(&altBackendID, &altSeed, &altName)
+		if err == nil && altSeed == req.BiomeZoomSeed {
+			m, mm, err := compareFingerprintsTx(ctx, tx, altBackendID, req.DimensionID, validFPs)
+			if err != nil {
+				return 0, "", "", false, err
+			}
+			if mm-m*2 <= req.MismatchThreshold {
+				if err := upsertExtBindingTx(ctx, tx, serverID, req.ExternalWorldID, req.DimensionID, altBackendID, req.BiomeZoomSeed, now); err != nil {
+					return 0, "", "", false, err
+				}
+				return altBackendID, altName, "external_id_counterpart_alias", false, nil
+			}
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, "", "", false, err
+		}
 	}
 
 	// 3. Внешний ID новый (например preferDefaultWorld=false на Paper или Multiverse):
@@ -840,13 +920,13 @@ func countServerBackendsTx(ctx context.Context, tx *sql.Tx, serverID int64) (int
 func recordFingerprintsTx(
 	ctx context.Context, tx *sql.Tx,
 	backendID int64, dimensionID string, fps []ChunkFingerprint,
-	playerUUID string, trusted bool, minConsensus int, now int64,
+	playerUUID string, trusted bool, minConsensus int, refreshCanonical bool, now int64,
 ) error {
 	if len(fps) == 0 {
 		return nil
 	}
 	if trusted {
-		return insertCanonicalFingerprintsTx(ctx, tx, backendID, dimensionID, fps, now)
+		return insertCanonicalFingerprintsTx(ctx, tx, backendID, dimensionID, fps, refreshCanonical, now)
 	}
 	playerKey := strings.TrimSpace(playerUUID)
 	if playerKey == "" {
@@ -994,14 +1074,34 @@ func recordFingerprintsTx(
 	return nil
 }
 
-func insertCanonicalFingerprintsTx(ctx context.Context, tx *sql.Tx, backendID int64, dimensionID string, fps []ChunkFingerprint, now int64) error {
+func counterpartExternalID(extID string) (string, bool) {
+	if suffix, ok := strings.CutPrefix(extID, "xaero:"); ok && suffix != "" {
+		return "worldinfo:" + suffix, true
+	}
+	if suffix, ok := strings.CutPrefix(extID, "worldinfo:"); ok && suffix != "" {
+		return "xaero:" + suffix, true
+	}
+	return "", false
+}
+
+func insertCanonicalFingerprintsTx(ctx context.Context, tx *sql.Tx, backendID int64, dimensionID string, fps []ChunkFingerprint, refreshExisting bool, now int64) error {
 	if len(fps) == 0 {
 		return nil
 	}
-	stmt, err := tx.PrepareContext(ctx, `
+	query := `
 		INSERT OR IGNORE INTO backend_fingerprints(backend_id, dimension_id, chunk_x, chunk_z, fingerprint, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?)
-	`)
+	`
+	if refreshExisting {
+		query = `
+		INSERT INTO backend_fingerprints(backend_id, dimension_id, chunk_x, chunk_z, fingerprint, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(backend_id, dimension_id, chunk_x, chunk_z) DO UPDATE SET
+			fingerprint = excluded.fingerprint,
+			updated_at = excluded.updated_at
+	`
+	}
+	stmt, err := tx.PrepareContext(ctx, query)
 	if err != nil {
 		return err
 	}
