@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"runtime"
@@ -136,14 +137,8 @@ func runHealthcheck(args []string) int {
 		return 1
 	}
 
-	_, port, err := net.SplitHostPort(cfg.ListenAddr)
-	if err != nil {
-		port = "8080"
-	}
-	scheme := "http"
 	transport := &http.Transport{}
 	if cfg.TLSEnabled {
-		scheme = "https"
 		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // Local loopback healthcheck.
 	}
 
@@ -151,7 +146,7 @@ func runHealthcheck(args []string) int {
 		Timeout:   3 * time.Second,
 		Transport: transport,
 	}
-	resp, err := client.Get(fmt.Sprintf("%s://127.0.0.1:%s/healthz", scheme, port))
+	resp, err := client.Get(healthcheckURL(cfg.ListenAddr, cfg.TLSEnabled))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "healthcheck failed: %v\n", err)
 		return 1
@@ -469,4 +464,36 @@ func (a *virtualStreamConn) WriteFrame(ctx context.Context, data []byte) error {
 
 func (a *virtualStreamConn) Close(code websocket.StatusCode, reason string) error {
 	return a.vs.Close(uint16(code), reason)
+}
+
+func (a *virtualStreamConn) CloseNow() error {
+	return a.vs.Close(uint16(websocket.StatusGoingAway), "closed")
+}
+
+func healthcheckURL(listenAddr string, tlsEnabled bool) string {
+	scheme := "http"
+	if tlsEnabled {
+		scheme = "https"
+	}
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil || strings.TrimSpace(port) == "" {
+		port = "8080"
+		host = "127.0.0.1"
+	} else {
+		cleanHost := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(host), "]"), "[")
+		if cleanHost == "" || cleanHost == "0.0.0.0" {
+			host = "127.0.0.1"
+		} else if cleanHost == "::" {
+			host = "::1"
+		} else if addr, pErr := netip.ParseAddr(cleanHost); pErr == nil && addr.IsUnspecified() {
+			if addr.Unmap().Is6() {
+				host = "::1"
+			} else {
+				host = "127.0.0.1"
+			}
+		} else {
+			host = cleanHost
+		}
+	}
+	return fmt.Sprintf("%s://%s/healthz", scheme, net.JoinHostPort(host, port))
 }

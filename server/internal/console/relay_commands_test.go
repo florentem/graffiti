@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"graffiti-server/internal/auth"
 	"graffiti-server/internal/config"
 	"graffiti-server/internal/e2e"
 	"graffiti-server/internal/logging"
@@ -146,5 +147,28 @@ func TestRelayConsoleCommands(t *testing.T) {
 	}
 	if _, ok, err := reopened.GetByNodeID(ctx, id.NodeID); err != nil || !ok {
 		t.Fatalf("expected node %s in relay backup, ok=%v err=%v", id.NodeID, ok, err)
+	}
+}
+
+func TestWhitelistAndAdminCLIValidateUsernameBeforeMojang(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	wl, err := auth.NewWhitelistStore(filepath.Join(dir, "whitelist.json"))
+	if err != nil {
+		t.Fatalf("NewWhitelistStore: %v", err)
+	}
+	ad, err := auth.NewAdminStore(filepath.Join(dir, "admins.json"))
+	if err != nil {
+		t.Fatalf("NewAdminStore: %v", err)
+	}
+	exec := NewExecutor(wl, ad, nil, nil, nil, nil, nil)
+	for _, cmd := range [][]string{
+		{"whitelist", "add", "bad/../../name"},
+		{"admin", "add", "evil user"},
+		{"whitelist", "add", "too_long_username_17"},
+	} {
+		if _, err := exec.Execute(ctx, cmd); err == nil || !strings.Contains(err.Error(), "invalid Minecraft username") {
+			t.Fatalf("cmd %v expected invalid username error, got: %v", cmd, err)
+		}
 	}
 }

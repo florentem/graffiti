@@ -78,6 +78,8 @@ jobs:
             "darwin amd64"
             "darwin arm64"
           )
+          VERSION="${{ inputs.tag }}"
+          VERSION="${VERSION#v}"
           for target in "${TARGETS[@]}"; do
             set -- $target
             os="$1"
@@ -87,9 +89,9 @@ jobs:
               ext=".exe"
             fi
             out="../dist/server/graffiti-server-${os}-${arch}${ext}"
-            echo "Building $out"
+            echo "Building $out (version=$VERSION)"
             CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
-              go build -trimpath -ldflags="-s -w" -o "$out" ./cmd/graffiti-server
+              go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "$out" ./cmd/graffiti-server
           done
           (cd ../dist/server && sha256sum graffiti-server-* > SHA256SUMS-server.txt)
 

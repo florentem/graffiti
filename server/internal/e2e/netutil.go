@@ -6,7 +6,45 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"unicode/utf8"
 )
+
+const MaxWSCloseReasonBytes = 123
+
+// TruncateUTF8 обрезает строку по границе UTF-8 руны, не превышая maxBytes байт.
+func TruncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// TruncateCloseReason безопасно ограничивает reason для кадра WebSocket Close (<= 123 байта RFC 6455).
+func TruncateCloseReason(reason string) string {
+	return TruncateUTF8(reason, MaxWSCloseReasonBytes)
+}
+
+// IsStrictMinecraftUsername проверяет стандартный формат ника Minecraft (1..16 символов A-Z, a-z, 0-9, _).
+func IsStrictMinecraftUsername(name string) bool {
+	if len(name) < 1 || len(name) > 16 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if !isAlphaNum && ch != '_' {
+			return false
+		}
+	}
+	return true
+}
 
 // DefaultTrustedProxies возвращает список доверенных прокси по умолчанию (loopback + bridge Docker/Podman).
 func DefaultTrustedProxies() []string {
@@ -90,23 +128,26 @@ func ResolveRemoteAddr(r *http.Request, trusted *TrustedProxies) string {
 		return strings.TrimSpace(r.RemoteAddr)
 	}
 	if trusted != nil && trusted.Contains(peerAddr) {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			parts := strings.Split(xff, ",")
-			var fallback netip.Addr
-			for i := len(parts) - 1; i >= 0; i-- {
-				addr, ok := ParseAddrHost(parts[i])
-				if !ok {
-					continue
+		if xffVals := r.Header.Values("X-Forwarded-For"); len(xffVals) > 0 {
+			xff := strings.Join(xffVals, ",")
+			if xff != "" {
+				parts := strings.Split(xff, ",")
+				var fallback netip.Addr
+				for i := len(parts) - 1; i >= 0; i-- {
+					addr, ok := ParseAddrHost(parts[i])
+					if !ok {
+						continue
+					}
+					if !fallback.IsValid() {
+						fallback = addr
+					}
+					if !trusted.Contains(addr) {
+						return addr.String()
+					}
 				}
-				if !fallback.IsValid() {
-					fallback = addr
+				if fallback.IsValid() {
+					return fallback.String()
 				}
-				if !trusted.Contains(addr) {
-					return addr.String()
-				}
-			}
-			if fallback.IsValid() {
-				return fallback.String()
 			}
 		}
 		if xri := r.Header.Get("X-Real-IP"); xri != "" {
@@ -121,7 +162,17 @@ func ResolveRemoteAddr(r *http.Request, trusted *TrustedProxies) string {
 // UntrustedProxyHeaderPeer сообщает адрес непосредственного TCP-пира, если он прислал
 // заголовки X-Forwarded-For или X-Real-IP, но не входит в trusted.
 func UntrustedProxyHeaderPeer(r *http.Request, trusted *TrustedProxies) (string, bool) {
-	if r == nil || (r.Header.Get("X-Forwarded-For") == "" && r.Header.Get("X-Real-IP") == "") {
+	if r == nil {
+		return "", false
+	}
+	hasXFF := false
+	for _, v := range r.Header.Values("X-Forwarded-For") {
+		if strings.TrimSpace(v) != "" {
+			hasXFF = true
+			break
+		}
+	}
+	if !hasXFF && strings.TrimSpace(r.Header.Get("X-Real-IP")) == "" {
 		return "", false
 	}
 	peerAddr, ok := ParseAddrHost(r.RemoteAddr)

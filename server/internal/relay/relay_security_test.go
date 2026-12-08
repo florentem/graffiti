@@ -816,6 +816,10 @@ func (a *testVirtualStreamAdapter) Close(code websocket.StatusCode, reason strin
 	return a.vs.Close(uint16(code), reason)
 }
 
+func (a *testVirtualStreamAdapter) CloseNow() error {
+	return a.vs.Close(uint16(websocket.StatusGoingAway), "closed")
+}
+
 func TestRelayUpdatePushSplitUnderFullHubTunnel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

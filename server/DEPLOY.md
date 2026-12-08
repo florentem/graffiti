@@ -15,7 +15,7 @@ The single `graffiti-server` binary supports three modes:
 Run `graffiti-server` directly on Windows/Linux/macOS without Docker (for example `graffiti-server.exe` in `C:\graffiti-node\`) **or** via `docker compose up -d` using [`docker-compose.yml`](docker-compose.yml).
 On first startup it generates `data/node.key` (Ed25519 identity) and `data/config.json` (in `--mode=node`, local HTTP binds `127.0.0.1:8080` only — no Windows Firewall prompt, and if `:8080` is busy on a desktop PC it still continues cleanly).
 
-Fill in the `registration` section of `data/config.json`:
+Fill in the `registration` section of `data/config.json` (or pass `GRAFFITI_NODE_NAME`, `GRAFFITI_NODE_CONTACT`, `GRAFFITI_NODE_PURPOSE`, `GRAFFITI_NODE_AUDIENCE` via environment variables / `.env` when running the distroless Docker image with named volumes, or bind-mount `./data:/data`):
 
 ```json
 "registration": {
@@ -80,6 +80,8 @@ Keep regular backups of your `data/` directory:
 
 [`docker-compose.prod.yml`](docker-compose.prod.yml) runs `caddy`, `graffiti-relay` (`--mode=relay`), and `graffiti-node` (`--mode=node`) behind `80/tcp` and `${GRAFFITI_TLS_PORT:-8443}/tcp`.
 
+> **Port 80 warning:** Although HTTPS runs on `${GRAFFITI_TLS_PORT:-8443}` so port `443` can stay free, Caddy still binds host port `80:80` for Let's Encrypt ACME HTTP-01 challenges. If another web server already occupies port `80` on the host, either proxy `/.well-known/acme-challenge/*` to Caddy or switch to DNS-01 / manual certificates.
+
 ```bash
 cd server
 cp .env.example .env
@@ -122,7 +124,7 @@ docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ct
 - **Critical relay state (`relay.db`):** holds approved/banned nodes, assigned room codes, audit history, and the `hmac_secret` used to pseudonymize client IPs.
   - **Hot backup (no downtime):** run `docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl backup` (uses SQLite `VACUUM INTO` to write a clean snapshot to `/data/backups/relay-YYYYMMDD-HHMMSS.db` with `0600` permissions), or specify an explicit path (`ctl backup /data/backups/manual.db`). Copy snapshots off-host to encrypted backup storage.
   - **Cold backup:** `docker compose -f docker-compose.prod.yml stop graffiti-relay`, copy the `relay_data` volume contents (`relay.db`), then start again.
-- **Reverse-proxy trust (`trusted_proxies` / `GRAFFITI_TRUSTED_PROXIES`):** `X-Forwarded-For` and `X-Real-IP` headers are honored **only** when the TCP connection originates from a configured CIDR (`127.0.0.1/32`, `::1/128`, and `172.28.0.0/24` in `docker-compose.prod.yml` for loopback + Caddy bridge). If deploying behind another proxy or disabling proxies entirely (`[]`), configure `trusted_proxies` accordingly so untrusted peers cannot spoof rate-limit IPs.
+- **Reverse-proxy trust (`trusted_proxies` / `GRAFFITI_TRUSTED_PROXIES`):** `X-Forwarded-For` and `X-Real-IP` headers are honored **only** when the TCP connection originates from a configured CIDR (`127.0.0.1/32`, `::1/128`, and Caddy's pinned IP `172.28.0.10/32` in `docker-compose.prod.yml`). If deploying behind another proxy or disabling proxies entirely (`[]`), configure `trusted_proxies` accordingly so untrusted peers cannot spoof rate-limit IPs.
 - **Privacy boundary:** While E2E (`Client <-> Node`) prevents the relay from reading decrypted frames or pixel contents, the relay operator still sees source IP addresses (before HMAC hashing), public node registration fields, room codes, connection timestamps, and encrypted byte counts.
 
 ---

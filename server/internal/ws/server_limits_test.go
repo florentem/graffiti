@@ -949,6 +949,8 @@ func (shutdownDummyConn) WriteFrame(context.Context, []byte) error { return nil 
 
 func (shutdownDummyConn) Close(websocket.StatusCode, string) error { return nil }
 
+func (shutdownDummyConn) CloseNow() error { return nil }
+
 func TestHubShutdownRejectsLateWorkerWithoutWaitGroupRace(t *testing.T) {
 	cfg := config.Default()
 	hub := NewHub(&cfg, logging.NewLogger("error"), nil, nil, nil, nil, nil, nil)

@@ -209,6 +209,22 @@ func (s *Store) BackupTo(ctx context.Context, destPath string) error {
 	return e2e.BackupSQLite(ctx, s.db, destPath)
 }
 
+// PurgeMaintenance удаляет просроченные pending-заявки (>72ч) и устаревшие записи аудита (>90д).
+func (s *Store) PurgeMaintenance(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	nowMs := time.Now().UnixMilli()
+	var firstErr error
+	if err := purgeExpiredPendingDB(ctx, s.db, nowMs); err != nil {
+		firstErr = err
+	}
+	if err := purgeOldAuditDB(ctx, s.db, nowMs); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
 // HMACSecret возвращает копию 32-байтного секрета релея для HMAC-хэширования IP клиентов.
 func (s *Store) HMACSecret() []byte {
 	out := make([]byte, len(s.hmacSecret))

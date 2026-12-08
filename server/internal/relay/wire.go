@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"graffiti-server/internal/config"
+	"graffiti-server/internal/e2e"
 )
 
 const (
@@ -56,13 +57,10 @@ func DecodeTunnelFrame(data []byte) (TunnelFrame, error) {
 }
 
 func EncodeOpenStream(streamID uint64, clientAddr string) []byte {
-	b := []byte(clientAddr)
-	if len(b) > 512 {
-		b = b[:512]
-	}
-	p := make([]byte, 2+len(b))
-	binary.BigEndian.PutUint16(p[0:2], uint16(len(b)))
-	copy(p[2:], b)
+	s := e2e.TruncateUTF8(clientAddr, 512)
+	p := make([]byte, 2+len(s))
+	binary.BigEndian.PutUint16(p[0:2], uint16(len(s)))
+	copy(p[2:], s)
 	return EncodeTunnelFrame(streamID, TunnelKindOpen, p)
 }
 
@@ -78,13 +76,10 @@ func DecodeOpenStream(payload []byte) (string, error) {
 }
 
 func EncodeCloseStream(streamID uint64, wsCode uint16, reason string) []byte {
-	b := []byte(reason)
-	if len(b) > 256 {
-		b = b[:256]
-	}
-	p := make([]byte, 2+len(b))
+	s := e2e.TruncateCloseReason(reason)
+	p := make([]byte, 2+len(s))
 	binary.BigEndian.PutUint16(p[0:2], wsCode)
-	copy(p[2:], b)
+	copy(p[2:], s)
 	return EncodeTunnelFrame(streamID, TunnelKindClose, p)
 }
 
@@ -96,14 +91,11 @@ func DecodeCloseStream(payload []byte) (uint16, string, error) {
 }
 
 func EncodeMetaUpdate(maxClients int, nodeName string) []byte {
-	b := []byte(nodeName)
-	if len(b) > 256 {
-		b = b[:256]
-	}
-	p := make([]byte, 4+2+len(b))
+	s := e2e.TruncateUTF8(nodeName, 256)
+	p := make([]byte, 4+2+len(s))
 	binary.BigEndian.PutUint32(p[0:4], uint32(int32(maxClients)))
-	binary.BigEndian.PutUint16(p[4:6], uint16(len(b)))
-	copy(p[6:], b)
+	binary.BigEndian.PutUint16(p[4:6], uint16(len(s)))
+	copy(p[6:], s)
 	return EncodeTunnelFrame(0, TunnelKindMeta, p)
 }
 

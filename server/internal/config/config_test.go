@@ -210,3 +210,25 @@ func TestLoadReadOnlyModeRelayDefaultsAndDynamicDataDir(t *testing.T) {
 			reloaded.DBPath, reloaded.ControlSocketPath)
 	}
 }
+
+func TestRelayAndPreAuthEnvOverrides(t *testing.T) {
+	t.Setenv("GRAFFITI_RELAY_DEFAULT_MAX_CLIENTS", "96")
+	t.Setenv("GRAFFITI_RELAY_MAX_TOTAL_CLIENTS", "1024")
+	t.Setenv("GRAFFITI_RELAY_MAX_CLIENTS_PER_IP", "24")
+	t.Setenv("GRAFFITI_RELAY_MAX_CLIENTS_PER_NODE_PER_IP", "6")
+	t.Setenv("GRAFFITI_RELAY_FORWARD_REAL_IP", "true")
+	t.Setenv("GRAFFITI_MAX_PRE_AUTH_CONNS", "48")
+
+	cfg, err := LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+	if cfg.RelayDefaultMaxClients != 96 ||
+		cfg.RelayMaxTotalClients != 1024 ||
+		cfg.RelayMaxClientsPerIP != 24 ||
+		cfg.RelayMaxClientsPerNodePerIP != 6 ||
+		!cfg.RelayForwardRealIP ||
+		cfg.MaxPreAuthConns != 48 {
+		t.Fatalf("unexpected env overrides: %+v", cfg)
+	}
+}

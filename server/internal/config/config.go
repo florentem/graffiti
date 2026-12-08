@@ -460,6 +460,36 @@ func (c *Config) applyEnv() {
 	if v := strings.TrimSpace(os.Getenv("GRAFFITI_RELAY_TARGET")); v != "" {
 		c.RelayTarget = v
 	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_RELAY_DEFAULT_MAX_CLIENTS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.RelayDefaultMaxClients = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_RELAY_MAX_TOTAL_CLIENTS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.RelayMaxTotalClients = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_RELAY_MAX_CLIENTS_PER_IP")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.RelayMaxClientsPerIP = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_RELAY_MAX_CLIENTS_PER_NODE_PER_IP")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.RelayMaxClientsPerNodePerIP = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_RELAY_FORWARD_REAL_IP")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.RelayForwardRealIP = b
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_MAX_PRE_AUTH_CONNS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.MaxPreAuthConns = n
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("GRAFFITI_TLS_ENABLED")); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.TLSEnabled = b

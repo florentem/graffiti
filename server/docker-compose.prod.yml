@@ -26,7 +26,7 @@ services:
       GRAFFITI_LISTEN_ADDR: "0.0.0.0:8080"
       GRAFFITI_DATA_DIR: "/data"
       GRAFFITI_LOG_LEVEL: "${GRAFFITI_LOG_LEVEL:-info}"
-      GRAFFITI_TRUSTED_PROXIES: "${GRAFFITI_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.28.0.0/24}"
+      GRAFFITI_TRUSTED_PROXIES: "${GRAFFITI_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.28.0.10/32}"
       GRAFFITI_RELAY_PUBLIC_HOST: "${GRAFFITI_RELAY_PUBLIC_HOST:-grfft.mooo.com:8443}"
     expose:
       - "8080"
@@ -44,7 +44,8 @@ services:
         max-size: "10m"
         max-file: "5"
     networks:
-      - graffiti_net
+      graffiti_net:
+        ipv4_address: 172.28.0.11
 
   graffiti-node:
     image: graffiti-server:prod
@@ -72,6 +73,10 @@ services:
       GRAFFITI_DATA_DIR: "/data"
       GRAFFITI_RELAY_URL: "ws://graffiti-relay:8080"
       GRAFFITI_RELAY_TARGET: "${GRAFFITI_RELAY_PUBLIC_HOST:-grfft.mooo.com:8443}"
+      GRAFFITI_NODE_NAME: "${GRAFFITI_NODE_NAME:-}"
+      GRAFFITI_NODE_CONTACT: "${GRAFFITI_NODE_CONTACT:-}"
+      GRAFFITI_NODE_PURPOSE: "${GRAFFITI_NODE_PURPOSE:-}"
+      GRAFFITI_NODE_AUDIENCE: "${GRAFFITI_NODE_AUDIENCE:-}"
       GRAFFITI_LOG_LEVEL: "${GRAFFITI_LOG_LEVEL:-info}"
       GRAFFITI_RCON_ENABLED: "${GRAFFITI_RCON_ENABLED:-false}"
       GRAFFITI_RCON_LISTEN_ADDR: "${GRAFFITI_RCON_LISTEN_ADDR:-127.0.0.1:25575}"
@@ -91,7 +96,8 @@ services:
         max-size: "10m"
         max-file: "5"
     networks:
-      - graffiti_net
+      graffiti_net:
+        ipv4_address: 172.28.0.12
 
   caddy:
     image: caddy:2-alpine
@@ -127,7 +133,8 @@ services:
         max-size: "10m"
         max-file: "5"
     networks:
-      - graffiti_net
+      graffiti_net:
+        ipv4_address: 172.28.0.10
 
 volumes:
   relay_data:

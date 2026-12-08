@@ -27,6 +27,11 @@ import (
 
 const (
 	defaultRelayWriteTimeout  = 10 * time.Second
+	rejectWriteTimeout        = 1500 * time.Millisecond
+	relayPostBodyReadTimeout  = 5 * time.Second
+	tunnelPreAuthReadLimit    = 8192
+	tunnelPreAuthPerIP        = 4
+	relayMaintenanceInterval  = time.Hour
 	tunnelPingInterval        = 25 * time.Second
 	tunnelReadTimeout         = 90 * time.Second
 	roomReadTimeout           = 210 * time.Second
@@ -197,12 +202,19 @@ type Server struct {
 	roomConnectRL    *e2e.IPRateLimiter
 	rejectErrorRL    *e2e.IPRateLimiter
 	rejectSem        chan struct{}
+	closeSem         chan struct{}
 	trustedProxies   *e2e.TrustedProxies
 
-	mu            sync.RWMutex
-	tunnelsByNode map[string]*tunnelSession
-	totalClients  int
-	ipClients     map[string]int
+	mu                 sync.RWMutex
+	tunnelsByNode      map[string]*tunnelSession
+	totalClients       int
+	ipClients          map[string]int
+	tunnelPreAuthTotal int
+	tunnelPreAuthIP    map[string]int
+
+	maintenanceMu   sync.Mutex
+	maintenanceStop context.CancelFunc
+	maintenanceWG   sync.WaitGroup
 
 	totalOutBytes          atomic.Int64
 	totalUpBytes           atomic.Int64
@@ -248,9 +260,11 @@ func NewServer(cfg *config.Config, log *slog.Logger, store *Store) *Server {
 		roomConnectRL:    e2e.NewIPRateLimiter(30, 12),
 		rejectErrorRL:    e2e.NewIPRateLimiter(30, 10),
 		rejectSem:        make(chan struct{}, 32),
+		closeSem:         make(chan struct{}, 32),
 		trustedProxies:   trusted,
 		tunnelsByNode:    make(map[string]*tunnelSession),
 		ipClients:        make(map[string]int),
+		tunnelPreAuthIP:  make(map[string]int),
 	}
 
 	mux := http.NewServeMux()
@@ -285,6 +299,7 @@ func (s *Server) Start() error {
 		return fmt.Errorf("relay listen %s: %w", s.cfg.ListenAddr, err)
 	}
 	s.log.Info("Graffiti relay started", "addr", s.cfg.ListenAddr, "tls", s.cfg.TLSEnabled)
+	s.startMaintenanceLoop()
 	go func() {
 		var serveErr error
 		if s.cfg.TLSEnabled {
@@ -299,8 +314,49 @@ func (s *Server) Start() error {
 	return nil
 }
 
+func (s *Server) startMaintenanceLoop() {
+	if s.store == nil {
+		return
+	}
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
+	if s.maintenanceStop != nil {
+		return
+	}
+	mCtx, cancel := context.WithCancel(context.Background())
+	s.maintenanceStop = cancel
+	s.maintenanceWG.Add(1)
+	go func() {
+		defer s.maintenanceWG.Done()
+		ticker := time.NewTicker(relayMaintenanceInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-mCtx.Done():
+				return
+			case <-ticker.C:
+				pCtx, pCancel := context.WithTimeout(mCtx, 15*time.Second)
+				err := s.store.PurgeMaintenance(pCtx)
+				pCancel()
+				if err != nil && mCtx.Err() == nil && s.log != nil {
+					s.log.Warn("relay periodic maintenance purge failed", "err", err)
+				}
+			}
+		}
+	}()
+}
+
 // Shutdown закрывает все туннели, клиентские потоки и HTTP-сервер.
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.maintenanceMu.Lock()
+	stopMaintenance := s.maintenanceStop
+	s.maintenanceStop = nil
+	s.maintenanceMu.Unlock()
+	if stopMaintenance != nil {
+		stopMaintenance()
+		s.maintenanceWG.Wait()
+	}
+
 	s.mu.RLock()
 	tunnels := make([]*tunnelSession, 0, len(s.tunnelsByNode))
 	for _, t := range s.tunnelsByNode {
@@ -308,9 +364,16 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.mu.RUnlock()
 
+	var closeWG sync.WaitGroup
 	for _, t := range tunnels {
-		t.close(websocket.StatusGoingAway, "relay shutting down")
+		closeWG.Add(1)
+		go func(ts *tunnelSession) {
+			defer closeWG.Done()
+			ts.closeAllStreams(websocket.StatusGoingAway, "relay shutting down")
+			ts.closeNow()
+		}(t)
 	}
+	closeWG.Wait()
 	return s.httpServer.Shutdown(ctx)
 }
 
@@ -388,7 +451,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req ApplyRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+	if err := decodeBoundedJSONPost(w, r, 16*1024, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, NodeStatusResponse{Error: "invalid JSON payload"})
 		return
 	}
@@ -496,7 +559,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req StatusRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024)).Decode(&req); err != nil {
+	if err := decodeBoundedJSONPost(w, r, 8*1024, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, NodeStatusResponse{Error: "invalid JSON payload"})
 		return
 	}
@@ -550,6 +613,18 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
+	if status, msg := s.reserveTunnelPreAuth(ip); status != 0 {
+		http.Error(w, msg, status)
+		return
+	}
+	var preAuthReleased atomic.Bool
+	releasePreAuth := func() {
+		if !preAuthReleased.Swap(true) {
+			s.releaseTunnelPreAuth(ip)
+		}
+	}
+	defer releasePreAuth()
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		Subprotocols: []string{TunnelSubprotocol},
 	})
@@ -557,12 +632,12 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		s.log.Debug("tunnel accept error", "remote", ip, "err", err)
 		return
 	}
-	conn.SetReadLimit(s.cfg.MaxMessageBytes + 1024)
+	conn.SetReadLimit(tunnelPreAuthReadLimit)
 
 	ctx := r.Context()
 	var challengeNonce [32]byte
 	if _, err := rand.Read(challengeNonce[:]); err != nil {
-		_ = conn.Close(websocket.StatusInternalError, "challenge error")
+		_ = conn.CloseNow()
 		return
 	}
 	chalBytes, _ := json.Marshal(TunnelChallengeMsg{
@@ -582,7 +657,7 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	msgType, rawAuth, err := conn.Read(authCtx)
 	authCancel()
 	if err != nil || msgType != websocket.MessageText {
-		_ = conn.Close(websocket.StatusProtocolError, "expected tunnel auth message")
+		s.closeConnAsync(conn, websocket.StatusProtocolError, "expected tunnel auth message")
 		return
 	}
 
@@ -620,6 +695,9 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		s.writeTunnelErrorAndClose(ctx, conn, fmt.Sprintf("node status is %s (not approved)", rec.Status), websocket.StatusPolicyViolation)
 		return
 	}
+
+	conn.SetReadLimit(s.cfg.MaxMessageBytes + 1024)
+	releasePreAuth()
 
 	tsCtx, tsCancel := context.WithCancel(ctx)
 	ts := newTunnelSession(s, conn, rec, tsCancel)
@@ -671,9 +749,79 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 func (s *Server) writeTunnelErrorAndClose(ctx context.Context, conn *websocket.Conn, msg string, status websocket.StatusCode) {
 	b, _ := json.Marshal(TunnelReadyMsg{Type: "error", Error: msg})
 	wCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	_ = conn.Write(wCtx, websocket.MessageText, b)
+	err := conn.Write(wCtx, websocket.MessageText, b)
 	cancel()
-	_ = conn.Close(status, msg)
+	if err != nil {
+		_ = conn.CloseNow()
+		return
+	}
+	s.closeConnAsync(conn, status, msg)
+}
+
+func decodeBoundedJSONPost(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(relayPostBodyReadTimeout))
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes)).Decode(dst)
+	// Сбрасываем дедлайн чтения тела перед повторным использованием keep-alive соединения.
+	_ = rc.SetReadDeadline(time.Time{})
+	return err
+}
+
+func (s *Server) closeConnAsync(conn *websocket.Conn, code websocket.StatusCode, reason string) {
+	if conn == nil {
+		return
+	}
+	cleanReason := e2e.TruncateCloseReason(reason)
+	if s == nil || s.closeSem == nil {
+		_ = conn.CloseNow()
+		return
+	}
+	select {
+	case s.closeSem <- struct{}{}:
+		go func() {
+			defer func() { <-s.closeSem }()
+			_ = conn.Close(code, cleanReason)
+		}()
+	default:
+		_ = conn.CloseNow()
+	}
+}
+
+func (s *Server) reserveTunnelPreAuth(rawIP string) (int, string) {
+	limitKey := e2e.NormalizeIPLimitKey(rawIP)
+	maxTotal := 32
+	if s.cfg != nil && s.cfg.MaxPreAuthConns > 0 {
+		maxTotal = s.cfg.MaxPreAuthConns
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tunnelPreAuthTotal >= maxTotal {
+		return http.StatusServiceUnavailable, "too many unauthenticated tunnel handshakes in progress"
+	}
+	if limitKey != "" && s.tunnelPreAuthIP[limitKey] >= tunnelPreAuthPerIP {
+		return http.StatusTooManyRequests, "too many unauthenticated tunnel connections from your IP"
+	}
+	s.tunnelPreAuthTotal++
+	if limitKey != "" {
+		s.tunnelPreAuthIP[limitKey]++
+	}
+	return 0, ""
+}
+
+func (s *Server) releaseTunnelPreAuth(rawIP string) {
+	limitKey := e2e.NormalizeIPLimitKey(rawIP)
+	s.mu.Lock()
+	if s.tunnelPreAuthTotal > 0 {
+		s.tunnelPreAuthTotal--
+	}
+	if limitKey != "" {
+		if n := s.tunnelPreAuthIP[limitKey]; n <= 1 {
+			delete(s.tunnelPreAuthIP, limitKey)
+		} else {
+			s.tunnelPreAuthIP[limitKey] = n - 1
+		}
+	}
+	s.mu.Unlock()
 }
 
 func isWebSocketUpgrade(r *http.Request) bool {
@@ -710,6 +858,10 @@ func (s *Server) handleMissingRoomCode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRoomWebSocket(w http.ResponseWriter, r *http.Request) {
+	if !isWebSocketUpgrade(r) {
+		http.Error(w, "websocket upgrade required", http.StatusUpgradeRequired)
+		return
+	}
 	realIP := s.resolveClientIP(r)
 	// Проверка бюджета промахов ДО поиска кода: после исчерпания 429 блокируется и перебор существующего кода.
 	if !s.unknownCodeProbe.HasBudget(realIP) {
@@ -792,7 +944,7 @@ func (s *Server) handleRoomWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tunnel.detachStream(streamID)
-	defer stream.close(websocket.StatusGoingAway, "stream closed")
+	defer stream.closeNow()
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		Subprotocols: []string{"graffiti.v1"},
@@ -807,9 +959,13 @@ func (s *Server) handleRoomWebSocket(w http.ResponseWriter, r *http.Request) {
 	if !tunnel.tryEnqueueOpenCtrl(EncodeOpenStream(streamID, clientAddr)) {
 		frame := protocol.EncodeError(0, protocol.ErrNodeBusy, "host tunnel control queue busy")
 		wCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		_ = conn.Write(wCtx, websocket.MessageBinary, frame)
+		wErr := conn.Write(wCtx, websocket.MessageBinary, frame)
 		cancel()
-		_ = conn.Close(websocket.StatusTryAgainLater, "tunnel busy")
+		if wErr != nil {
+			_ = conn.CloseNow()
+		} else {
+			s.closeConnAsync(conn, websocket.StatusTryAgainLater, "tunnel busy")
+		}
 		return
 	}
 
@@ -843,10 +999,14 @@ func (s *Server) rejectWithProtocolError(
 		return
 	}
 	frame := protocol.EncodeError(0, errCode, errMsg)
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-	_ = conn.Write(ctx, websocket.MessageBinary, frame)
+	ctx, cancel := context.WithTimeout(r.Context(), rejectWriteTimeout)
+	err = conn.Write(ctx, websocket.MessageBinary, frame)
 	cancel()
-	_ = conn.Close(wsCode, wsReason)
+	if err != nil {
+		_ = conn.CloseNow()
+		return
+	}
+	s.closeConnAsync(conn, wsCode, wsReason)
 }
 
 func (s *Server) reserveClientSlot(rawIP string) (int, string) {
@@ -1092,13 +1252,21 @@ func (ts *tunnelSession) writeTunnelBinary(ctx context.Context, pkt []byte) bool
 	err := ts.conn.Write(wCtx, websocket.MessageBinary, pkt)
 	wCancel()
 	if err != nil {
-		ts.close(websocket.StatusInternalError, "tunnel write failed")
+		ts.closeNow()
 		return false
 	}
 	return true
 }
 
 func (ts *tunnelSession) close(code websocket.StatusCode, reason string) {
+	ts.terminate(false, code, reason)
+}
+
+func (ts *tunnelSession) closeNow() {
+	ts.terminate(true, websocket.StatusGoingAway, "")
+}
+
+func (ts *tunnelSession) terminate(immediate bool, code websocket.StatusCode, reason string) {
 	ts.closeOnce.Do(func() {
 		ts.mu.Lock()
 		ts.closed = true
@@ -1106,7 +1274,18 @@ func (ts *tunnelSession) close(code websocket.StatusCode, reason string) {
 		if ts.cancel != nil {
 			ts.cancel()
 		}
-		_ = ts.conn.Close(code, reason)
+		if ts.conn == nil {
+			return
+		}
+		if immediate {
+			_ = ts.conn.CloseNow()
+			return
+		}
+		if ts.server != nil {
+			ts.server.closeConnAsync(ts.conn, code, reason)
+		} else {
+			_ = ts.conn.Close(code, e2e.TruncateCloseReason(reason))
+		}
 	})
 }
 
@@ -1119,9 +1298,16 @@ func (ts *tunnelSession) closeAllStreams(code websocket.StatusCode, reason strin
 	}
 	ts.streams = make(map[uint64]*roomStream)
 	ts.mu.Unlock()
+	var wg sync.WaitGroup
 	for _, rs := range list {
-		rs.close(code, reason)
+		rs.closeReported.Store(true)
+		wg.Add(1)
+		go func(stream *roomStream) {
+			defer wg.Done()
+			stream.closeNow()
+		}(rs)
 	}
+	wg.Wait()
 }
 
 func (ts *tunnelSession) run(ctx context.Context) {
@@ -1137,7 +1323,7 @@ func (ts *tunnelSession) run(ctx context.Context) {
 	}()
 
 	ts.readLoop(ctx)
-	ts.close(websocket.StatusGoingAway, "tunnel ended")
+	ts.closeNow()
 	wg.Wait()
 }
 
@@ -1195,7 +1381,7 @@ func (ts *tunnelSession) readLoop(ctx context.Context) {
 		msgType, data, err := ts.conn.Read(rCtx)
 		rCancel()
 		if err != nil {
-			ts.close(websocket.StatusGoingAway, "tunnel read closed")
+			ts.closeNow()
 			return
 		}
 		if msgType != websocket.MessageBinary {
@@ -1226,6 +1412,7 @@ func (ts *tunnelSession) readLoop(ctx context.Context) {
 				reason = ""
 			}
 			if rs := ts.getStream(frame.StreamID); rs != nil {
+				rs.closeReported.Store(true)
 				rs.enqueueClose(websocket.StatusCode(code), reason)
 			}
 		default:
@@ -1242,12 +1429,13 @@ type streamOutbound struct {
 }
 
 type roomStream struct {
-	server    *Server
-	tunnel    *tunnelSession
-	streamID  uint64
-	ipKey     string
-	sendCh    chan streamOutbound
-	closeOnce sync.Once
+	server        *Server
+	tunnel        *tunnelSession
+	streamID      uint64
+	ipKey         string
+	sendCh        chan streamOutbound
+	closeOnce     sync.Once
+	closeReported atomic.Bool
 
 	outMu       sync.Mutex
 	outBytes    int
@@ -1332,7 +1520,7 @@ func (rs *roomStream) setConn(conn *websocket.Conn) {
 	alreadyClosed := rs.closed
 	rs.mu.Unlock()
 	if alreadyClosed && conn != nil {
-		_ = conn.Close(websocket.StatusGoingAway, "stream closed")
+		_ = conn.CloseNow()
 	}
 }
 
@@ -1391,10 +1579,11 @@ func (s *Server) dropHeaviestSlowStream() {
 		ts.mu.RUnlock()
 	}
 	if heaviest != nil {
+		heaviest.closeReported.Store(true)
 		heaviest.tunnel.tryEnqueueCtrlNonFatal(EncodeCloseStream(
 			heaviest.streamID, uint16(websocket.StatusPolicyViolation), "relay global memory cap: slow stream dropped",
 		))
-		heaviest.close(websocket.StatusPolicyViolation, "relay global memory cap")
+		heaviest.closeNow()
 	}
 }
 
@@ -1410,22 +1599,25 @@ func (rs *roomStream) enqueueData(payload []byte) {
 	}
 	if rs.nodeCredits <= 0 {
 		rs.outMu.Unlock()
+		rs.closeReported.Store(true)
 		rs.tunnel.tryEnqueueCtrlNonFatal(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "stream flow control violated"))
-		rs.close(websocket.StatusPolicyViolation, "stream flow control violated")
+		rs.closeNow()
 		return
 	}
 	if rs.outBytes+len(payload) > maxStreamOutboundBytes {
 		rs.outMu.Unlock()
+		rs.closeReported.Store(true)
 		rs.tunnel.tryEnqueueCtrlNonFatal(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "stream outbound byte limit exceeded"))
-		rs.close(websocket.StatusPolicyViolation, "stream outbound byte limit exceeded")
+		rs.closeNow()
 		return
 	}
 	if rs.server != nil {
 		if rs.server.totalOutBytes.Add(int64(len(payload))) > maxGlobalOutboundBytes {
 			rs.server.totalOutBytes.Add(-int64(len(payload)))
 			rs.outMu.Unlock()
+			rs.closeReported.Store(true)
 			rs.tunnel.tryEnqueueCtrlNonFatal(EncodeCloseStream(rs.streamID, uint16(websocket.StatusTryAgainLater), "relay global outbound buffer limit"))
-			rs.close(websocket.StatusTryAgainLater, "relay global outbound buffer limit")
+			rs.closeNow()
 			return
 		}
 	}
@@ -1442,8 +1634,9 @@ func (rs *roomStream) enqueueData(payload []byte) {
 		rs.nodeCredits++
 		rs.outMu.Unlock()
 		// Медленный клиент сбрасывается нефатально для остальных игроков в туннеле.
+		rs.closeReported.Store(true)
 		rs.tunnel.tryEnqueueCtrlNonFatal(EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "slow client dropped"))
-		rs.close(websocket.StatusPolicyViolation, "slow client dropped")
+		rs.closeNow()
 	}
 }
 
@@ -1451,11 +1644,26 @@ func (rs *roomStream) enqueueClose(code websocket.StatusCode, reason string) {
 	select {
 	case rs.sendCh <- streamOutbound{closeAfter: true, closeCode: code, reason: reason}:
 	default:
-		rs.close(code, reason)
+		rs.closeNow()
 	}
 }
 
+func (rs *roomStream) sendCloseUpstreamOnce(ctx context.Context, code websocket.StatusCode, reason string) {
+	if rs.closeReported.Swap(true) {
+		return
+	}
+	_ = rs.tunnel.enqueueStreamClose(ctx, EncodeCloseStream(rs.streamID, uint16(code), reason))
+}
+
 func (rs *roomStream) close(code websocket.StatusCode, reason string) {
+	rs.terminate(false, code, reason)
+}
+
+func (rs *roomStream) closeNow() {
+	rs.terminate(true, websocket.StatusGoingAway, "")
+}
+
+func (rs *roomStream) terminate(immediate bool, code websocket.StatusCode, reason string) {
 	rs.closeOnce.Do(func() {
 		rs.mu.Lock()
 		rs.closed = true
@@ -1468,7 +1676,13 @@ func (rs *roomStream) close(code websocket.StatusCode, reason string) {
 			cancel()
 		}
 		if conn != nil {
-			_ = conn.Close(code, reason)
+			if immediate {
+				_ = conn.CloseNow()
+			} else if rs.server != nil {
+				rs.server.closeConnAsync(conn, code, reason)
+			} else {
+				_ = conn.Close(code, e2e.TruncateCloseReason(reason))
+			}
 		}
 	})
 }
@@ -1522,6 +1736,7 @@ func (rs *roomStream) pump(parentCtx context.Context) {
 			}
 			failedCreditRetries++
 			if failedCreditRetries >= 200 {
+				rs.sendCloseUpstreamOnce(ctx, websocket.StatusPolicyViolation, "stream credit replenish timeout")
 				rs.close(websocket.StatusPolicyViolation, "stream credit replenish timeout")
 				return false
 			}
@@ -1553,8 +1768,8 @@ func (rs *roomStream) pump(parentCtx context.Context) {
 				err := conn.Write(wCtx, websocket.MessageBinary, item.data)
 				wCancel()
 				if err != nil {
-					_ = rs.tunnel.enqueueStreamClose(ctx, EncodeCloseStream(rs.streamID, uint16(websocket.StatusGoingAway), "client write error"))
-					rs.close(websocket.StatusInternalError, "write error")
+					rs.sendCloseUpstreamOnce(ctx, websocket.StatusGoingAway, "client write error")
+					rs.closeNow()
 					return
 				}
 				unacked++
@@ -1568,7 +1783,6 @@ func (rs *roomStream) pump(parentCtx context.Context) {
 	frameRL := newStreamLimiter(streamUploadFramesPerSec, streamUploadFrameBurst)
 	byteRL := newStreamLimiter(streamUploadBytesPerSec, streamUploadByteBurst)
 	firstFrame := true
-	closeSent := false
 
 	for {
 		readLimitDur := roomReadTimeout
@@ -1582,39 +1796,33 @@ func (rs *roomStream) pump(parentCtx context.Context) {
 			break
 		}
 		if msgType != websocket.MessageBinary {
-			_ = rs.tunnel.enqueueStreamClose(ctx, EncodeCloseStream(rs.streamID, uint16(websocket.StatusUnsupportedData), "binary frames only"))
-			closeSent = true
+			rs.sendCloseUpstreamOnce(ctx, websocket.StatusUnsupportedData, "binary frames only")
 			rs.close(websocket.StatusUnsupportedData, "binary only")
 			break
 		}
 		if firstFrame {
 			firstFrame = false
 			if len(data) > firstFrameMaxBytes {
-				_ = rs.tunnel.enqueueStreamClose(ctx, EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "oversized initial handshake frame"))
-				closeSent = true
+				rs.sendCloseUpstreamOnce(ctx, websocket.StatusPolicyViolation, "oversized initial handshake frame")
 				rs.close(websocket.StatusPolicyViolation, "oversized initial handshake frame")
 				break
 			}
 		}
 		if !frameRL.allowN(1) || !byteRL.allowN(float64(len(data))) {
-			_ = rs.tunnel.enqueueStreamClose(ctx, EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "client upload rate limit exceeded"))
-			closeSent = true
+			rs.sendCloseUpstreamOnce(ctx, websocket.StatusPolicyViolation, "client upload rate limit exceeded")
 			rs.close(websocket.StatusPolicyViolation, "upload rate limit exceeded")
 			break
 		}
 		if !rs.enqueueUpload(EncodeTunnelFrame(rs.streamID, TunnelKindData, data)) {
-			_ = rs.tunnel.enqueueStreamClose(ctx, EncodeCloseStream(rs.streamID, uint16(websocket.StatusPolicyViolation), "client upload buffer overflow"))
-			closeSent = true
+			rs.sendCloseUpstreamOnce(ctx, websocket.StatusPolicyViolation, "client upload buffer overflow")
 			rs.close(websocket.StatusPolicyViolation, "upload buffer overflow")
 			break
 		}
 	}
-	if !closeSent {
-		_ = rs.tunnel.enqueueStreamClose(parentCtx, EncodeCloseStream(rs.streamID, uint16(websocket.StatusGoingAway), "client disconnected"))
-	}
+	rs.sendCloseUpstreamOnce(parentCtx, websocket.StatusGoingAway, "client disconnected")
 	cancel()
 	wg.Wait()
-	rs.close(websocket.StatusNormalClosure, "client disconnected")
+	rs.closeNow()
 }
 
 func (s *Server) verifyRelayTarget(reqTarget string, r *http.Request) (string, error) {

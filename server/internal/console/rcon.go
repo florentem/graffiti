@@ -235,7 +235,7 @@ func (rs *RconServer) handleConn(ctx context.Context, conn net.Conn) {
 			if err != nil {
 				out = "Error: " + err.Error()
 			} else if len(args) > 0 {
-				cmdCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				cmdCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 				res, execErr := rs.exec.Execute(cmdCtx, args)
 				cancel()
 				if execErr != nil {

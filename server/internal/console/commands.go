@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"graffiti-server/internal/auth"
+	"graffiti-server/internal/e2e"
 	"graffiti-server/internal/mirrors"
 	"graffiti-server/internal/mojang"
 	"graffiti-server/internal/relay"
@@ -156,7 +157,11 @@ func (e *Executor) execWhitelist(ctx context.Context, args []string) (string, er
 		if len(args) != 2 {
 			return "", errors.New("usage: whitelist add <username>")
 		}
-		prof, err := e.lookupMojangProfile(ctx, args[1])
+		target := strings.TrimSpace(args[1])
+		if !e2e.IsStrictMinecraftUsername(target) {
+			return "", fmt.Errorf("invalid Minecraft username %q (expected 1..16 chars: A-Z, a-z, 0-9, _)", args[1])
+		}
+		prof, err := e.lookupMojangProfile(ctx, target)
 		if err != nil {
 			return "", err
 		}
@@ -203,7 +208,11 @@ func (e *Executor) execAdmin(ctx context.Context, args []string) (string, error)
 		if len(args) != 2 {
 			return "", errors.New("usage: admin add <username>")
 		}
-		prof, err := e.lookupMojangProfile(ctx, args[1])
+		target := strings.TrimSpace(args[1])
+		if !e2e.IsStrictMinecraftUsername(target) {
+			return "", fmt.Errorf("invalid Minecraft username %q (expected 1..16 chars: A-Z, a-z, 0-9, _)", args[1])
+		}
+		prof, err := e.lookupMojangProfile(ctx, target)
 		if err != nil {
 			return "", err
 		}

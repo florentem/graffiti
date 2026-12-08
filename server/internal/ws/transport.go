@@ -5,6 +5,8 @@ import (
 	"errors"
 
 	"github.com/coder/websocket"
+
+	"graffiti-server/internal/e2e"
 )
 
 var errNonBinaryMessage = errors.New("expected binary WebSocket frames")
@@ -14,6 +16,7 @@ type FrameConn interface {
 	ReadFrame(ctx context.Context) ([]byte, error)
 	WriteFrame(ctx context.Context, data []byte) error
 	Close(code websocket.StatusCode, reason string) error
+	CloseNow() error
 }
 
 type wsFrameConn struct {
@@ -40,5 +43,9 @@ func (w *wsFrameConn) WriteFrame(ctx context.Context, data []byte) error {
 }
 
 func (w *wsFrameConn) Close(code websocket.StatusCode, reason string) error {
-	return w.conn.Close(code, reason)
+	return w.conn.Close(code, e2e.TruncateCloseReason(reason))
+}
+
+func (w *wsFrameConn) CloseNow() error {
+	return w.conn.CloseNow()
 }

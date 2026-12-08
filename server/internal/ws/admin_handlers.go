@@ -8,23 +8,10 @@ import (
 	"sort"
 	"strings"
 
+	"graffiti-server/internal/e2e"
 	"graffiti-server/internal/mojang"
 	"graffiti-server/internal/protocol"
 )
-
-func isStrictMinecraftUsername(name string) bool {
-	if len(name) < 1 || len(name) > 16 {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		ch := name[i]
-		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
-		if !isAlphaNum && ch != '_' {
-			return false
-		}
-	}
-	return true
-}
 
 func (c *Client) authorizeAdmin(reqID uint32, forbiddenMsg string) (string, bool) {
 	c.mu.RLock()
@@ -74,7 +61,7 @@ func (c *Client) handleWhitelist(ctx context.Context, frame protocol.Frame) {
 
 func (c *Client) handleWhitelistAdd(ctx context.Context, reqID uint32, adminName, rawTarget string) {
 	target := strings.TrimSpace(rawTarget)
-	if !isStrictMinecraftUsername(target) {
+	if !e2e.IsStrictMinecraftUsername(target) {
 		c.sendError(reqID, protocol.ErrInvalidPayload, "invalid Minecraft username")
 		return
 	}

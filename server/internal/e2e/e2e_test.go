@@ -6,11 +6,14 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -304,5 +307,45 @@ func TestIPRateLimiterBoundedCapacityAndHasBudget(t *testing.T) {
 	rl.mu.Unlock()
 	if nBuckets > DefaultRateLimiterMaxBuckets {
 		t.Fatalf("IPRateLimiter exceeded maxBuckets: %d > %d", nBuckets, DefaultRateLimiterMaxBuckets)
+	}
+}
+
+func TestResolveRemoteAddrMultipleXFFHeadersAndHelpers(t *testing.T) {
+	trusted, err := ParseTrustedProxies([]string{"127.0.0.1/32", "172.28.0.10/32"})
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://relay.local/ws", nil)
+	req.RemoteAddr = "172.28.0.10:54321"
+	// Separate X-Forwarded-For headers (e.g., Nginx/HAProxy) must both be considered right-to-left.
+	req.Header.Add("X-Forwarded-For", "198.51.100.77, 127.0.0.1")
+	req.Header.Add("X-Forwarded-For", "172.28.0.10")
+	if got := ResolveRemoteAddr(req, trusted); got != "198.51.100.77" {
+		t.Fatalf("ResolveRemoteAddr multi-header XFF = %q, want 198.51.100.77", got)
+	}
+
+	untrustedReq := httptest.NewRequest(http.MethodGet, "http://relay.local/ws", nil)
+	untrustedReq.RemoteAddr = "172.28.0.12:40000"
+	untrustedReq.Header.Add("X-Forwarded-For", "")
+	untrustedReq.Header.Add("X-Forwarded-For", "203.0.113.5")
+	if peer, bad := UntrustedProxyHeaderPeer(untrustedReq, trusted); !bad || peer != "172.28.0.12" {
+		t.Fatalf("UntrustedProxyHeaderPeer = (%q, %v), want (172.28.0.12, true)", peer, bad)
+	}
+}
+
+func TestTruncateUTF8CloseReasonAndStrictUsername(t *testing.T) {
+	longCyr := strings.Repeat("Привет", 30) // 12 bytes * 30 = 360 bytes
+	reason := TruncateCloseReason(longCyr)
+	if len(reason) > MaxWSCloseReasonBytes {
+		t.Fatalf("TruncateCloseReason len=%d > %d", len(reason), MaxWSCloseReasonBytes)
+	}
+	if !utf8.ValidString(reason) {
+		t.Fatalf("TruncateCloseReason broke UTF-8: %x", []byte(reason))
+	}
+	if TruncateUTF8("абвгд", 5) != "аб" {
+		t.Fatalf("TruncateUTF8 split Cyrillic rune: %q", TruncateUTF8("абвгд", 5))
+	}
+	if !IsStrictMinecraftUsername("Player_01") || IsStrictMinecraftUsername("bad/name") || IsStrictMinecraftUsername("waytoolongusername17") {
+		t.Fatal("unexpected IsStrictMinecraftUsername result")
 	}
 }

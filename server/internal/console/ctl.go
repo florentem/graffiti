@@ -128,7 +128,7 @@ func StartControlServer(ctx context.Context, sockPath string, exec *Executor, lo
 
 func (cs *ControlServer) handleConn(ctx context.Context, conn net.Conn) {
 	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(35 * time.Second))
 
 	var req ctlRequest
 	if err := json.NewDecoder(io.LimitReader(conn, 64*1024)).Decode(&req); err != nil {
@@ -163,7 +163,7 @@ func SendControlCommand(sockPath string, args []string) (string, error) {
 		return "", fmt.Errorf("connect to socket %s: %w", sockPath, err)
 	}
 	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(35 * time.Second))
 
 	if err := json.NewEncoder(conn).Encode(ctlRequest{Args: args}); err != nil {
 		return "", err

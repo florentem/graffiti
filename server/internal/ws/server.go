@@ -253,9 +253,16 @@ func (h *Hub) Shutdown(ctx context.Context) error {
 	h.mu.Lock()
 	h.shuttingDown = true
 	h.mu.Unlock()
-	for _, c := range h.snapshotClients() {
-		c.closeWith(websocket.StatusGoingAway, "server shutting down")
+	clients := h.snapshotClients()
+	var closeWG sync.WaitGroup
+	for _, c := range clients {
+		closeWG.Add(1)
+		go func(cl *Client) {
+			defer closeWG.Done()
+			cl.closeNow()
+		}(c)
 	}
+	closeWG.Wait()
 	var err error
 	if h.httpServer != nil {
 		err = h.httpServer.Shutdown(ctx)
@@ -549,9 +556,13 @@ func (h *Hub) ServeStream(ctx context.Context, conn FrameConn, clientAddr string
 	if status, msg := h.reserveConnSlot(clientAddr); status != 0 {
 		h.log.Warn("Stream connection rejected by limit", "remote", clientAddr, "status", status, "reason", msg)
 		wCtx, wCancel := context.WithTimeout(ctx, 2*time.Second)
-		_ = conn.WriteFrame(wCtx, protocol.EncodeError(0, protocol.ErrNodeBusy, msg))
+		wErr := conn.WriteFrame(wCtx, protocol.EncodeError(0, protocol.ErrNodeBusy, msg))
 		wCancel()
-		_ = conn.Close(websocket.StatusTryAgainLater, msg)
+		if wErr != nil {
+			_ = conn.CloseNow()
+		} else {
+			_ = conn.Close(websocket.StatusTryAgainLater, e2e.TruncateCloseReason(msg))
+		}
 		return
 	}
 	clientCtx, clientCancel := context.WithCancel(ctx)
@@ -560,7 +571,7 @@ func (h *Hub) ServeStream(ctx context.Context, conn FrameConn, clientAddr string
 	defer h.releaseConnSlot(clientAddr, client)
 
 	if !h.registerClientWorker(client) {
-		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+		_ = conn.CloseNow()
 		return
 	}
 	defer h.clientWG.Done()
@@ -610,7 +621,7 @@ func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	client := newClient(h, newWSFrameConn(conn), clientIP, clientCancel)
 	defer h.releaseConnSlot(clientIP, client)
 	if !h.registerClientWorker(client) {
-		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+		_ = conn.CloseNow()
 		return
 	}
 	defer h.clientWG.Done()

@@ -550,7 +550,7 @@ func (c *Client) handleAuth(ctx context.Context, frame protocol.Frame) bool {
 
 	switch msg.Mode {
 	case protocol.AuthModeMojang:
-		if !isStrictMinecraftUsername(msg.Username) {
+		if !e2e.IsStrictMinecraftUsername(msg.Username) {
 			c.sendErrorAndClose(frame.RequestID, protocol.ErrBadProtocol, "invalid Minecraft username",
 				websocket.StatusPolicyViolation, "invalid username")
 			return false
@@ -1518,13 +1518,13 @@ func (c *Client) tryEnqueueItem(item outboundItem) bool {
 
 func (c *Client) enqueueRaw(frame []byte) {
 	if !c.tryEnqueueItem(outboundItem{frame: frame, rawPlain: true}) {
-		c.closeWith(websocket.StatusPolicyViolation, "slow consumer")
+		c.closeNow()
 	}
 }
 
 func (c *Client) enqueue(frame []byte) {
 	if !c.tryEnqueueItem(outboundItem{frame: frame}) {
-		c.closeWith(websocket.StatusPolicyViolation, "slow consumer")
+		c.closeNow()
 	}
 }
 
@@ -1546,7 +1546,7 @@ func (c *Client) enqueueWithBackpressure(ctx context.Context, frame []byte, time
 			return true
 		}
 		if time.Now().After(deadline) {
-			c.closeWith(websocket.StatusPolicyViolation, "slow consumer")
+			c.closeNow()
 			return false
 		}
 		select {
@@ -1568,7 +1568,7 @@ func (c *Client) sendErrorAndClose(reqID uint32, errCode uint16, msg string, wsC
 		closeCode:   wsCode,
 		closeReason: wsReason,
 	}) {
-		c.closeWith(wsCode, wsReason)
+		c.closeNow()
 	}
 }
 
@@ -1580,11 +1580,19 @@ func (c *Client) sendErrorAndCloseRaw(reqID uint32, errCode uint16, msg string, 
 		closeCode:   wsCode,
 		closeReason: wsReason,
 	}) {
-		c.closeWith(wsCode, wsReason)
+		c.closeNow()
 	}
 }
 
+func (c *Client) closeNow() {
+	c.terminate(true, websocket.StatusGoingAway, "")
+}
+
 func (c *Client) closeWith(code websocket.StatusCode, reason string) {
+	c.terminate(false, code, reason)
+}
+
+func (c *Client) terminate(immediate bool, code websocket.StatusCode, reason string) {
 	c.closeOnce.Do(func() {
 		c.mu.RLock()
 		cancel := c.cancel
@@ -1593,7 +1601,11 @@ func (c *Client) closeWith(code websocket.StatusCode, reason string) {
 			cancel()
 		}
 		if c.conn != nil {
-			_ = c.conn.Close(code, reason)
+			if immediate {
+				_ = c.conn.CloseNow()
+			} else {
+				_ = c.conn.Close(code, e2e.TruncateCloseReason(reason))
+			}
 		}
 	})
 }
