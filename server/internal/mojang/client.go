@@ -132,23 +132,12 @@ func (c *Client) HasJoined(ctx context.Context, username, serverID string) (Prof
 	if name == "" || serverID == "" {
 		return Profile{}, errors.New("empty username or serverId")
 	}
-	negKey := "joined:" + strings.ToLower(name) + ":" + serverID
-	if c.hasNegativeCache(negKey) {
-		return Profile{}, ErrNotFound
-	}
 	endpoint := fmt.Sprintf("%s/session/minecraft/hasJoined?username=%s&serverId=%s",
 		c.sessionBaseURL,
 		url.QueryEscape(name),
 		url.QueryEscape(serverID),
 	)
-	prof, err := c.fetchProfile(ctx, endpoint)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			c.putNegativeCache(negKey)
-		}
-		return Profile{}, err
-	}
-	return prof, nil
+	return c.fetchProfile(ctx, endpoint)
 }
 
 func (c *Client) hasNegativeCache(key string) bool {

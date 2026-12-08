@@ -34,7 +34,8 @@ const (
 	firstFrameMaxBytes        = 4096
 	clientSendQueueSize       = 48
 	maxStreamOutboundBytes    = 6 * 1024 * 1024
-	maxGlobalOutboundBytes    = 160 * 1024 * 1024
+	maxGlobalOutboundBytes    = 96 * 1024 * 1024
+	maxGlobalUploadBytes      = 64 * 1024 * 1024
 	streamCreditBatch         = 4
 	tunnelCtrlQueueSize       = 1024
 	streamUploadQueueFrames   = 32
@@ -144,128 +145,41 @@ func (ns *nonceStore) consumeVerified(nonce string) bool {
 			}
 		}
 		if len(ns.used) >= maxUsedNonces {
-			var oldestKey string
-			var oldestExp time.Time
-			for k, v := range ns.used {
-				if oldestKey == "" || v.Before(oldestExp) {
-					oldestKey = k
-					oldestExp = v
-				}
-			}
-			if oldestKey != "" {
-				delete(ns.used, oldestKey)
-			}
+			return false
 		}
 	}
 	ns.used[trimmed] = exp
 	return true
 }
 
-type ipBucket struct {
+type streamLimiter struct {
 	tokens    float64
 	lastCheck time.Time
 	rate      float64
 	burst     float64
 }
 
-func (b *ipBucket) allow(now time.Time) bool {
-	elapsed := now.Sub(b.lastCheck).Seconds()
-	b.lastCheck = now
-	b.tokens += elapsed * b.rate
-	if b.tokens > b.burst {
-		b.tokens = b.burst
-	}
-	if b.tokens < 1.0 {
-		return false
-	}
-	b.tokens -= 1.0
-	return true
-}
-
-type ipRateLimiter struct {
-	mu      sync.Mutex
-	buckets map[string]*ipBucket
-	rate    float64
-	burst   float64
-}
-
-func newIPRateLimiter(perMin, burst int) *ipRateLimiter {
-	return &ipRateLimiter{
-		buckets: make(map[string]*ipBucket),
-		rate:    float64(perMin) / 60.0,
-		burst:   float64(burst),
-	}
-}
-
-func (l *ipRateLimiter) hasBudget(rawIP string) bool {
-	ip := e2e.NormalizeIPLimitKey(rawIP)
-	now := time.Now()
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	b, ok := l.buckets[ip]
-	if !ok {
-		return l.burst >= 1.0
-	}
-	elapsed := now.Sub(b.lastCheck).Seconds()
-	tokens := b.tokens + elapsed*b.rate
-	if tokens > b.burst {
-		tokens = b.burst
-	}
-	return tokens >= 1.0
-}
-
-func (l *ipRateLimiter) allow(rawIP string) bool {
-	ip := e2e.NormalizeIPLimitKey(rawIP)
-	now := time.Now()
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if len(l.buckets) > 4096 {
-		for k, v := range l.buckets {
-			if now.Sub(v.lastCheck) > 10*time.Minute {
-				delete(l.buckets, k)
-			}
-		}
-	}
-	b, ok := l.buckets[ip]
-	if !ok {
-		b = &ipBucket{
-			tokens:    l.burst,
-			lastCheck: now,
-			rate:      l.rate,
-			burst:     l.burst,
-		}
-		l.buckets[ip] = b
-	}
-	return b.allow(now)
-}
-
-type streamLimiter struct {
-	bucket ipBucket
-}
-
 func newStreamLimiter(perSec, burst float64) *streamLimiter {
 	return &streamLimiter{
-		bucket: ipBucket{
-			tokens:    burst,
-			lastCheck: time.Now(),
-			rate:      perSec,
-			burst:     burst,
-		},
+		tokens:    burst,
+		lastCheck: time.Now(),
+		rate:      perSec,
+		burst:     burst,
 	}
 }
 
 func (sl *streamLimiter) allowN(n float64) bool {
 	now := time.Now()
-	elapsed := now.Sub(sl.bucket.lastCheck).Seconds()
-	sl.bucket.lastCheck = now
-	sl.bucket.tokens += elapsed * sl.bucket.rate
-	if sl.bucket.tokens > sl.bucket.burst {
-		sl.bucket.tokens = sl.bucket.burst
+	elapsed := now.Sub(sl.lastCheck).Seconds()
+	sl.lastCheck = now
+	sl.tokens += elapsed * sl.rate
+	if sl.tokens > sl.burst {
+		sl.tokens = sl.burst
 	}
-	if sl.bucket.tokens < n {
+	if sl.tokens < n {
 		return false
 	}
-	sl.bucket.tokens -= n
+	sl.tokens -= n
 	return true
 }
 
@@ -277,21 +191,21 @@ type Server struct {
 	httpServer *http.Server
 
 	nonces           *nonceStore
-	httpRL           *ipRateLimiter
-	tunnelConnectRL  *ipRateLimiter
-	unknownCodeProbe *ipRateLimiter
-	roomConnectRL    *ipRateLimiter
-	rejectErrorRL    *ipRateLimiter
+	httpRL           *e2e.IPRateLimiter
+	tunnelConnectRL  *e2e.IPRateLimiter
+	unknownCodeProbe *e2e.IPRateLimiter
+	roomConnectRL    *e2e.IPRateLimiter
+	rejectErrorRL    *e2e.IPRateLimiter
 	rejectSem        chan struct{}
 	trustedProxies   *e2e.TrustedProxies
 
 	mu            sync.RWMutex
 	tunnelsByNode map[string]*tunnelSession
-	tunnelsByCode map[string]*tunnelSession
 	totalClients  int
 	ipClients     map[string]int
 
 	totalOutBytes          atomic.Int64
+	totalUpBytes           atomic.Int64
 	nextStreamID           atomic.Uint64
 	lastUntrustedProxyWarn atomic.Int64
 }
@@ -328,15 +242,14 @@ func NewServer(cfg *config.Config, log *slog.Logger, store *Store) *Server {
 		log:              log,
 		store:            store,
 		nonces:           newNonceStore(),
-		httpRL:           newIPRateLimiter(30, 10),
-		tunnelConnectRL:  newIPRateLimiter(30, 12),
-		unknownCodeProbe: newIPRateLimiter(20, 8),
-		roomConnectRL:    newIPRateLimiter(30, 12),
-		rejectErrorRL:    newIPRateLimiter(30, 10),
+		httpRL:           e2e.NewIPRateLimiter(30, 10),
+		tunnelConnectRL:  e2e.NewIPRateLimiter(30, 12),
+		unknownCodeProbe: e2e.NewIPRateLimiter(20, 8),
+		roomConnectRL:    e2e.NewIPRateLimiter(30, 12),
+		rejectErrorRL:    e2e.NewIPRateLimiter(30, 10),
 		rejectSem:        make(chan struct{}, 32),
 		trustedProxies:   trusted,
 		tunnelsByNode:    make(map[string]*tunnelSession),
-		tunnelsByCode:    make(map[string]*tunnelSession),
 		ipClients:        make(map[string]int),
 	}
 
@@ -448,7 +361,7 @@ func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := s.resolveClientIP(r)
-	if !s.httpRL.allow(ip) {
+	if !s.httpRL.Allow(ip) {
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
@@ -469,7 +382,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := s.resolveClientIP(r)
-	if !s.httpRL.allow(ip) {
+	if !s.httpRL.Allow(ip) {
 		writeJSON(w, http.StatusTooManyRequests, NodeStatusResponse{Error: "rate limit exceeded"})
 		return
 	}
@@ -577,7 +490,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := s.resolveClientIP(r)
-	if !s.httpRL.allow(ip) {
+	if !s.httpRL.Allow(ip) {
 		writeJSON(w, http.StatusTooManyRequests, NodeStatusResponse{Error: "rate limit exceeded"})
 		return
 	}
@@ -633,13 +546,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	ip := s.resolveClientIP(r)
-	if !s.tunnelConnectRL.allow(ip) {
+	if !s.tunnelConnectRL.Allow(ip) {
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		Subprotocols:       []string{TunnelSubprotocol},
-		InsecureSkipVerify: true,
+		Subprotocols: []string{TunnelSubprotocol},
 	})
 	if err != nil {
 		s.log.Debug("tunnel accept error", "remote", ip, "err", err)
@@ -800,7 +712,7 @@ func (s *Server) handleMissingRoomCode(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRoomWebSocket(w http.ResponseWriter, r *http.Request) {
 	realIP := s.resolveClientIP(r)
 	// Проверка бюджета промахов ДО поиска кода: после исчерпания 429 блокируется и перебор существующего кода.
-	if !s.unknownCodeProbe.hasBudget(realIP) {
+	if !s.unknownCodeProbe.HasBudget(realIP) {
 		http.Error(w, "too many invalid room code attempts", http.StatusTooManyRequests)
 		return
 	}
@@ -808,7 +720,7 @@ func (s *Server) handleRoomWebSocket(w http.ResponseWriter, r *http.Request) {
 	rawCode := r.PathValue("code")
 	normCode, err := e2e.NormalizeRoomCode(rawCode)
 	if err != nil {
-		if !s.unknownCodeProbe.allow(realIP) {
+		if !s.unknownCodeProbe.Allow(realIP) {
 			http.Error(w, "too many invalid room code attempts", http.StatusTooManyRequests)
 			return
 		}
@@ -824,7 +736,7 @@ func (s *Server) handleRoomWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !found {
-		if !s.unknownCodeProbe.allow(realIP) {
+		if !s.unknownCodeProbe.Allow(realIP) {
 			http.Error(w, "too many invalid room code attempts", http.StatusTooManyRequests)
 			return
 		}
@@ -834,7 +746,7 @@ func (s *Server) handleRoomWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.roomConnectRL.allow(realIP) {
+	if !s.roomConnectRL.Allow(realIP) {
 		http.Error(w, "too many connection attempts from your IP", http.StatusTooManyRequests)
 		return
 	}
@@ -880,10 +792,10 @@ func (s *Server) handleRoomWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tunnel.detachStream(streamID)
+	defer stream.close(websocket.StatusGoingAway, "stream closed")
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		Subprotocols:       []string{"graffiti.v1"},
-		InsecureSkipVerify: true,
+		Subprotocols: []string{"graffiti.v1"},
 	})
 	if err != nil {
 		return
@@ -913,7 +825,7 @@ func (s *Server) rejectWithProtocolError(
 	wsReason string,
 ) {
 	realIP := s.resolveClientIP(r)
-	if !s.rejectErrorRL.allow(realIP) {
+	if !s.rejectErrorRL.Allow(realIP) {
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
@@ -925,8 +837,7 @@ func (s *Server) rejectWithProtocolError(
 		return
 	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		Subprotocols:       []string{"graffiti.v1"},
-		InsecureSkipVerify: true,
+		Subprotocols: []string{"graffiti.v1"},
 	})
 	if err != nil {
 		return
@@ -976,7 +887,6 @@ func (s *Server) registerTunnel(ts *tunnelSession) *tunnelSession {
 	defer s.mu.Unlock()
 	prev := s.tunnelsByNode[ts.nodeID]
 	s.tunnelsByNode[ts.nodeID] = ts
-	s.tunnelsByCode[ts.code] = ts
 	return prev
 }
 
@@ -985,9 +895,6 @@ func (s *Server) unregisterTunnel(ts *tunnelSession) {
 	defer s.mu.Unlock()
 	if cur, ok := s.tunnelsByNode[ts.nodeID]; ok && cur == ts {
 		delete(s.tunnelsByNode, ts.nodeID)
-	}
-	if cur, ok := s.tunnelsByCode[ts.code]; ok && cur == ts {
-		delete(s.tunnelsByCode, ts.code)
 	}
 }
 
@@ -1347,9 +1254,10 @@ type roomStream struct {
 	outClosed   bool
 	nodeCredits int
 
-	upMu    sync.Mutex
-	upQueue [][]byte
-	upBytes int
+	upMu     sync.Mutex
+	upQueue  [][]byte
+	upBytes  int
+	upClosed bool
 
 	mu     sync.Mutex
 	conn   *websocket.Conn
@@ -1369,9 +1277,16 @@ func newRoomStream(srv *Server, tunnel *tunnelSession, streamID uint64) *roomStr
 
 func (rs *roomStream) enqueueUpload(frame []byte) bool {
 	rs.upMu.Lock()
-	if len(rs.upQueue) >= streamUploadQueueFrames || rs.upBytes+len(frame) > streamUploadQueueMaxBytes {
+	if rs.upClosed || len(rs.upQueue) >= streamUploadQueueFrames || rs.upBytes+len(frame) > streamUploadQueueMaxBytes {
 		rs.upMu.Unlock()
 		return false
+	}
+	if rs.server != nil {
+		if rs.server.totalUpBytes.Add(int64(len(frame))) > maxGlobalUploadBytes {
+			rs.server.totalUpBytes.Add(-int64(len(frame)))
+			rs.upMu.Unlock()
+			return false
+		}
 	}
 	rs.upQueue = append(rs.upQueue, frame)
 	rs.upBytes += len(frame)
@@ -1382,8 +1297,8 @@ func (rs *roomStream) enqueueUpload(frame []byte) bool {
 
 func (rs *roomStream) popUpload() (frame []byte, more bool, ok bool) {
 	rs.upMu.Lock()
-	defer rs.upMu.Unlock()
 	if len(rs.upQueue) == 0 {
+		rs.upMu.Unlock()
 		return nil, false, false
 	}
 	frame = rs.upQueue[0]
@@ -1391,14 +1306,24 @@ func (rs *roomStream) popUpload() (frame []byte, more bool, ok bool) {
 	rs.upQueue[len(rs.upQueue)-1] = nil
 	rs.upQueue = rs.upQueue[:len(rs.upQueue)-1]
 	rs.upBytes -= len(frame)
-	return frame, len(rs.upQueue) > 0, true
+	more = len(rs.upQueue) > 0
+	rs.upMu.Unlock()
+	if len(frame) > 0 && rs.server != nil {
+		rs.server.totalUpBytes.Add(-int64(len(frame)))
+	}
+	return frame, more, true
 }
 
 func (rs *roomStream) clearUpload() {
 	rs.upMu.Lock()
+	rem := rs.upBytes
 	rs.upQueue = nil
 	rs.upBytes = 0
+	rs.upClosed = true
 	rs.upMu.Unlock()
+	if rem > 0 && rs.server != nil {
+		rs.server.totalUpBytes.Add(-int64(rem))
+	}
 }
 
 func (rs *roomStream) setConn(conn *websocket.Conn) {
@@ -1689,6 +1614,7 @@ func (rs *roomStream) pump(parentCtx context.Context) {
 	}
 	cancel()
 	wg.Wait()
+	rs.close(websocket.StatusNormalClosure, "client disconnected")
 }
 
 func (s *Server) verifyRelayTarget(reqTarget string, r *http.Request) (string, error) {
@@ -1698,13 +1624,7 @@ func (s *Server) verifyRelayTarget(reqTarget string, r *http.Request) (string, e
 	}
 	expected := ""
 	if s != nil && s.cfg != nil {
-		if pub := strings.TrimSpace(s.cfg.RelayPublicHost); pub != "" {
-			if strings.Contains(pub, "://") {
-				expected = RelayTargetFromURL(pub)
-			} else {
-				expected = strings.ToLower(strings.TrimSuffix(pub, "/"))
-			}
-		}
+		expected = NormalizeRelayTarget(s.cfg.RelayPublicHost)
 	}
 	if expected == "" {
 		expected = strings.ToLower(strings.TrimSpace(r.Host))

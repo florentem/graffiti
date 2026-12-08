@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 )
@@ -50,8 +51,8 @@ func NormalizeAddress(raw string) (string, error) {
 			portStr = p
 		default:
 			// Нескобочный IPv6 без порта (например "::1").
-			if ip := net.ParseIP(s); ip != nil {
-				host = ip.String()
+			if addr, err := netip.ParseAddr(s); err == nil {
+				host = addr.Unmap().String()
 			} else {
 				return "", fmt.Errorf("invalid address %q", raw)
 			}
@@ -61,6 +62,9 @@ func NormalizeAddress(raw string) (string, error) {
 	host = strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
 	if host == "" {
 		return "", fmt.Errorf("empty host in address %q", raw)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.Unmap().String()
 	}
 
 	port := DefaultPort

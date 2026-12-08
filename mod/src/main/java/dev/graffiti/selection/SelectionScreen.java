@@ -473,28 +473,28 @@ public final class SelectionScreen extends Screen {
                 winX2 = dragOrigX2;
                 winY1 = dragOrigY1;
                 winY2 = dragOrigY2;
-                if (forceSquare) enforceSquareFromWidthCentered();
+                if (forceSquare) enforceSquareFromWidthCentered(true);
             }
             case RESIZE_RIGHT -> {
                 winX1 = dragOrigX1;
                 winX2 = Math.max(mx, dragOrigX1 + 4);
                 winY1 = dragOrigY1;
                 winY2 = dragOrigY2;
-                if (forceSquare) enforceSquareFromWidthCentered();
+                if (forceSquare) enforceSquareFromWidthCentered(false);
             }
             case RESIZE_TOP -> {
                 winX1 = dragOrigX1;
                 winX2 = dragOrigX2;
                 winY1 = Math.min(my, dragOrigY2 - 4);
                 winY2 = dragOrigY2;
-                if (forceSquare) enforceSquareFromHeightCentered();
+                if (forceSquare) enforceSquareFromHeightCentered(true);
             }
             case RESIZE_BOTTOM -> {
                 winX1 = dragOrigX1;
                 winX2 = dragOrigX2;
                 winY1 = dragOrigY1;
                 winY2 = Math.max(my, dragOrigY1 + 4);
-                if (forceSquare) enforceSquareFromHeightCentered();
+                if (forceSquare) enforceSquareFromHeightCentered(false);
             }
             case MOVE -> {
                 double w = dragOrigX2 - dragOrigX1;
@@ -533,22 +533,32 @@ public final class SelectionScreen extends Screen {
         winY2 = Math.max(anchorY, curY);
     }
 
-    private void enforceSquareFromWidthCentered() {
-        double side = Math.min(winX2 - winX1, height);
+    private void enforceSquareFromWidthCentered(boolean keepRight) {
+        double maxSide = Math.min(keepRight ? winX2 : width - winX1, height);
+        double side = Math.max(4.0, Math.min(winX2 - winX1, maxSide));
         double cy = 0.5 * (winY1 + winY2);
         double ny1 = Math.max(0.0, Math.min(height - side, cy - 0.5 * side));
         winY1 = ny1;
         winY2 = ny1 + side;
-        winX2 = winX1 + side;
+        if (keepRight) {
+            winX1 = Math.max(0.0, winX2 - side);
+        } else {
+            winX2 = Math.min(width, winX1 + side);
+        }
     }
 
-    private void enforceSquareFromHeightCentered() {
-        double side = Math.min(winY2 - winY1, width);
+    private void enforceSquareFromHeightCentered(boolean keepBottom) {
+        double maxSide = Math.min(keepBottom ? winY2 : height - winY1, width);
+        double side = Math.max(4.0, Math.min(winY2 - winY1, maxSide));
         double cx = 0.5 * (winX1 + winX2);
         double nx1 = Math.max(0.0, Math.min(width - side, cx - 0.5 * side));
         winX1 = nx1;
         winX2 = nx1 + side;
-        winY2 = winY1 + side;
+        if (keepBottom) {
+            winY1 = Math.max(0.0, winY2 - side);
+        } else {
+            winY2 = Math.min(height, winY1 + side);
+        }
     }
 
     private double clampX(double x) {

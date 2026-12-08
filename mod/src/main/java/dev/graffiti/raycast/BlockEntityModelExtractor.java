@@ -48,6 +48,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -56,7 +57,18 @@ import java.util.Set;
  * через штатный конвейер Minecraft BlockEntityRenderDispatcher -> SubmitNodeCollector.
  */
 public final class BlockEntityModelExtractor {
-    private static volatile Method cachedLocationMethod;
+    private static final ClassValue<Optional<Method>> LOCATION_METHOD_CACHE = new ClassValue<>() {
+        @Override
+        protected Optional<Method> computeValue(Class<?> type) {
+            try {
+                Method m = type.getDeclaredMethod("location");
+                m.setAccessible(true);
+                return Optional.of(m);
+            } catch (Throwable ignored) {
+                return Optional.empty();
+            }
+        }
+    };
 
     public record CapturedQuad(
             Vector3f p0, float u0, float v0,
@@ -187,11 +199,9 @@ public final class BlockEntityModelExtractor {
             if (binding == null) {
                 return null;
             }
-            Method locMethod = cachedLocationMethod;
+            Method locMethod = LOCATION_METHOD_CACHE.get(binding.getClass()).orElse(null);
             if (locMethod == null) {
-                locMethod = binding.getClass().getDeclaredMethod("location");
-                locMethod.setAccessible(true);
-                cachedLocationMethod = locMethod;
+                return null;
             }
             Object res = locMethod.invoke(binding);
             return res instanceof Identifier id ? id : null;

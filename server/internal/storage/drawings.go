@@ -229,7 +229,10 @@ func validateAndRecompressTexels(layer LayerInput, minRes, maxRes, maxCompressed
 					ErrInvalidLayerData, raw[i], raw[i+1], raw[i+2])
 			}
 			opaque++
-		} else if a != 0 {
+		} else if a == 0 {
+			// Clear hidden RGB bytes inside transparent pixels to prevent steganographic padding bloat.
+			raw[i], raw[i+1], raw[i+2] = 0, 0, 0
+		} else {
 			return 0, nil, fmt.Errorf("%w: alpha must be binary (0 or 255), got %d", ErrInvalidLayerData, a)
 		}
 	}
@@ -368,6 +371,15 @@ func (s *Store) QueryLayersInChunksLimited(
 }
 
 // scanStoredLayers читает строки слоёв в колонках QueryLayersInChunks и останавливается при достижении maxBytes.
+func isAllZeroBytes(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return len(b) > 0
+}
+
 func scanStoredLayers(rows *sql.Rows, maxBytes int64) ([]StoredLayer, bool, error) {
 	const wireOverheadEstimate = 112
 	var out []StoredLayer
@@ -386,7 +398,7 @@ func scanStoredLayers(rows *sql.Rows, maxBytes int64) ([]StoredLayer, bool, erro
 		}
 		item.SurfaceID = uint16(surfInt)
 		item.Face = uint8(faceInt)
-		if len(qvBytes) == QuadVertsSize {
+		if len(qvBytes) == QuadVertsSize && !isAllZeroBytes(qvBytes) {
 			copy(item.QuadVerts[:], qvBytes)
 		} else {
 			item.QuadVerts = MakeUnitFaceQuadVerts(item.Face)
@@ -649,9 +661,9 @@ func checkPlayerQuotaTx(
 	)
 	if err := tx.QueryRowContext(ctx, `
 		SELECT
-			COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN opaque_texels ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN stored_bytes ELSE 0 END), 0)
+			COALESCE(SUM(CASE WHEN deleted_at IS NULL OR LOWER(COALESCE(deleted_by, '')) <> LOWER(author_uuid) THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN deleted_at IS NULL OR LOWER(COALESCE(deleted_by, '')) <> LOWER(author_uuid) THEN opaque_texels ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN deleted_at IS NULL OR LOWER(COALESCE(deleted_by, '')) <> LOWER(author_uuid) THEN stored_bytes ELSE 0 END), 0)
 		FROM drawings
 		WHERE author_uuid = ? AND id <> ?
 	`, authorUUID, excludeDrawingID).Scan(&playerDrawings, &playerTexels, &playerBytes); err != nil {
@@ -682,7 +694,7 @@ func quantizeQuadVerts(qv [QuadVertsSize]byte) quantQuadKey {
 		} else if val < -1e6 {
 			val = -1e6
 		}
-		key[i] = int32(math.Round(val * 1024.0))
+		key[i] = int32(math.Round(val * 64.0))
 	}
 	return key
 }
@@ -703,7 +715,7 @@ func checkPlacementLimitsTx(
 
 	blocks := make(map[blockKey]*blockCounts, len(layers))
 	queryStmt, err := tx.PrepareContext(ctx, `
-		SELECT l.surface_id, l.quad_verts
+		SELECT l.surface_id, l.face, l.quad_verts
 		FROM layers l
 		INNER JOIN drawings d ON d.id = l.drawing_id
 		WHERE d.deleted_at IS NULL
@@ -731,19 +743,21 @@ func checkPlacementLimitsTx(
 			return nil, err
 		}
 		for rows.Next() {
-			var surfInt int
+			var surfInt, faceInt int
 			var qvBytes []byte
-			if err := rows.Scan(&surfInt, &qvBytes); err != nil {
+			if err := rows.Scan(&surfInt, &faceInt, &qvBytes); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
 			bc.total++
 			bc.surface[uint16(surfInt)]++
-			if len(qvBytes) == QuadVertsSize {
-				var qv [QuadVertsSize]byte
+			var qv [QuadVertsSize]byte
+			if len(qvBytes) == QuadVertsSize && !isAllZeroBytes(qvBytes) {
 				copy(qv[:], qvBytes)
-				bc.quad[quantizeQuadVerts(qv)]++
+			} else {
+				qv = MakeUnitFaceQuadVerts(uint8(faceInt))
 			}
+			bc.quad[quantizeQuadVerts(qv)]++
 		}
 		if err := rows.Close(); err != nil {
 			return nil, err
@@ -797,6 +811,12 @@ func validateDrawingLayers(layers []LayerInput, maxLayers, maxTexels, minRes, ma
 	maxArea := max(int64(maxTexels)*16, 262144)
 	var totalBytes int64
 	for i, layer := range layers {
+		if layer.BlockX < -30_000_000 || layer.BlockX > 30_000_000 ||
+			layer.BlockZ < -30_000_000 || layer.BlockZ > 30_000_000 ||
+			layer.BlockY < -2048 || layer.BlockY > 4096 {
+			return 0, 0, nil, fmt.Errorf("%w: block coordinates (%d,%d,%d) out of world bounds",
+				ErrInvalidLayerData, layer.BlockX, layer.BlockY, layer.BlockZ)
+		}
 		sk := surfaceKey{x: layer.BlockX, y: layer.BlockY, z: layer.BlockZ, surfaceID: layer.SurfaceID}
 		if _, dup := seenSurfaces[sk]; dup {
 			return 0, 0, nil, fmt.Errorf("%w: duplicate surface (%d,%d,%d surface=%d) in one drawing",
@@ -1015,7 +1035,7 @@ func (s *Store) ListDeletedDrawings(ctx context.Context, f DeletedFilter, limit 
 	query += ` GROUP BY d.id ORDER BY d.deleted_at DESC, d.id DESC LIMIT ?`
 	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.readDB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -2,11 +2,17 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	_ "modernc.org/sqlite"
 )
 
 func TestIdentityPersistenceAndSignature(t *testing.T) {
@@ -223,5 +229,80 @@ func TestCrossLanguageDeterministicVectors(t *testing.T) {
 	}
 	if got := DeriveMojangServerID(transcript); got != "a385d9e32e2f9a8f5b67770f95f36a65" {
 		t.Fatalf("DeriveMojangServerID = %q", got)
+	}
+}
+
+func TestBuildSQLiteURIDSNAndBackupStaging(t *testing.T) {
+	dsn := BuildSQLiteURIDSN("/tmp/dir 100%?#hash/data.db", "mode=ro&_pragma=busy_timeout(5000)")
+	if !strings.HasPrefix(dsn, "file:/tmp/dir 100%25%3F%23hash/data.db?mode=ro") {
+		t.Fatalf("unexpected escaped SQLite URI DSN: %q", dsn)
+	}
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "100%?#src.db")
+	db, err := sql.Open("sqlite", BuildSQLiteURIDSN(dbPath, "_pragma=journal_mode(WAL)"))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`CREATE TABLE t(x TEXT); INSERT INTO t VALUES ('ok');`); err != nil {
+		t.Fatalf("seed db: %v", err)
+	}
+
+	ro, err := OpenReadOnlySQLite(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnlySQLite with special chars: %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+
+	if runtime.GOOS != "windows" {
+		secretTarget := filepath.Join(dir, "existing.txt")
+		if err := os.WriteFile(secretTarget, []byte("keep"), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		symlinkDest := filepath.Join(dir, "backups", "link.db")
+		if err := os.MkdirAll(filepath.Dir(symlinkDest), 0o700); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.Symlink(secretTarget, symlinkDest); err == nil {
+			if err := BackupSQLite(context.Background(), db, symlinkDest); err == nil {
+				t.Fatal("expected BackupSQLite to refuse symlink destination")
+			}
+		}
+	}
+
+	dest := filepath.Join(dir, "backups", "out.db")
+	if err := BackupSQLite(context.Background(), db, dest); err != nil {
+		t.Fatalf("BackupSQLite: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(dest)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 backup permissions, got %v (err=%v)", info, err)
+		}
+	}
+}
+
+func TestIPRateLimiterBoundedCapacityAndHasBudget(t *testing.T) {
+	rl := NewIPRateLimiter(60, 2)
+	if !rl.HasBudget("198.51.100.1") {
+		t.Fatal("expected initial budget without consuming")
+	}
+	if !rl.Allow("198.51.100.1") || !rl.Allow("198.51.100.1") {
+		t.Fatal("expected burst of 2 to succeed")
+	}
+	if rl.HasBudget("198.51.100.1") || rl.Allow("198.51.100.1") {
+		t.Fatal("expected exhausted bucket")
+	}
+
+	// Simulate IP spray beyond DefaultRateLimiterMaxBuckets: map stays bounded O(1).
+	for i := 0; i < DefaultRateLimiterMaxBuckets+500; i++ {
+		_ = rl.Allow(filepath.Base(t.Name()) + "-" + string(rune('a'+(i%26))) + "-" + hex.EncodeToString([]byte{byte(i >> 8), byte(i)}))
+	}
+	rl.mu.Lock()
+	nBuckets := len(rl.buckets)
+	rl.mu.Unlock()
+	if nBuckets > DefaultRateLimiterMaxBuckets {
+		t.Fatalf("IPRateLimiter exceeded maxBuckets: %d > %d", nBuckets, DefaultRateLimiterMaxBuckets)
 	}
 }

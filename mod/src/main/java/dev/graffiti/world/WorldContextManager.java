@@ -122,12 +122,16 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             long nextReconnectDelayMs) {
     }
 
+    public record PendingExitSave(long editDrawingId, List<GraffitiLayerData> layers) {
+    }
+
     private final GraffitiConfig config;
     private final String clientModVersion;
     private final GraffitiWsClient wsClient;
     private final GraffitiWorldStore worldStore;
     private final List<Runnable> renderResetHooks = new ArrayList<>();
     private volatile Supplier<List<GraffitiLayerData>> unexpectedExitLayersSupplier;
+    private volatile Supplier<PendingExitSave> unexpectedExitSaveSupplier;
 
     private volatile boolean worldInfoPayloadRegisteredByUs = false;
     private volatile boolean connectionAttemptedForCurrentMcServer = false;
@@ -221,6 +225,10 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
 
     public void setUnexpectedExitLayersSupplier(Supplier<List<GraffitiLayerData>> supplier) {
         this.unexpectedExitLayersSupplier = supplier;
+    }
+
+    public void setUnexpectedExitSaveSupplier(Supplier<PendingExitSave> supplier) {
+        this.unexpectedExitSaveSupplier = supplier;
     }
 
     public GraffitiWorldStore getWorldStore() {
@@ -382,7 +390,11 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                 && !worldStore.isServerDrawingOwnedBy(drawingId, getAuthenticatedPlayerUuid(), getAuthenticatedPlayerName())) {
             return false;
         }
-        return wsClient.sendDelete(drawingId) > 0;
+        int reqId = wsClient.sendDelete(drawingId);
+        if (reqId > 0) {
+            pendingDeleteRequestIds.put(reqId, drawingId);
+        }
+        return reqId > 0;
     }
 
     public enum SubmitResult {
@@ -496,6 +508,8 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
 
     /** requestId отправленных правок → id рисунка (чтобы при ошибке вернуть прежнюю версию). */
     private final java.util.Map<Integer, Long> pendingEditRequestIds = new java.util.concurrent.ConcurrentHashMap<>();
+    /** requestId отправленных удалений → id рисунка (чтобы при ошибке снять скрытие). */
+    private final java.util.Map<Integer, Long> pendingDeleteRequestIds = new java.util.concurrent.ConcurrentHashMap<>();
 
     public static WorldContextManager getInstance() {
         return instance;
@@ -679,8 +693,29 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
     }
 
     private int tryAutoSaveActiveDrawingOnServerExit(String trigger) {
+        if (!isOnlineSynced()) {
+            return 0;
+        }
+        Supplier<PendingExitSave> saveSupplier = unexpectedExitSaveSupplier;
+        if (saveSupplier != null) {
+            PendingExitSave save = saveSupplier.get();
+            if (save == null || save.layers() == null || save.layers().isEmpty()) {
+                return 0;
+            }
+            int reqId = save.editDrawingId() > 0L
+                    ? submitEditReturningRequestId(save.editDrawingId(), save.layers())
+                    : submitDrawingReturningRequestId(save.layers());
+            if (reqId > 0) {
+                LOGGER.info("Auto-saving unsaved graffiti {} ({} layers, reqId={}) on {}",
+                        save.editDrawingId() > 0L ? "edit" : "drawing", save.layers().size(), reqId, trigger);
+                return reqId;
+            }
+            LOGGER.warn("Failed to auto-save unsaved graffiti ({} layers, status={}) on {}",
+                    save.layers().size(), reqId, trigger);
+            return 0;
+        }
         Supplier<List<GraffitiLayerData>> supplier = unexpectedExitLayersSupplier;
-        if (supplier == null || !isOnlineSynced()) {
+        if (supplier == null) {
             return 0;
         }
         List<GraffitiLayerData> layers = supplier.get();
@@ -1282,6 +1317,8 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         lastServerErrorRawMessage = "";
         lastSubscribedCenter = null;
         pendingAdminRequestIds.clear();
+        pendingEditRequestIds.clear();
+        pendingDeleteRequestIds.clear();
         knownWhitelistNames.clear();
         knownMirrors.clear();
         worldStore.clearAll();
@@ -1367,6 +1404,10 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                 worldStore.removePendingUpload(requestId);
             }
             String safeMsg = message == null ? "" : message;
+            Long failedDelete = requestId > 0 ? pendingDeleteRequestIds.remove(requestId) : null;
+            if (failedDelete != null) {
+                worldStore.setHiddenTarget(null);
+            }
             Long failedEdit = requestId > 0 ? pendingEditRequestIds.remove(requestId) : null;
             if (failedEdit != null) {
                 // Правка не принята — возвращаем прежнюю версию рисунка на место.
@@ -1483,7 +1524,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             case 12 -> Component.translatable("graffiti.chat.error.unknown_room_code");
             case 13 -> Component.translatable("graffiti.chat.error.host_offline");
             case 14 -> Component.translatable("graffiti.chat.error.node_busy");
-            default -> Component.translatable("graffiti.chat.error.generic", msg);
+            default -> Component.translatable("graffiti.chat.error.generic", GraffitiE2E.sanitizeDisplayText(msg));
         };
     }
 
@@ -1494,6 +1535,8 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             lastSubscribedCenter = null;
             adminRole = false;
             pendingAdminRequestIds.clear();
+            pendingEditRequestIds.clear();
+            pendingDeleteRequestIds.clear();
             knownWhitelistNames.clear();
             knownMirrors.clear();
             worldStore.clearServerAndPending();
@@ -1525,6 +1568,11 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                     .withStyle(ChatFormatting.GOLD));
             long now = System.currentTimeMillis();
             for (GraffitiProtocol.DeletedEntry e : ack.entries()) {
+                if (e.drawingId() <= 0L) {
+                    continue;
+                }
+                String safeAuthor = GraffitiE2E.sanitizeDisplayText(e.authorName());
+                String safeDeletedBy = GraffitiE2E.sanitizeDisplayText(e.deletedByName());
                 String command = "/graffiti restore " + e.drawingId();
                 Component button = Component.translatable("graffiti.chat.restore.button")
                         .withStyle(style -> style
@@ -1533,7 +1581,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                                 .withHoverEvent(new net.minecraft.network.chat.HoverEvent.ShowText(
                                         Component.translatable("graffiti.chat.restore.button_hover", e.drawingId()))));
                 sendSystemChat(Component.translatable("graffiti.chat.restore.entry",
-                                e.drawingId(), e.authorName(), e.deletedByName(), formatAgo(now - e.deletedAtMs()),
+                                e.drawingId(), safeAuthor, safeDeletedBy, formatAgo(now - e.deletedAtMs()),
                                 e.centerX(), e.centerY(), e.centerZ(), e.sizeX(), e.sizeY(), e.sizeZ())
                         .withStyle(ChatFormatting.GRAY)
                         .append(" ")
@@ -1577,7 +1625,12 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
 
     @Override
     public void onDeleteAck(int requestId, long drawingId) {
-        runOnClientThread(() -> worldStore.removeServerDrawing(drawingId));
+        runOnClientThread(() -> {
+            if (requestId > 0) {
+                pendingDeleteRequestIds.remove(requestId);
+            }
+            worldStore.removeServerDrawing(drawingId);
+        });
     }
 
     @Override
@@ -1591,26 +1644,29 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             pendingAdminRequestIds.remove(requestId);
             switch (ack.action()) {
                 case GraffitiProtocol.ADMIN_ACTION_ADD -> {
-                    upsertKnownWhitelistName(ack.targetName());
+                    String safeTarget = GraffitiE2E.sanitizeDisplayText(ack.targetName());
+                    upsertKnownWhitelistName(safeTarget);
                     String key = ack.changed()
                             ? "graffiti.chat.whitelist.added"
                             : "graffiti.chat.whitelist.already_present";
                     ChatFormatting color = ack.changed() ? ChatFormatting.GREEN : ChatFormatting.YELLOW;
-                    sendSystemChat(Component.translatable(key, ack.targetName()).withStyle(color));
+                    sendSystemChat(Component.translatable(key, safeTarget).withStyle(color));
                 }
                 case GraffitiProtocol.ADMIN_ACTION_REMOVE -> {
-                    removeKnownWhitelistName(ack.targetName());
+                    String safeTarget = GraffitiE2E.sanitizeDisplayText(ack.targetName());
+                    removeKnownWhitelistName(safeTarget);
                     Component msg = ack.kickedClients() > 0
                             ? Component.translatable("graffiti.chat.whitelist.removed_kicked",
-                            ack.targetName(), ack.kickedClients())
-                            : Component.translatable("graffiti.chat.whitelist.removed", ack.targetName());
+                            safeTarget, ack.kickedClients())
+                            : Component.translatable("graffiti.chat.whitelist.removed", safeTarget);
                     sendSystemChat(msg.copy().withStyle(ChatFormatting.YELLOW));
                 }
                 case GraffitiProtocol.ADMIN_ACTION_LIST -> {
                     List<String> names = new ArrayList<>(ack.entries().size());
                     for (GraffitiProtocol.WhitelistEntry entry : ack.entries()) {
-                        if (entry.name() != null && !entry.name().isBlank()) {
-                            names.add(entry.name());
+                        String safeEntry = GraffitiE2E.sanitizeDisplayText(entry.name());
+                        if (!safeEntry.isBlank()) {
+                            names.add(safeEntry);
                         }
                     }
                     names.sort(String.CASE_INSENSITIVE_ORDER);
@@ -1640,7 +1696,7 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
             synchronized (knownMirrors) {
                 knownMirrors.clear();
                 for (GraffitiProtocol.MirrorServer srv : ack.servers()) {
-                    knownMirrors.put(srv.name(), srv.addresses());
+                    knownMirrors.put(GraffitiE2E.sanitizeDisplayText(srv.name()), sanitizeList(srv.addresses()));
                 }
             }
 
@@ -1657,30 +1713,32 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                 worldContextReadyAtMs = System.currentTimeMillis();
             }
 
+            String safeServer = GraffitiE2E.sanitizeDisplayText(ack.targetServer());
+            List<String> safeAddrs = sanitizeList(ack.addresses());
             switch (ack.action()) {
                 case GraffitiProtocol.ADMIN_ACTION_ADD -> {
                     if (ack.changed()) {
                         sendSystemChat(Component.translatable("graffiti.chat.mirror.added",
-                                ack.targetServer(), String.join(", ", ack.addresses()))
+                                safeServer, String.join(", ", safeAddrs))
                                 .withStyle(ChatFormatting.GREEN));
                     } else {
                         sendSystemChat(Component.translatable("graffiti.chat.mirror.already_present",
-                                ack.targetServer())
+                                safeServer)
                                 .withStyle(ChatFormatting.YELLOW));
                     }
                 }
                 case GraffitiProtocol.ADMIN_ACTION_REMOVE -> {
                     if (!ack.changed()) {
                         sendSystemChat(Component.translatable("graffiti.chat.mirror.none_removed",
-                                ack.targetServer())
+                                safeServer)
                                 .withStyle(ChatFormatting.YELLOW));
                     } else {
-                        String joined = String.join(", ", ack.addresses());
+                        String joined = String.join(", ", safeAddrs);
                         Component msg = ack.affectedClients() > 0
                                 ? Component.translatable("graffiti.chat.mirror.removed_invalidated",
-                                ack.targetServer(), joined, ack.affectedClients())
+                                safeServer, joined, ack.affectedClients())
                                 : Component.translatable("graffiti.chat.mirror.removed",
-                                ack.targetServer(), joined);
+                                safeServer, joined);
                         sendSystemChat(msg.copy().withStyle(ChatFormatting.YELLOW));
                     }
                 }
@@ -1692,9 +1750,9 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
                                 .withStyle(ChatFormatting.GRAY));
                     } else {
                         for (GraffitiProtocol.MirrorServer srv : ack.servers()) {
-                            sendSystemChat(Component.literal(" - " + srv.name() + ": ")
+                            sendSystemChat(Component.literal(" - " + GraffitiE2E.sanitizeDisplayText(srv.name()) + ": ")
                                     .withStyle(ChatFormatting.GREEN)
-                                    .append(Component.literal(String.join(", ", srv.addresses()))
+                                    .append(Component.literal(String.join(", ", sanitizeList(srv.addresses())))
                                             .withStyle(ChatFormatting.WHITE)));
                         }
                     }
@@ -1722,6 +1780,17 @@ public final class WorldContextManager implements GraffitiWsClient.Listener {
         synchronized (knownWhitelistNames) {
             knownWhitelistNames.removeIf(existing -> existing.equalsIgnoreCase(name));
         }
+    }
+
+    private static List<String> sanitizeList(List<String> items) {
+        if (items == null || items.isEmpty()) {
+            return List.of();
+        }
+        List<String> out = new ArrayList<>(items.size());
+        for (String item : items) {
+            out.add(GraffitiE2E.sanitizeDisplayText(item));
+        }
+        return out;
     }
 
     private static void sendSystemChat(Component component) {

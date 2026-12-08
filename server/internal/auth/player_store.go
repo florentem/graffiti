@@ -109,22 +109,32 @@ func (s *playerListStore) Add(uuid, name string) (PlayerEntry, bool, error) {
 	if existed {
 		entry.AddedAt = prev.AddedAt
 		if prev.Name != "" {
-			delete(s.byName, strings.ToLower(prev.Name))
+			oldKey := strings.ToLower(prev.Name)
+			if owner, ok := s.byName[oldKey]; ok && owner == canonUUID {
+				delete(s.byName, oldKey)
+			}
 		}
 	}
 
+	newKey := strings.ToLower(cleanName)
+	prevNameOwner, hadPrevNameOwner := s.byName[newKey]
+
 	s.byUUID[canonUUID] = entry
-	s.byName[strings.ToLower(cleanName)] = canonUUID
+	s.byName[newKey] = canonUUID
 
 	if err := s.saveLocked(); err != nil {
 		if existed {
 			s.byUUID[canonUUID] = prev
-			if prev.Name != "" {
-				s.byName[strings.ToLower(prev.Name)] = canonUUID
-			}
 		} else {
 			delete(s.byUUID, canonUUID)
-			delete(s.byName, strings.ToLower(cleanName))
+		}
+		if hadPrevNameOwner {
+			s.byName[newKey] = prevNameOwner
+		} else {
+			delete(s.byName, newKey)
+		}
+		if existed && prev.Name != "" {
+			s.byName[strings.ToLower(prev.Name)] = canonUUID
 		}
 		return PlayerEntry{}, false, err
 	}
@@ -200,15 +210,32 @@ func (s *playerListStore) RefreshName(uuid, currentName string) error {
 	if !ok || entry.Name == cleanName {
 		return nil
 	}
-	oldName := entry.Name
-	if oldName != "" {
-		delete(s.byName, strings.ToLower(oldName))
+	prev := entry
+	oldKey := strings.ToLower(entry.Name)
+	if entry.Name != "" {
+		if owner, ok := s.byName[oldKey]; ok && owner == canonUUID {
+			delete(s.byName, oldKey)
+		}
 	}
+	newKey := strings.ToLower(cleanName)
+	prevNameOwner, hadPrevNameOwner := s.byName[newKey]
 	entry.Name = cleanName
 	entry.UpdatedAt = time.Now().Unix()
 	s.byUUID[canonUUID] = entry
-	s.byName[strings.ToLower(cleanName)] = canonUUID
-	return s.saveLocked()
+	s.byName[newKey] = canonUUID
+	if err := s.saveLocked(); err != nil {
+		s.byUUID[canonUUID] = prev
+		if hadPrevNameOwner {
+			s.byName[newKey] = prevNameOwner
+		} else {
+			delete(s.byName, newKey)
+		}
+		if prev.Name != "" {
+			s.byName[oldKey] = canonUUID
+		}
+		return err
+	}
+	return nil
 }
 
 // List возвращает отсортированный по имени список записей.

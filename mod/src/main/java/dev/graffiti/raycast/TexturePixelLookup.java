@@ -165,16 +165,20 @@ public final class TexturePixelLookup {
         try {
             TextureContents contents = TextureContents.load(client.getResourceManager(), texId);
             if (contents != null && contents.image() != null && !contents.image().isClosed()) {
-                if (LOADED_DIRECT_IMAGES.size() >= MAX_DIRECT_IMAGES) {
-                    clear();
-                }
-                LOADED_DIRECT_IMAGES.put(texId, new CachedDirectImage(contents.image()));
+                cacheDirectImage(texId, new CachedDirectImage(contents.image()));
                 return contents.image();
             }
         } catch (Exception ignored) {
         }
-        LOADED_DIRECT_IMAGES.put(texId, MISSING);
+        cacheDirectImage(texId, MISSING);
         return null;
+    }
+
+    private static void cacheDirectImage(Identifier texId, CachedDirectImage entry) {
+        if (LOADED_DIRECT_IMAGES.size() >= MAX_DIRECT_IMAGES) {
+            clear();
+        }
+        LOADED_DIRECT_IMAGES.put(texId, entry);
     }
 
     private static float wrapUnitUv(float uv) {

@@ -96,18 +96,24 @@ func hkdfSHA256(salt, ikm, info []byte, outLen int) []byte {
 	extract := hmac.New(sha256.New, salt)
 	extract.Write(ikm)
 	prk := extract.Sum(nil)
+	defer clear(prk)
 
-	okm := make([]byte, 0, outLen)
+	okm := make([]byte, outLen)
 	var prev []byte
-	for counter := byte(1); len(okm) < outLen; counter++ {
+	offset := 0
+	for counter := byte(1); offset < outLen; counter++ {
 		exp := hmac.New(sha256.New, prk)
 		exp.Write(prev)
 		exp.Write(info)
 		exp.Write([]byte{counter})
-		prev = exp.Sum(nil)
-		okm = append(okm, prev...)
+		next := exp.Sum(nil)
+		clear(prev)
+		prev = next
+		n := copy(okm[offset:], prev)
+		offset += n
 	}
-	return okm[:outLen]
+	clear(prev)
+	return okm
 }
 
 // Session выполняет шифрование/расшифровку кадров E2E-сессии поверх AES-256-GCM.
@@ -148,6 +154,7 @@ func newSessionFromSharedSecret(
 	roomCode string,
 	clientMinVer, clientMaxVer, selectedVer uint16,
 ) (*Session, error) {
+	defer clear(sharedSecret)
 	if isAllZero(sharedSecret) {
 		return nil, errors.New("invalid X25519 shared secret")
 	}
@@ -155,9 +162,11 @@ func newSessionFromSharedSecret(
 	saltHash.Write(clientRandom)
 	saltHash.Write(serverRandom)
 	salt := saltHash.Sum(nil)
+	defer clear(salt)
 
 	info := buildKeyInfo(nodePub, clientEcdhPub, serverEcdhPub, roomCode)
 	okm := hkdfSHA256(salt, sharedSecret, info, 72)
+	defer clear(okm)
 
 	c2nKey := okm[0:32]
 	n2cKey := okm[32:64]
@@ -249,6 +258,7 @@ func AcceptHandshake(
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("ECDH failed: %w", err)
 	}
+	defer clear(shared)
 
 	serverRandom = make([]byte, E2ERandomSize)
 	if _, err := io.ReadFull(rand.Reader, serverRandom); err != nil {
@@ -327,6 +337,7 @@ func (ci *ClientInitiator) Complete(nodePub, serverEcdhPub, serverRandom, sig []
 	if err != nil {
 		return nil, fmt.Errorf("client ECDH failed: %w", err)
 	}
+	defer clear(shared)
 	return newSessionFromSharedSecret(
 		false, shared, nodePub, ci.ClientEcdhPub, ci.ClientRandom, serverEcdhPub, serverRandom,
 		ci.RoomCode, ci.ClientMinVer, ci.ClientMaxVer, selectedVer,

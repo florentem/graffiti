@@ -22,7 +22,8 @@ public final class ExternalWorldIdCodec {
 
     private static final byte XAERO_OPCODE_LEVEL_MAP_PROPERTIES = 0x00;
     private static final int WORLDINFO_PACKET_ID = 0x2A;
-    private static final int MAX_WORLDINFO_LEN = 256;
+    private static final int MAX_WORLDINFO_LEN = 246; // "worldinfo:" (10) + 246 <= 256 UTF-8 protocol cap
+    private static final int MAX_CANONICAL_WORLDINFO_BYTES = 256;
 
     private ExternalWorldIdCodec() {
     }
@@ -122,8 +123,13 @@ public final class ExternalWorldIdCodec {
             return Optional.empty();
         }
         String value = new String(payload, start, len, StandardCharsets.UTF_8).trim();
-        if (value.isEmpty()) {
+        if (value.isEmpty() || ("worldinfo:" + value).getBytes(StandardCharsets.UTF_8).length > MAX_CANONICAL_WORLDINFO_BYTES) {
             return Optional.empty();
+        }
+        for (int i = 0; i < value.length(); i++) {
+            if (Character.isISOControl(value.charAt(i))) {
+                return Optional.empty();
+            }
         }
         return Optional.of(value);
     }

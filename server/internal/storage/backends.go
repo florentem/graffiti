@@ -13,6 +13,7 @@ var (
 	ErrBackendNotFound    = errors.New("backend not found")
 	ErrBackendMergeSame   = errors.New("cannot merge a backend into itself")
 	ErrBackendDiffServers = errors.New("backends belong to different logical servers")
+	ErrLimitBackends      = errors.New("backend limit reached for this server")
 )
 
 // ChunkFingerprint хранит отпечаток одного чанка (алгоритм Bobby).
@@ -192,13 +193,6 @@ func (s *Store) RecordFingerprints(
 			if cand.id == backendID {
 				continue
 			}
-			nonMatch, err := isNonMatchingTx(ctx, tx, backendID, cand.id)
-			if err != nil {
-				return FingerprintCheckResult{}, seenMatch, seenMismatch, err
-			}
-			if nonMatch {
-				continue
-			}
 			cm, cmm, err := compareFingerprintsTx(ctx, tx, cand.id, dimensionID, validFPs)
 			if err != nil {
 				return FingerprintCheckResult{}, seenMatch, seenMismatch, err
@@ -230,11 +224,6 @@ func (s *Store) RecordFingerprints(
 				return FingerprintCheckResult{}, seenMatch, seenMismatch, err
 			}
 			method = "fingerprint_split"
-		}
-		if trusted {
-			if err := markNonMatchingTx(ctx, tx, backendID, newID); err != nil {
-				return FingerprintCheckResult{}, seenMatch, seenMismatch, err
-			}
 		}
 		if err := recordFingerprintsTx(ctx, tx, newID, dimensionID, validFPs, playerUUID, trusted, minConsensus, now); err != nil {
 			return FingerprintCheckResult{}, seenMatch, seenMismatch, err
@@ -281,7 +270,7 @@ INNER JOIN servers s ON s.id = b.server_id
 	}
 	query += ` ORDER BY s.name ASC, b.id ASC`
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.readDB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -453,7 +442,7 @@ func (s *Store) MergeBackends(ctx context.Context, sourceID, targetID int64) (in
 // GetBackendName возвращает актуальное имя бэкенда.
 func (s *Store) GetBackendName(ctx context.Context, backendID int64) (string, error) {
 	var name string
-	err := s.db.QueryRowContext(ctx, `SELECT name FROM backends WHERE id = ?`, backendID).Scan(&name)
+	err := s.readDB().QueryRowContext(ctx, `SELECT name FROM backends WHERE id = ?`, backendID).Scan(&name)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrBackendNotFound
 	}
@@ -600,21 +589,21 @@ func resolveByExternalIDTx(
 		return c.id, c.name, "external_id_unique_seed_attach", false, nil
 	}
 
-	maxBackends := req.MaxBackendsPerServer
-	if maxBackends <= 0 {
-		maxBackends = 64
-	}
-	if !req.TrustedWriter && len(candidates) > 0 {
+	maxBackends := normalizeMaxBackends(req.MaxBackendsPerServer)
+	if !req.TrustedWriter {
 		totalBackends, err := countServerBackendsTx(ctx, tx, serverID)
 		if err != nil {
 			return 0, "", "", false, err
 		}
 		if totalBackends >= maxBackends {
-			fallback := candidates[0]
-			if len(freeCandidates) > 0 {
-				fallback = freeCandidates[0]
+			if len(candidates) > 0 {
+				fallback := candidates[0]
+				if len(freeCandidates) > 0 {
+					fallback = freeCandidates[0]
+				}
+				return fallback.id, fallback.name, "external_id_cap_fallback", true, nil
 			}
-			return fallback.id, fallback.name, "external_id_cap_fallback", true, nil
+			return 0, "", "", false, fmt.Errorf("%w (%d/%d)", ErrLimitBackends, totalBackends, maxBackends)
 		}
 	}
 
@@ -640,7 +629,13 @@ func resolveBySeedAndFingerprintsTx(
 	if err != nil {
 		return 0, "", "", false, err
 	}
+	maxBackends := normalizeMaxBackends(req.MaxBackendsPerServer)
 	if len(candidates) == 0 {
+		if !req.TrustedWriter {
+			if err := enforceBackendLimitTx(ctx, tx, serverID, maxBackends); err != nil {
+				return 0, "", "", false, err
+			}
+		}
 		newID, newName, err := createBackendTx(ctx, tx, serverID, req.BiomeZoomSeed, now)
 		if err != nil {
 			return 0, "", "", false, err
@@ -691,6 +686,11 @@ func resolveBySeedAndFingerprintsTx(
 	if !req.TrustedWriter && leastBad != nil {
 		// Не даём одному не-админу создавать новый бэкенд и загрязнять отпечатки при рассинхроне.
 		return leastBad.id, leastBad.name, "seed_unverified_fallback", true, nil
+	}
+	if !req.TrustedWriter {
+		if err := enforceBackendLimitTx(ctx, tx, serverID, maxBackends); err != nil {
+			return 0, "", "", false, err
+		}
 	}
 
 	newID, newName, err := createBackendTx(ctx, tx, serverID, req.BiomeZoomSeed, now)
@@ -813,6 +813,24 @@ func compareFingerprintsTx(ctx context.Context, tx *sql.Tx, backendID int64, dim
 	return matching, mismatching, nil
 }
 
+func normalizeMaxBackends(limit int) int {
+	if limit <= 0 {
+		return 64
+	}
+	return limit
+}
+
+func enforceBackendLimitTx(ctx context.Context, tx *sql.Tx, serverID int64, maxBackends int) error {
+	total, err := countServerBackendsTx(ctx, tx, serverID)
+	if err != nil {
+		return err
+	}
+	if total >= maxBackends {
+		return fmt.Errorf("%w (%d/%d)", ErrLimitBackends, total, maxBackends)
+	}
+	return nil
+}
+
 func countServerBackendsTx(ctx context.Context, tx *sql.Tx, serverID int64) (int, error) {
 	var cnt int
 	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM backends WHERE server_id = ?`, serverID).Scan(&cnt)
@@ -842,14 +860,14 @@ func recordFingerprintsTx(
 	var existingVotes int
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM backend_fingerprint_votes
-		WHERE backend_id = ? AND dimension_id = ? AND player_uuid = ?
-	`, backendID, dimensionID, playerKey).Scan(&existingVotes); err != nil {
+		WHERE backend_id = ? AND player_uuid = ?
+	`, backendID, playerKey).Scan(&existingVotes); err != nil {
 		return err
 	}
 
 	checkCanonicalStmt, err := tx.PrepareContext(ctx, `
 		SELECT 1 FROM backend_fingerprints
-		WHERE backend_id = ? AND dimension_id = ? AND chunk_x = ? AND chunk_z = ? AND fingerprint = ?
+		WHERE backend_id = ? AND dimension_id = ? AND chunk_x = ? AND chunk_z = ?
 		LIMIT 1
 	`)
 	if err != nil {
@@ -900,9 +918,18 @@ func recordFingerprintsTx(
 	}
 	defer func() { _ = promoteStmt.Close() }()
 
+	pruneVotesStmt, err := tx.PrepareContext(ctx, `
+		DELETE FROM backend_fingerprint_votes
+		WHERE backend_id = ? AND dimension_id = ? AND chunk_x = ? AND chunk_z = ?
+	`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = pruneVotesStmt.Close() }()
+
 	for _, fp := range fps {
 		var canonicalKnown int
-		if cErr := checkCanonicalStmt.QueryRowContext(ctx, backendID, dimensionID, fp.ChunkX, fp.ChunkZ, fp.Hash).Scan(&canonicalKnown); cErr == nil {
+		if cErr := checkCanonicalStmt.QueryRowContext(ctx, backendID, dimensionID, fp.ChunkX, fp.ChunkZ).Scan(&canonicalKnown); cErr == nil {
 			continue
 		} else if !errors.Is(cErr, sql.ErrNoRows) {
 			return cErr
@@ -959,6 +986,9 @@ func recordFingerprintsTx(
 			if _, err := promoteStmt.ExecContext(ctx, backendID, dimensionID, fp.ChunkX, fp.ChunkZ, topHash, now); err != nil {
 				return err
 			}
+			if _, err := pruneVotesStmt.ExecContext(ctx, backendID, dimensionID, fp.ChunkX, fp.ChunkZ); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -983,26 +1013,6 @@ func insertCanonicalFingerprintsTx(ctx context.Context, tx *sql.Tx, backendID in
 		}
 	}
 	return nil
-}
-
-func isNonMatchingTx(ctx context.Context, tx *sql.Tx, a, b int64) (bool, error) {
-	if a > b {
-		a, b = b, a
-	}
-	var cnt int
-	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM backend_non_matching WHERE backend_a = ? AND backend_b = ?`, a, b).Scan(&cnt)
-	return cnt > 0, err
-}
-
-func markNonMatchingTx(ctx context.Context, tx *sql.Tx, a, b int64) error {
-	if a == b {
-		return nil
-	}
-	if a > b {
-		a, b = b, a
-	}
-	_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO backend_non_matching(backend_a, backend_b) VALUES (?, ?)`, a, b)
-	return err
 }
 
 func filterValidFingerprints(fps []ChunkFingerprint) []ChunkFingerprint {

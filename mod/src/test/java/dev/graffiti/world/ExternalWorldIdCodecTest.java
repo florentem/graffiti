@@ -70,4 +70,31 @@ class ExternalWorldIdCodecTest {
         assertTrue(ExternalWorldIdCodec.parseWorldInfoWorldId(ExternalWorldIdCodec.WORLDINFO_QUERY_PACKET).isEmpty());
         assertTrue(ExternalWorldIdCodec.parse("unknown:channel", modern).isEmpty());
     }
+
+    @Test
+    void enforcesCanonical256ByteCapAndRejectsControlChars() {
+        byte[] okId = "a".repeat(246).getBytes(StandardCharsets.UTF_8);
+        byte[] okPkt = new byte[3 + okId.length];
+        okPkt[0] = 0x00;
+        okPkt[1] = 0x2A;
+        okPkt[2] = (byte) okId.length;
+        System.arraycopy(okId, 0, okPkt, 3, okId.length);
+        assertTrue(ExternalWorldIdCodec.parseWorldInfoWorldId(okPkt).isPresent());
+
+        byte[] tooLongId = "a".repeat(247).getBytes(StandardCharsets.UTF_8);
+        byte[] longPkt = new byte[3 + tooLongId.length];
+        longPkt[0] = 0x00;
+        longPkt[1] = 0x2A;
+        longPkt[2] = (byte) tooLongId.length;
+        System.arraycopy(tooLongId, 0, longPkt, 3, tooLongId.length);
+        assertTrue(ExternalWorldIdCodec.parseWorldInfoWorldId(longPkt).isEmpty());
+
+        byte[] ctrlId = "world\nline".getBytes(StandardCharsets.UTF_8);
+        byte[] ctrlPkt = new byte[3 + ctrlId.length];
+        ctrlPkt[0] = 0x00;
+        ctrlPkt[1] = 0x2A;
+        ctrlPkt[2] = (byte) ctrlId.length;
+        System.arraycopy(ctrlId, 0, ctrlPkt, 3, ctrlId.length);
+        assertTrue(ExternalWorldIdCodec.parseWorldInfoWorldId(ctrlPkt).isEmpty());
+    }
 }

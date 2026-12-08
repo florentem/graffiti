@@ -204,6 +204,9 @@ class WorldContextManagerTest {
                         } else if (f.type() == GraffitiProtocol.MSG_CREATE) {
                             writeEncryptedFrame(out, e2e, encodeCreateAck(f.requestId(), 500L, 99L));
                             autoCreateReceived.countDown();
+                        } else if (f.type() == GraffitiProtocol.MSG_EDIT) {
+                            writeEncryptedFrame(out, e2e, encodeEditAck(f.requestId(), 101L, 100L));
+                            autoCreateReceived.countDown();
                         }
                     }
                 } catch (Exception ignored) {
@@ -263,23 +266,31 @@ class WorldContextManagerTest {
                 assertTrue(mgr.deleteDrawing(false, 101L));
                 assertTrue(deleteReceived.await(3, TimeUnit.SECONDS));
 
-                // Simulate unexpected level clear / server kick while an unsaved drawing is open.
+                // Verify server error formatting sanitizes control chars / formatting codes.
+                String sanitizedErr = WorldContextManager.formatPlayerError(99, "§4Evil\u202EText\nline").getString();
+                assertFalse(sanitizedErr.contains("§"));
+                assertFalse(sanitizedErr.contains("\u202E"));
+                assertFalse(sanitizedErr.contains("\n"));
+
+                // Simulate unexpected level clear / server kick while editing an existing server drawing:
+                // must send MsgEdit (not MsgCreate) and close gracefully on MsgEditAck.
                 GraffitiLayerData unsaved = GraffitiLayerData.fromQuadVerts48(
                         "live:0", 0L, 0L, "", new BlockPos(5, 64, 5), 0, 2, qv, 16, 16, 1L, px, 1L);
-                mgr.setUnexpectedExitLayersSupplier(() -> List.of(unsaved));
+                mgr.setUnexpectedExitSaveSupplier(() -> new WorldContextManager.PendingExitSave(101L, List.of(unsaved)));
 
                 WorldContextManager.onLevelCleared();
                 mgr.triggerDisconnectFlushForTest("kicked from mc server");
 
                 assertTrue(autoCreateReceived.await(3, TimeUnit.SECONDS),
-                        "Unsaved drawing must be uploaded to server on level clear / kick");
+                        "Unsaved edit must be uploaded to server on level clear / kick");
                 long waitDc = System.currentTimeMillis() + 3000L;
                 while (mgr.getWsClientForTest().getState() != GraffitiWsClient.ConnectionState.DISCONNECTED
                         && System.currentTimeMillis() < waitDc) {
                     Thread.sleep(15);
                 }
                 assertEquals(GraffitiWsClient.ConnectionState.DISCONNECTED, mgr.getWsClientForTest().getState());
-                assertTrue(serverReceivedTypes.contains(GraffitiProtocol.MSG_CREATE));
+                assertTrue(serverReceivedTypes.contains(GraffitiProtocol.MSG_EDIT));
+                assertFalse(serverReceivedTypes.contains(GraffitiProtocol.MSG_CREATE));
             } finally {
                 mgr.getWsClientForTest().shutdown();
             }
@@ -587,6 +598,18 @@ class WorldContextManagerTest {
         out.writeLong(drawingId);
         out.writeLong(seq);
         out.writeLong(System.currentTimeMillis());
+        return b.toByteArray();
+    }
+
+    private static byte[] encodeEditAck(int reqId, long drawingId, long seq) throws IOException {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        var out = new DataOutputStream(b);
+        out.writeShort(GraffitiProtocol.PROTOCOL_VERSION);
+        out.writeByte(GraffitiProtocol.MSG_EDIT_ACK);
+        out.writeByte(0);
+        out.writeInt(reqId);
+        out.writeLong(drawingId);
+        out.writeLong(seq);
         return b.toByteArray();
     }
 }

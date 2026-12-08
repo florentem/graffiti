@@ -96,6 +96,9 @@ func (s *Store) Resolve(rawAddr string) (serverName string, normalizedAddr strin
 	return name, norm, exists
 }
 
+// MaxAddressesPerServer bounds how many normalized addresses can map to a single logical server.
+const MaxAddressesPerServer = 64
+
 // Add добавляет одно или несколько зеркал логическому серверу (создаёт его при отсутствии).
 func (s *Store) Add(serverName string, rawAddrs []string) ([]string, error) {
 	name := strings.TrimSpace(serverName)
@@ -128,6 +131,15 @@ func (s *Store) Add(serverName string, rawAddrs []string) ([]string, error) {
 	set := make(map[string]struct{}, len(existing)+len(normalized))
 	for _, e := range existing {
 		set[e] = struct{}{}
+	}
+	pendingNew := 0
+	for _, norm := range normalized {
+		if _, ok := set[norm]; !ok {
+			pendingNew++
+		}
+	}
+	if len(set)+pendingNew > MaxAddressesPerServer {
+		return nil, fmt.Errorf("server %q cannot exceed %d mirror addresses", name, MaxAddressesPerServer)
 	}
 	var added []string
 	for _, norm := range normalized {

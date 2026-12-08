@@ -55,6 +55,7 @@ public final class SelectionController {
                 resolveConfiguredKeyCode(config.getSelectionKey()),
                 KEY_CATEGORY));
         this.worldContextManager.setUnexpectedExitLayersSupplier(this::consumeUnsavedDrawingOnUnexpectedExit);
+        this.worldContextManager.setUnexpectedExitSaveSupplier(this::consumeUnsavedSaveOnUnexpectedExit);
         instance = this;
     }
 
@@ -143,6 +144,11 @@ public final class SelectionController {
     }
 
     public List<GraffitiLayerData> consumeUnsavedDrawingOnUnexpectedExit() {
+        WorldContextManager.PendingExitSave save = consumeUnsavedSaveOnUnexpectedExit();
+        return save == null ? List.of() : save.layers();
+    }
+
+    public WorldContextManager.PendingExitSave consumeUnsavedSaveOnUnexpectedExit() {
         GraffitiDrawingScreen screen = activeDrawingScreen;
         if (screen == null) {
             Minecraft mc = Minecraft.getInstance();
@@ -151,9 +157,9 @@ public final class SelectionController {
             }
         }
         if (screen == null) {
-            return List.of();
+            return null;
         }
-        return screen.consumeUnsavedLayersForDisconnect();
+        return screen.consumeUnsavedSaveForDisconnect();
     }
 
     public Optional<String> getSyncUnavailableWarning() {

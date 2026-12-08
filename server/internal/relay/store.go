@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -113,10 +114,10 @@ type Store struct {
 
 // OpenStore открывает relay.db, настраивает WAL, применяет схему и загружает/создаёт секрет HMAC IP.
 func OpenStore(ctx context.Context, dbPath string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create relay db dir: %w", err)
 	}
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)", dbPath)
+	dsn := e2e.BuildSQLiteURIDSN(dbPath, "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)")
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open relay sqlite: %w", err)
@@ -127,6 +128,9 @@ func OpenStore(ctx context.Context, dbPath string) (*Store, error) {
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping relay sqlite: %w", err)
+	}
+	if runtime.GOOS != "windows" && dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file::memory:") {
+		_ = os.Chmod(dbPath, 0o600)
 	}
 	for _, p := range []string{
 		"PRAGMA journal_mode = WAL;",
@@ -149,6 +153,9 @@ func OpenStore(ctx context.Context, dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	nowMs := time.Now().UnixMilli()
+	_ = purgeExpiredPendingDB(ctx, db, nowMs)
+	_ = purgeOldAuditDB(ctx, db, nowMs)
 	roDB, err := e2e.OpenReadOnlySQLite(ctx, dbPath)
 	if err != nil {
 		_ = db.Close()
@@ -630,10 +637,10 @@ func (s *Store) ResolveSelector(ctx context.Context, selector string) (NodeRecor
 		return rec, nil
 	}
 
-	if len(lower) < 4 {
+	if len(lower) < 4 || !isHexPrefix(lower) {
 		return NodeRecord{}, ErrNotFound
 	}
-	rows, err := s.db.QueryContext(ctx, selectNodeBase+` WHERE node_id LIKE ?`, lower+"%")
+	rows, err := s.readDB().QueryContext(ctx, selectNodeBase+` WHERE node_id LIKE ? ESCAPE '\'`, escapeLikePrefix(lower)+"%")
 	if err != nil {
 		return NodeRecord{}, err
 	}
@@ -1065,9 +1072,9 @@ func (s *Store) ListNodes(ctx context.Context, statusFilter string) ([]NodeRecor
 	)
 	filter := strings.ToLower(strings.TrimSpace(statusFilter))
 	if filter == "" || filter == "all" {
-		rows, err = s.db.QueryContext(ctx, selectNodeBase+` ORDER BY updated_at_ms DESC`)
+		rows, err = s.readDB().QueryContext(ctx, selectNodeBase+` ORDER BY updated_at_ms DESC`)
 	} else {
-		rows, err = s.db.QueryContext(ctx, selectNodeBase+` WHERE status = ? ORDER BY updated_at_ms DESC`, filter)
+		rows, err = s.readDB().QueryContext(ctx, selectNodeBase+` WHERE status = ? ORDER BY updated_at_ms DESC`, filter)
 	}
 	if err != nil {
 		return nil, err
@@ -1087,7 +1094,8 @@ func (s *Store) ListNodes(ctx context.Context, statusFilter string) ([]NodeRecor
 
 // ListPending возвращает как новые заявки (status='pending'), так и ожидающие обновления одобренных узлов.
 func (s *Store) ListPending(ctx context.Context) ([]NodeRecord, error) {
-	rows, err := s.db.QueryContext(ctx,
+	_ = purgeExpiredPendingDB(ctx, s.db, time.Now().UnixMilli())
+	rows, err := s.readDB().QueryContext(ctx,
 		selectNodeBase+` WHERE status = ? OR has_pending_update = 1 ORDER BY draft_submitted_at_ms ASC`,
 		StatusPending,
 	)
@@ -1112,7 +1120,7 @@ func (s *Store) ListAudit(ctx context.Context, nodeID string, limit int) ([]Audi
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 		SELECT id, node_id, action, actor, details_json, remote_ip, created_at_ms
 		FROM node_audit WHERE node_id = ? ORDER BY id DESC LIMIT ?`,
 		nodeID, limit,
@@ -1219,6 +1227,8 @@ func countPendingByIPTx(ctx context.Context, tx *sql.Tx, limitIP string) (int, e
 	return n, err
 }
 
+const auditRetention = 90 * 24 * time.Hour
+
 func purgeExpiredPendingTx(ctx context.Context, tx *sql.Tx, nowMs int64) error {
 	cutoff := nowMs - int64(defaultPendingTTL/time.Millisecond)
 	_, err := tx.ExecContext(ctx, `
@@ -1227,6 +1237,47 @@ func purgeExpiredPendingTx(ctx context.Context, tx *sql.Tx, nowMs int64) error {
 		StatusPending, cutoff,
 	)
 	return err
+}
+
+func purgeExpiredPendingDB(ctx context.Context, db *sql.DB, nowMs int64) error {
+	if db == nil {
+		return nil
+	}
+	cutoff := nowMs - int64(defaultPendingTTL/time.Millisecond)
+	_, err := db.ExecContext(ctx, `
+		DELETE FROM nodes
+		WHERE status = ? AND approved_at_ms = 0 AND draft_submitted_at_ms > 0 AND draft_submitted_at_ms < ?`,
+		StatusPending, cutoff,
+	)
+	return err
+}
+
+func purgeOldAuditDB(ctx context.Context, db *sql.DB, nowMs int64) error {
+	if db == nil {
+		return nil
+	}
+	cutoff := nowMs - int64(auditRetention/time.Millisecond)
+	_, err := db.ExecContext(ctx, `
+		DELETE FROM node_audit
+		WHERE (created_at_ms > 0 AND created_at_ms < ?)
+		   OR node_id NOT IN (SELECT node_id FROM nodes)`,
+		cutoff,
+	)
+	return err
+}
+
+func isHexPrefix(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func escapeLikePrefix(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
 func generateUniqueCodeTx(ctx context.Context, tx *sql.Tx) (string, error) {

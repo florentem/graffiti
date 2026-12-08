@@ -67,7 +67,6 @@ public final class GraffitiWorldRenderer {
         DynamicTexture texture;
         RenderType renderType;
         RenderEntry[] batchEntries = new RenderEntry[256];
-        GraffitiLayerData[] batchLayers = new GraffitiLayerData[256];
         GraffitiAtlasPacker.Slot[] batchSlots = new GraffitiAtlasPacker.Slot[256];
         int[] batchLights = new int[256];
         int batchCount = 0;
@@ -76,16 +75,14 @@ public final class GraffitiWorldRenderer {
             this.texId = texId;
         }
 
-        void addToBatch(RenderEntry entry, GraffitiLayerData layer, GraffitiAtlasPacker.Slot slot, int packedLight) {
+        void addToBatch(RenderEntry entry, GraffitiAtlasPacker.Slot slot, int packedLight) {
             if (batchCount == batchEntries.length) {
                 int nextCap = batchEntries.length * 2;
                 batchEntries = Arrays.copyOf(batchEntries, nextCap);
-                batchLayers = Arrays.copyOf(batchLayers, nextCap);
                 batchSlots = Arrays.copyOf(batchSlots, nextCap);
                 batchLights = Arrays.copyOf(batchLights, nextCap);
             }
             batchEntries[batchCount] = entry;
-            batchLayers[batchCount] = layer;
             batchSlots[batchCount] = slot;
             batchLights[batchCount] = packedLight;
             batchCount++;
@@ -94,7 +91,6 @@ public final class GraffitiWorldRenderer {
         void clearBatch() {
             if (batchCount > 0) {
                 Arrays.fill(batchEntries, 0, batchCount, null);
-                Arrays.fill(batchLayers, 0, batchCount, null);
                 Arrays.fill(batchSlots, 0, batchCount, null);
                 batchCount = 0;
             }
@@ -459,7 +455,7 @@ public final class GraffitiWorldRenderer {
                     continue;
                 }
 
-                atlasPages.get(tile.slot.pageIndex()).addToBatch(entry, renderLayer, tile.slot, entry.cachedLight);
+                atlasPages.get(tile.slot.pageIndex()).addToBatch(entry, tile.slot, entry.cachedLight);
             }
         }
 
@@ -470,10 +466,10 @@ public final class GraffitiWorldRenderer {
             if (page.batchCount == 0 || page.renderType == null) {
                 continue;
             }
-            final RenderEntry[] batchEntries = page.batchEntries;
-            final GraffitiAtlasPacker.Slot[] batchSlots = page.batchSlots;
-            final int[] batchLights = page.batchLights;
             final int batchCount = page.batchCount;
+            final RenderEntry[] batchEntries = Arrays.copyOf(page.batchEntries, batchCount);
+            final GraffitiAtlasPacker.Slot[] batchSlots = Arrays.copyOf(page.batchSlots, batchCount);
+            final int[] batchLights = Arrays.copyOf(page.batchLights, batchCount);
 
             collector.submitCustomGeometry(
                     poseStack,
@@ -738,7 +734,13 @@ public final class GraffitiWorldRenderer {
             extra.clearBatch();
         }
         needsCompaction = false;
+        wastedAtlasSlots = 0;
+        wastedAtlasPixels = 0L;
     }
+
+    private int wastedAtlasSlots = 0;
+    private long wastedAtlasPixels = 0L;
+    private static final long ATLAS_COMPACT_WASTED_PIXELS_THRESHOLD = 262_144L;
 
     private AtlasTile getOrUploadTile(TextureManager tm, GraffitiLayerData d) {
         int w = d.width();
@@ -761,6 +763,12 @@ public final class GraffitiWorldRenderer {
                     || existingPage.texture.getTexture() == null
                     || existingPage.texture.getTexture().isClosed()) {
                 tile.valid = false;
+                wastedAtlasSlots++;
+                wastedAtlasPixels += (long) tile.slot.contentW() * tile.slot.contentH();
+                if (wastedAtlasSlots >= ATLAS_COMPACT_STALE_THRESHOLD
+                        || wastedAtlasPixels >= ATLAS_COMPACT_WASTED_PIXELS_THRESHOLD) {
+                    needsCompaction = true;
+                }
                 atlasTiles.remove(d.cacheKey());
                 tile = null;
             }

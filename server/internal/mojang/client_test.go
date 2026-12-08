@@ -80,15 +80,15 @@ func TestMojangNegativeCacheAndConcurrencySemaphore(t *testing.T) {
 
 	c := NewClient(srv.URL, srv.URL, time.Minute)
 
-	// Negative cache for HasJoined (204 No Content).
+	// HasJoined MUST NOT negative-cache 204 No Content (transient Mojang replication/retry race).
 	if _, err := c.HasJoined(context.Background(), "Missing", "srv-1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
 	if _, err := c.HasJoined(context.Background(), "missing", "srv-1"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("expected cached ErrNotFound, got %v", err)
+		t.Fatalf("expected ErrNotFound on repeat HasJoined, got %v", err)
 	}
-	if hits.Load() != 1 {
-		t.Fatalf("expected HasJoined negative cache hit (1 HTTP request), got %d", hits.Load())
+	if hits.Load() != 2 {
+		t.Fatalf("expected HasJoined NOT to negative-cache 204 (2 HTTP requests), got %d", hits.Load())
 	}
 
 	// Negative cache for LookupUUID (404 Not Found).
@@ -98,8 +98,8 @@ func TestMojangNegativeCacheAndConcurrencySemaphore(t *testing.T) {
 	if _, err := c.LookupUUID(context.Background(), "nosuchuser"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected cached ErrNotFound, got %v", err)
 	}
-	if hits.Load() != 2 {
-		t.Fatalf("expected LookupUUID negative cache hit (total 2 HTTP requests), got %d", hits.Load())
+	if hits.Load() != 3 {
+		t.Fatalf("expected LookupUUID negative cache hit (total 3 HTTP requests), got %d", hits.Load())
 	}
 
 	// Concurrency semaphore cap (32 concurrent distinct HasJoined requests <= maxConcurrentRequests).

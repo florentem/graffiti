@@ -90,6 +90,9 @@ func readUUID16(rd *reader) ([16]byte, error) {
 }
 
 func writeStringSlice(wr *writer, items []string) {
+	if len(items) > maxMirrorInputCnt {
+		items = items[:maxMirrorInputCnt]
+	}
 	wr.writeU16(uint16(len(items)))
 	for _, item := range items {
 		wr.writeString(item)

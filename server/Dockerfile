@@ -10,10 +10,11 @@ RUN go mod download
 COPY . .
 
 ARG TARGETARCH
+ARG VERSION=dev
 # Build a static Go binary without CGO.
 RUN ARCH="${TARGETARCH:-$(go env GOARCH)}" && \
     CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" \
-    go build -trimpath -ldflags="-s -w" -o /out/graffiti-server ./cmd/graffiti-server
+    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/graffiti-server ./cmd/graffiti-server
 
 # Prepare persistent data directory owned by distroless nonroot uid/gid 65532.
 RUN mkdir -p /data && chown 65532:65532 /data

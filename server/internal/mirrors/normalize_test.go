@@ -1,6 +1,7 @@
 package mirrors
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 )
@@ -18,6 +19,8 @@ func TestNormalizeAddress(t *testing.T) {
 		{"127.0.0.1", "127.0.0.1:25565", false},
 		{"[::1]", "[::1]:25565", false},
 		{"[::1]:25577", "[::1]:25577", false},
+		{"[0:0:0:0:0:0:0:1]:25565", "[::1]:25565", false},
+		{"[::ffff:1.2.3.4]:25565", "1.2.3.4:25565", false},
 		{"::1", "[::1]:25565", false},
 		{"", "", true},
 		{"bad host", "", true},
@@ -76,5 +79,13 @@ func TestStoreAddRemoveReload(t *testing.T) {
 	}
 	if _, _, ok3 := s2.Resolve("pepeland.net:25565"); ok3 {
 		t.Fatal("зеркало должно быть удалено")
+	}
+
+	tooMany := make([]string, MaxAddressesPerServer+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("m%d.pepeland.net:25565", i)
+	}
+	if _, err := s2.Add("pepeland", tooMany); err == nil {
+		t.Fatalf("expected error adding > %d mirror addresses to one server", MaxAddressesPerServer)
 	}
 }

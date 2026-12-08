@@ -966,7 +966,13 @@ public final class GraffitiWsClient {
                 }
                 case GraffitiProtocol.MSG_EDIT_ACK -> {
                     GraffitiProtocol.EditAck ack = GraffitiProtocol.decodeEditAck(frame.payload());
+                    synchronized (lock) {
+                        if (gen == connectionGeneration) {
+                            lastAckedCreateReqId = frame.requestId();
+                        }
+                    }
                     listener.onEditAck(frame.requestId(), ack);
+                    maybeCompleteGracefulClose(gen, frame.requestId());
                 }
                 case GraffitiProtocol.MSG_SNAPSHOT -> {
                     GraffitiProtocol.SnapshotBatch batch = GraffitiProtocol.decodeSnapshot(frame.payload());

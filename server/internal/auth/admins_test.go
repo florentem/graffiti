@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -54,5 +55,39 @@ func TestAdminStoreIndependentOfWhitelistAndPersists(t *testing.T) {
 	}
 	if reloaded.IsAdmin(uuid) {
 		t.Fatal("права администратора должны быть сняты после удаления")
+	}
+
+	// Verify Add/RefreshName rolls back in-memory maps cleanly if persistence fails.
+	errPath := filepath.Join(t.TempDir(), "store.json")
+	wlRollback, err := NewWhitelistStore(errPath)
+	if err != nil {
+		t.Fatalf("NewWhitelistStore: %v", err)
+	}
+	u1 := "11111111-1111-1111-1111-111111111111"
+	u2 := "22222222-2222-2222-2222-222222222222"
+	if _, _, err := wlRollback.Add(u1, "SharedName"); err != nil {
+		t.Fatalf("Add u1: %v", err)
+	}
+	// Replace store.json with a non-empty directory so atomic os.Rename fails portably across OS/UID.
+	if err := os.Remove(errPath); err == nil {
+		_ = os.MkdirAll(filepath.Join(errPath, "blocker"), 0o700)
+	}
+	if err := wlRollback.RefreshName(u1, "RenamedFail"); err == nil {
+		t.Fatal("expected RefreshName persistence failure")
+	}
+	if got, ok := wlRollback.IsAllowed(u1); !ok || got.Name != "SharedName" {
+		t.Fatalf("expected rolled-back name SharedName after RefreshName error, got %+v", got)
+	}
+	if _, _, err := wlRollback.Add(u2, "SharedName"); err == nil {
+		t.Fatal("expected Add u2 persistence failure")
+	}
+	if got, ok := wlRollback.IsAllowed(u2); ok {
+		t.Fatalf("expected rolled-back u2 entry after Add error, got %+v", got)
+	}
+	wlRollback.s.mu.RLock()
+	owner := wlRollback.s.byName["sharedname"]
+	wlRollback.s.mu.RUnlock()
+	if owner != u1 {
+		t.Fatalf("expected byName[\"sharedname\"] preserved for %s, got %q", u1, owner)
 	}
 }

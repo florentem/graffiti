@@ -220,6 +220,19 @@ func CanonicalRelayHost(host, scheme string) string {
 	return h
 }
 
+// NormalizeRelayTarget normalizes either a full relay URL (ws/wss/http/https) or a bare host[:port] value.
+func NormalizeRelayTarget(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "://") {
+		return RelayTargetFromURL(trimmed)
+	}
+	trimmed = strings.TrimRight(trimmed, "/")
+	return CanonicalRelayHost(trimmed, "wss")
+}
+
 func SignApplyPayload(relayTarget, nonce, nodeID, regHash string) []byte {
 	return []byte(fmt.Sprintf("graffiti-relay-apply-v2\x00%s\x00%s\x00%s\x00%s", relayTarget, nonce, nodeID, regHash))
 }

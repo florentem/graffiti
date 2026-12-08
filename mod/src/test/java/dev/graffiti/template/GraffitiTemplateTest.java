@@ -1,6 +1,11 @@
 package dev.graffiti.template;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -35,5 +40,16 @@ class GraffitiTemplateTest {
         assertEquals("", TemplateStore.sanitizeName("   "));
         assertEquals("_con", TemplateStore.sanitizeName("con"));
         assertEquals(TemplateStore.MAX_NAME_LENGTH, TemplateStore.sanitizeName("a".repeat(100)).length());
+    }
+
+    @Test
+    void manualFilesWithPunctuationAreListedResolvedAndDeletable(@TempDir Path tempDir) throws Exception {
+        TemplateStore store = new TemplateStore(tempDir);
+        Files.createFile(tempDir.resolve("My. Cool Template!.png"));
+        List<String> names = store.list();
+        assertEquals(List.of("My. Cool Template!"), names);
+        assertTrue(store.exists("My. Cool Template!"));
+        assertTrue(store.delete("My. Cool Template!"));
+        assertFalse(store.exists("My. Cool Template!"));
     }
 }

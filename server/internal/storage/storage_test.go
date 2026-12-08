@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"context"
 	"errors"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -994,5 +995,103 @@ func TestDecodedCanvasAreaCapRejectsTransparentLayerBomb(t *testing.T) {
 	})
 	if !errors.Is(err, ErrInvalidLayerData) || !strings.Contains(err.Error(), "decoded canvas area") {
 		t.Fatalf("expected ErrInvalidLayerData mentioning decoded canvas area, got %v", err)
+	}
+}
+
+func TestAdminDeleteQuotaAntiBypassAndStorageHardening(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "hardening.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	wctx, err := st.ResolveWorldContext(ctx, WorldContextRequest{
+		ServerName: "srv", DimensionID: "minecraft:overworld", BiomeZoomSeed: 7,
+		MatchThreshold: 10, MismatchThreshold: 100, TrustedWriter: true,
+	})
+	if err != nil {
+		t.Fatalf("ResolveWorldContext: %v", err)
+	}
+
+	// Build 4x4 texel payload where transparent pixel (a=0) carries non-zero RGB steganography.
+	raw := make([]byte, 4*4*4)
+	raw[0], raw[1], raw[2], raw[3] = 127, 178, 56, 255
+	raw[4], raw[5], raw[6], raw[7] = 123, 200, 99, 0
+	var zbuf bytes.Buffer
+	zw := zlib.NewWriter(&zbuf)
+	_, _ = zw.Write(raw)
+	_ = zw.Close()
+
+	alex := "11111111-1111-1111-1111-111111111111"
+	admin := "99999999-9999-9999-9999-999999999999"
+	res, err := st.CreateDrawing(ctx, CreateDrawingParams{
+		AuthorUUID: alex, AuthorName: "Alex",
+		ServerID: wctx.ServerID, BackendID: wctx.BackendID, DimensionID: wctx.DimensionID,
+		MaxLayersPerDrawing: 10, MaxTexelsPerDrawing: 1000, MaxDrawingsPerPlayer: 5,
+		MaxTexelsPerPlayer: 10000, MaxBytesPerPlayer: 4096,
+		MaxLayersPerFace: 8, MaxLayersPerBlock: 24, MinResolution: 1, MaxResolution: 64,
+		Layers: []LayerInput{{
+			BlockX: 1, BlockY: 64, BlockZ: 1, SurfaceID: 0, Face: 2,
+			QuadVerts: MakeUnitFaceQuadVerts(2), TexelFormat: TexelFormatRGBA8BinaryAlpha,
+			Width: 4, Height: 4, BlockHash: 1, Texels: zbuf.Bytes(),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateDrawing: %v", err)
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(res.StoredLayers[0].Texels))
+	if err != nil {
+		t.Fatalf("zlib.NewReader: %v", err)
+	}
+	decomp, err := io.ReadAll(zr)
+	_ = zr.Close()
+	if err != nil || len(decomp) < 8 || decomp[4] != 0 || decomp[5] != 0 || decomp[6] != 0 {
+		t.Fatalf("expected transparent pixel RGB bytes zeroed, got (%v) %v", err, decomp[:8])
+	}
+
+	// Admin deletion MUST NOT free the griefer's retained quota.
+	if _, err := st.DeleteDrawingWithRetention(ctx, res.DrawingID, admin, true,
+		wctx.ServerID, wctx.BackendID, wctx.DimensionID, 5, 16*1024, 0); err != nil {
+		t.Fatalf("admin DeleteDrawingWithRetention: %v", err)
+	}
+	blob := makeCompressedRGBA(4, 255, false)
+	if _, err := st.CreateDrawing(ctx, CreateDrawingParams{
+		AuthorUUID: alex, AuthorName: "Alex",
+		ServerID: wctx.ServerID, BackendID: wctx.BackendID, DimensionID: wctx.DimensionID,
+		MaxLayersPerDrawing: 10, MaxTexelsPerDrawing: 1000, MaxDrawingsPerPlayer: 5,
+		MaxTexelsPerPlayer: 10000, MaxBytesPerPlayer: res.StoredBytes,
+		MaxLayersPerFace: 8, MaxLayersPerBlock: 24, MinResolution: 1, MaxResolution: 64,
+		Layers: []LayerInput{{
+			BlockX: 2, BlockY: 64, BlockZ: 2, SurfaceID: 0, Face: 2,
+			QuadVerts: MakeUnitFaceQuadVerts(2), TexelFormat: TexelFormatRGBA8BinaryAlpha,
+			Width: 4, Height: 4, BlockHash: 1, Texels: blob,
+		}},
+	}); !errors.Is(err, ErrLimitBytes) {
+		t.Fatalf("expected ErrLimitBytes while admin-deleted drawing stays in quota, got %v", err)
+	}
+
+	// Out-of-bounds world coordinates must be rejected.
+	if _, err := st.CreateDrawing(ctx, CreateDrawingParams{
+		AuthorUUID: admin, AuthorName: "Admin",
+		ServerID: wctx.ServerID, BackendID: wctx.BackendID, DimensionID: wctx.DimensionID,
+		MaxLayersPerDrawing: 10, MaxTexelsPerDrawing: 1000, MaxDrawingsPerPlayer: 5,
+		MaxTexelsPerPlayer: 10000, MaxBytesPerPlayer: 4096,
+		MaxLayersPerFace: 8, MaxLayersPerBlock: 24, MinResolution: 1, MaxResolution: 64,
+		Layers: []LayerInput{{
+			BlockX: 1, BlockY: 5000, BlockZ: 1, SurfaceID: 0, Face: 2,
+			QuadVerts: MakeUnitFaceQuadVerts(2), TexelFormat: TexelFormatRGBA8BinaryAlpha,
+			Width: 4, Height: 4, BlockHash: 1, Texels: blob,
+		}},
+	}); !errors.Is(err, ErrInvalidLayerData) {
+		t.Fatalf("expected ErrInvalidLayerData for out-of-bounds BlockY, got %v", err)
+	}
+
+	// Untrusted backend cap rejects creating new seed backend beyond MaxBackendsPerServer=1.
+	if _, err := st.ResolveWorldContext(ctx, WorldContextRequest{
+		ServerName: "srv", DimensionID: "minecraft:overworld", BiomeZoomSeed: 99,
+		MaxBackendsPerServer: 1, TrustedWriter: false,
+	}); !errors.Is(err, ErrLimitBackends) {
+		t.Fatalf("expected ErrLimitBackends for untrusted caller exceeding MaxBackendsPerServer, got %v", err)
 	}
 }

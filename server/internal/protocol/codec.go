@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
+	"unicode/utf8"
 
 	"graffiti-server/internal/storage"
 )
@@ -158,7 +160,11 @@ func (wr *writer) writeI64(v int64)  { _ = binary.Write(&wr.buf, binary.BigEndia
 
 func (wr *writer) writeString(s string) {
 	if len(s) > math.MaxUint16 {
-		s = s[:math.MaxUint16]
+		n := math.MaxUint16
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		s = s[:n]
 	}
 	wr.writeU16(uint16(len(s)))
 	wr.buf.WriteString(s)
@@ -425,6 +431,35 @@ func EncodeRoleUpdate(msg RoleUpdateMsg) []byte {
 	return EncodeFrame(MsgRoleUpdate, 0, wr.buf.Bytes())
 }
 
+func validateDimensionID(label, s string, required bool) error {
+	if s == "" {
+		if required {
+			return fmt.Errorf("%s cannot be empty", label)
+		}
+		return nil
+	}
+	hasColon := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ':' {
+			hasColon = true
+			continue
+		}
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == '/' {
+			continue
+		}
+		return fmt.Errorf("invalid character in %s", label)
+	}
+	if required && !hasColon && strings.TrimSpace(s) == "" {
+		return fmt.Errorf("%s cannot be empty", label)
+	}
+	if required && !hasColon {
+		return fmt.Errorf("%s must be a namespace:path identifier", label)
+	}
+	return nil
+}
+
 // DecodeWorldContext декодирует MsgWorldContext.
 func DecodeWorldContext(payload []byte, maxFingerprints int) (WorldContextMsg, error) {
 	rd := newReader(payload)
@@ -436,8 +471,14 @@ func DecodeWorldContext(payload []byte, maxFingerprints int) (WorldContextMsg, e
 	if err != nil {
 		return WorldContextMsg{}, err
 	}
+	if err := validateDimensionID("dimension_id", dimID, true); err != nil {
+		return WorldContextMsg{}, err
+	}
 	dimTypeID, err := rd.readString(256)
 	if err != nil {
+		return WorldContextMsg{}, err
+	}
+	if err := validateDimensionID("dimension_type_id", dimTypeID, false); err != nil {
 		return WorldContextMsg{}, err
 	}
 	seed, err := rd.readI64()
@@ -623,7 +664,7 @@ func readLayers(rd *reader, maxLayers int) ([]storage.LayerInput, error) {
 		if err != nil {
 			return nil, err
 		}
-		if tLen == 0 || int(tLen) > rd.remaining() {
+		if tLen == 0 || uint64(tLen) > uint64(rd.remaining()) {
 			return nil, fmt.Errorf("invalid texels length %d", tLen)
 		}
 		texels, err := rd.readBytesN(int(tLen))

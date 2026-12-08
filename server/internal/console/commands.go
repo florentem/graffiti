@@ -180,7 +180,10 @@ func (e *Executor) execWhitelist(ctx context.Context, args []string) (string, er
 		if !ok {
 			return "", fmt.Errorf("player %q is not in whitelist", args[1])
 		}
-		kicked := e.hub.KickUUID(entry.UUID, "removed from whitelist")
+		kicked := 0
+		if e.hub != nil {
+			kicked = e.hub.KickUUID(entry.UUID, "removed from whitelist")
+		}
 		return fmt.Sprintf("Removed from whitelist: %s (%s), disconnected sessions: %d", entry.Name, entry.UUID, kicked), nil
 
 	case "list":
@@ -208,8 +211,14 @@ func (e *Executor) execAdmin(ctx context.Context, args []string) (string, error)
 		if err != nil {
 			return "", err
 		}
-		notified := e.hub.NotifyRoleChanged(entry.UUID, true)
-		_, inWhitelist := e.whitelist.IsAllowed(entry.UUID)
+		notified := 0
+		if e.hub != nil {
+			notified = e.hub.NotifyRoleChanged(entry.UUID, true)
+		}
+		inWhitelist := false
+		if e.whitelist != nil {
+			_, inWhitelist = e.whitelist.IsAllowed(entry.UUID)
+		}
 		status := "Updated admin"
 		if created {
 			status = "Added admin"
@@ -232,14 +241,19 @@ func (e *Executor) execAdmin(ctx context.Context, args []string) (string, error)
 		if !ok {
 			return "", fmt.Errorf("admin %q not found", args[1])
 		}
-		notified := e.hub.NotifyRoleChanged(entry.UUID, false)
+		notified := 0
+		if e.hub != nil {
+			notified = e.hub.NotifyRoleChanged(entry.UUID, false)
+		}
 		return fmt.Sprintf("Removed admin: %s (%s), notified active sessions: %d",
 			entry.Name, entry.UUID, notified), nil
 
 	case "list":
 		return formatPlayerEntries("Admins", "Admin list is empty.", e.admins.List(), func(item auth.PlayerEntry) string {
-			if _, ok := e.whitelist.IsAllowed(item.UUID); !ok {
-				return " [pending whitelist]"
+			if e.whitelist != nil {
+				if _, ok := e.whitelist.IsAllowed(item.UUID); !ok {
+					return " [pending whitelist]"
+				}
 			}
 			return ""
 		}), nil
@@ -287,7 +301,10 @@ func (e *Executor) execMirror(args []string) (string, error) {
 		if len(removed) == 0 {
 			return fmt.Sprintf("No matching mirrors found for server %q.", serverName), nil
 		}
-		invalidated := e.hub.InvalidateMirrors(removed)
+		invalidated := 0
+		if e.hub != nil {
+			invalidated = e.hub.InvalidateMirrors(removed)
+		}
 		return fmt.Sprintf("Removed mirrors from %q: %s (reset active clients: %d)",
 			serverName, strings.Join(removed, ", "), invalidated), nil
 
@@ -380,7 +397,10 @@ func (e *Executor) execBackend(ctx context.Context, args []string) (string, erro
 		if err != nil {
 			targetName = fmt.Sprintf("backend-%d", dstID)
 		}
-		notified := e.hub.NotifyBackendMerged(srcID, dstID, targetName)
+		notified := 0
+		if e.hub != nil {
+			notified = e.hub.NotifyBackendMerged(srcID, dstID, targetName)
+		}
 		return fmt.Sprintf("Merged backend %d into %d (%q): moved drawings=%d, updated clients=%d.",
 			srcID, dstID, targetName, moved, notified), nil
 
@@ -471,7 +491,7 @@ func (e *Executor) helpText() string {
   node pending
   node list [pending|approved|rejected|banned|all]
   node info <node_id|code>
-  node approve <node_id|code>
+  node approve <node_id|code> [draft_hash]
   node reject <node_id|code> [reason...]
   node revoke <node_id|code> [reason...]
   node ban <node_id|code> [reason...]
@@ -543,10 +563,10 @@ func (e *Executor) execBackup(ctx context.Context, args []string) (string, error
 	} else {
 		stamp := time.Now().UTC().Format("20060102-150405")
 		destPath = filepath.Join(absBackupsDir, fmt.Sprintf("%s-%s.db", prefix, stamp))
-		if _, err := os.Stat(destPath); err == nil {
+		if _, err := os.Lstat(destPath); err == nil {
 			for i := 2; i < 1000; i++ {
 				cand := filepath.Join(absBackupsDir, fmt.Sprintf("%s-%s-%d.db", prefix, stamp, i))
-				if _, cErr := os.Stat(cand); errors.Is(cErr, os.ErrNotExist) {
+				if _, cErr := os.Lstat(cand); errors.Is(cErr, os.ErrNotExist) {
 					destPath = cand
 					break
 				}
@@ -582,6 +602,9 @@ func (e *Executor) execBackup(ctx context.Context, args []string) (string, error
 }
 
 func ensureNoSymlinkEscape(baseDir, targetPath string) error {
+	if info, statErr := os.Lstat(targetPath); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("backup destination %s cannot be a symlink", targetPath)
+	}
 	realBase := baseDir
 	if resolved, err := filepath.EvalSymlinks(baseDir); err == nil {
 		realBase = resolved
@@ -648,11 +671,17 @@ func (e *Executor) execRestore(ctx context.Context, args []string) (string, erro
 		var b strings.Builder
 		b.WriteString("Last deleted drawings (newest first):")
 		for i, d := range list {
+			centerX := (int64(d.MinX) + int64(d.MaxX)) / 2
+			centerY := (int64(d.MinY) + int64(d.MaxY)) / 2
+			centerZ := (int64(d.MinZ) + int64(d.MaxZ)) / 2
+			sizeX := int64(d.MaxX) - int64(d.MinX) + 1
+			sizeY := int64(d.MaxY) - int64(d.MinY) + 1
+			sizeZ := int64(d.MaxZ) - int64(d.MinZ) + 1
 			fmt.Fprintf(&b, "\n  #%d seq=%d by %s, deleted by %s %s ago | backend %d %s | center (%d, %d, %d), %dx%dx%d blocks, %d layers",
 				d.ID, d.Seq, d.AuthorName, names[i], time.Since(time.UnixMilli(d.DeletedAt)).Round(time.Second),
 				d.BackendID, d.DimensionID,
-				(d.MinX+d.MaxX)/2, (d.MinY+d.MaxY)/2, (d.MinZ+d.MaxZ)/2,
-				d.MaxX-d.MinX+1, d.MaxY-d.MinY+1, d.MaxZ-d.MinZ+1, d.Layers)
+				centerX, centerY, centerZ,
+				sizeX, sizeY, sizeZ, d.Layers)
 		}
 		b.WriteString("\nRestore with: restore <id>")
 		return b.String(), nil

@@ -78,7 +78,7 @@ Keep regular backups of your `data/` directory:
 
 ## Option B: Deploying the Central Relay + Primary Node (`grfft.mooo.com`)
 
-[`docker-compose.prod.yml`](docker-compose.prod.yml) runs `caddy`, `graffiti-relay` (`--mode=relay`), and `graffiti-node` (`--mode=node`) behind `80/tcp` and `${GRAFFITI_TLS_PORT:-443}/tcp`.
+[`docker-compose.prod.yml`](docker-compose.prod.yml) runs `caddy`, `graffiti-relay` (`--mode=relay`), and `graffiti-node` (`--mode=node`) behind `80/tcp` and `${GRAFFITI_TLS_PORT:-8443}/tcp`.
 
 ```bash
 cd server
@@ -89,7 +89,7 @@ docker compose -f docker-compose.prod.yml up -d --build
 Verify health:
 
 ```bash
-curl -fsS "https://grfft.mooo.com:${GRAFFITI_TLS_PORT:-443}/healthz"
+curl -fsS "https://grfft.mooo.com:${GRAFFITI_TLS_PORT:-8443}/healthz"
 # Expected: {"status":"ok","mode":"relay"}
 ```
 
@@ -122,7 +122,7 @@ docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ct
 - **Critical relay state (`relay.db`):** holds approved/banned nodes, assigned room codes, audit history, and the `hmac_secret` used to pseudonymize client IPs.
   - **Hot backup (no downtime):** run `docker compose -f docker-compose.prod.yml exec graffiti-relay graffiti-server ctl backup` (uses SQLite `VACUUM INTO` to write a clean snapshot to `/data/backups/relay-YYYYMMDD-HHMMSS.db` with `0600` permissions), or specify an explicit path (`ctl backup /data/backups/manual.db`). Copy snapshots off-host to encrypted backup storage.
   - **Cold backup:** `docker compose -f docker-compose.prod.yml stop graffiti-relay`, copy the `relay_data` volume contents (`relay.db`), then start again.
-- **Reverse-proxy trust (`trusted_proxies` / `GRAFFITI_TRUSTED_PROXIES`):** `X-Forwarded-For` and `X-Real-IP` headers are honored **only** when the TCP connection originates from a configured CIDR (`127.0.0.1/32`, `::1/128`, `172.16.0.0/12` by default for loopback + Docker bridge Caddy). If deploying behind another proxy or disabling proxies entirely (`[]`), configure `trusted_proxies` accordingly so untrusted peers cannot spoof rate-limit IPs.
+- **Reverse-proxy trust (`trusted_proxies` / `GRAFFITI_TRUSTED_PROXIES`):** `X-Forwarded-For` and `X-Real-IP` headers are honored **only** when the TCP connection originates from a configured CIDR (`127.0.0.1/32`, `::1/128`, and `172.28.0.0/24` in `docker-compose.prod.yml` for loopback + Caddy bridge). If deploying behind another proxy or disabling proxies entirely (`[]`), configure `trusted_proxies` accordingly so untrusted peers cannot spoof rate-limit IPs.
 - **Privacy boundary:** While E2E (`Client <-> Node`) prevents the relay from reading decrypted frames or pixel contents, the relay operator still sees source IP addresses (before HMAC hashing), public node registration fields, room codes, connection timestamps, and encrypted byte counts.
 
 ---

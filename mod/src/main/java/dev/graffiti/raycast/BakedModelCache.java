@@ -77,10 +77,27 @@ public final class BakedModelCache {
         }
     }
 
-    private record CacheKey(BlockState state, long seed) {
+    private record CacheKey(BlockState state, List<BlockStateModelPart> parts) {
     }
 
-    private record OffsetCacheKey(BlockState state, long seed, int oxBits, int oyBits, int ozBits) {
+    private record OffsetCacheKey(List<ModelSurface> baseRef, int oxBits, int oyBits, int ozBits) {
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof OffsetCacheKey other
+                    && this.baseRef == other.baseRef
+                    && this.oxBits == other.oxBits
+                    && this.oyBits == other.oyBits
+                    && this.ozBits == other.ozBits;
+        }
+
+        @Override
+        public int hashCode() {
+            int h = System.identityHashCode(baseRef);
+            h = 31 * h + oxBits;
+            h = 31 * h + oyBits;
+            h = 31 * h + ozBits;
+            return h;
+        }
     }
 
     private record BlockEntityCacheKey(long packedPos, BlockState state) {
@@ -136,18 +153,24 @@ public final class BakedModelCache {
         }
         boolean hasBlockEntity = state.hasBlockEntity();
         List<ModelSurface> allSurfaces = List.of();
-        long seed = 0L;
         if (state.getRenderShape() == RenderShape.MODEL) {
-            seed = state.getSeed(pos);
-            CacheKey key = new CacheKey(state, seed);
-            allSurfaces = CACHE.get(key);
-            if (allSurfaces == null) {
-                allSurfaces = extractAllSurfaces(client, state, seed);
-                if (CACHE.size() >= MAX_CACHE_ENTRIES) {
-                    CACHE.clear();
-                    OFFSET_CACHE.clear();
+            long seed = state.getSeed(pos);
+            BlockStateModelSet modelSet = client.getModelManager().getBlockStateModelSet();
+            BlockStateModel model = modelSet.get(state);
+            List<BlockStateModelPart> collected = new ArrayList<>();
+            model.collectParts(RandomSource.create(seed), collected);
+            if (!collected.isEmpty()) {
+                List<BlockStateModelPart> immutableParts = List.copyOf(collected);
+                CacheKey key = new CacheKey(state, immutableParts);
+                allSurfaces = CACHE.get(key);
+                if (allSurfaces == null) {
+                    allSurfaces = extractAllSurfacesFromParts(immutableParts);
+                    if (CACHE.size() >= MAX_CACHE_ENTRIES) {
+                        CACHE.clear();
+                        OFFSET_CACHE.clear();
+                    }
+                    CACHE.put(key, allSurfaces);
                 }
-                CACHE.put(key, allSurfaces);
             }
         }
         if (allSurfaces.isEmpty() && !hasBlockEntity) {
@@ -162,8 +185,7 @@ public final class BakedModelCache {
             float oz = (float) offset.z;
             if (Math.abs(ox) > 1e-6f || Math.abs(oy) > 1e-6f || Math.abs(oz) > 1e-6f) {
                 OffsetCacheKey offKey = new OffsetCacheKey(
-                        state,
-                        seed,
+                        allSurfaces,
                         Float.floatToRawIntBits(ox),
                         Float.floatToRawIntBits(oy),
                         Float.floatToRawIntBits(oz));
@@ -235,11 +257,7 @@ public final class BakedModelCache {
         return extracted;
     }
 
-    private static List<ModelSurface> extractAllSurfaces(Minecraft client, BlockState state, long seed) {
-        BlockStateModelSet modelSet = client.getModelManager().getBlockStateModelSet();
-        BlockStateModel model = modelSet.get(state);
-        List<BlockStateModelPart> parts = new ArrayList<>();
-        model.collectParts(RandomSource.create(seed), parts);
+    private static List<ModelSurface> extractAllSurfacesFromParts(List<BlockStateModelPart> parts) {
         if (parts.isEmpty()) {
             return List.of();
         }
@@ -265,7 +283,7 @@ public final class BakedModelCache {
                 }
             }
         }
-        return result;
+        return List.copyOf(result);
     }
 
     private static ModelSurface convertQuad(int surfaceId, Direction cullDir, BakedQuad quad) {

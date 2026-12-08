@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"sync"
 	"time"
 
@@ -59,6 +60,7 @@ type Client struct {
 	sendCh      chan outboundItem
 	sendBytesMu sync.Mutex
 	sendBytes   int
+	sendClosed  bool
 	closeOnce   sync.Once
 	cancel      context.CancelFunc
 
@@ -97,7 +99,7 @@ const (
 	maxAuthAttemptsPerConn  = 3
 	mojangVerifyTimeout     = 15 * time.Second
 	clientSendQueueSlots    = 64
-	maxClientSendQueueBytes = 16 * 1024 * 1024
+	maxClientSendQueueBytes = 6 * 1024 * 1024
 )
 
 func newClient(hub *Hub, conn FrameConn, remoteAddr string, cancel context.CancelFunc) *Client {
@@ -146,6 +148,7 @@ func (c *Client) run(parentCtx context.Context) {
 		stopFn()
 	}
 	wg.Wait()
+	c.releaseAllSendBytes()
 }
 
 func (c *Client) writeLoop(ctx context.Context) {
@@ -161,7 +164,7 @@ func (c *Client) writeLoop(ctx context.Context) {
 			out := item.frame
 			protoVer := c.getProtoVersion()
 			if protoVer == 0 {
-				protoVer = protocol.ProtocolVersion
+				protoVer = protocol.ProtocolMinVersion
 			}
 			if len(out) >= protocol.HeaderSize {
 				out = protocol.WithVersion(protoVer, out)
@@ -207,6 +210,16 @@ func (c *Client) readLoop(ctx context.Context) {
 		var readCancel context.CancelFunc
 		if c.isAuthenticated() {
 			readCtx, readCancel = context.WithTimeout(ctx, idleTimeout)
+		} else if c.getE2ESession() == nil {
+			firstDur := defaultFirstFrameTimeout
+			if preAuthTimeout < firstDur {
+				firstDur = preAuthTimeout
+			}
+			firstDeadline := time.Now().Add(firstDur)
+			if authDeadline.Before(firstDeadline) {
+				firstDeadline = authDeadline
+			}
+			readCtx, readCancel = context.WithDeadline(ctx, firstDeadline)
 		} else {
 			readCtx, readCancel = context.WithDeadline(ctx, authDeadline)
 		}
@@ -226,10 +239,10 @@ func (c *Client) readLoop(ctx context.Context) {
 				c.sendErrorAndCloseRaw(0, protocol.ErrBadProtocol, err.Error(),
 					websocket.StatusProtocolError, "malformed frame")
 				waitFlushClose(ctx)
-				return
+			} else {
+				c.closeWith(websocket.StatusProtocolError, "malformed outer frame")
 			}
-			c.sendError(0, protocol.ErrBadProtocol, err.Error())
-			continue
+			return
 		}
 		sess := c.getE2ESession()
 		if sess == nil {
@@ -283,6 +296,12 @@ func (c *Client) readLoop(ctx context.Context) {
 		plainBytes, err := sess.OpenWithHeader(frame.Version, frame.Type, frame.Flags, frame.RequestID, enc.Seq, enc.Ciphertext)
 		if err != nil {
 			c.closeWith(websocket.StatusPolicyViolation, "E2E decryption failed")
+			return
+		}
+		if !c.frameRL.Allow() {
+			c.sendErrorAndClose(0, protocol.ErrRateLimited, "too many frames (rate limit)",
+				websocket.StatusPolicyViolation, "frame flood")
+			waitFlushClose(ctx)
 			return
 		}
 		innerFrame, err := protocol.DecodeFrame(plainBytes)
@@ -406,11 +425,6 @@ func (c *Client) getE2ESession() *e2e.Session {
 }
 
 func (c *Client) handleFrame(ctx context.Context, frame protocol.Frame) bool {
-	if !c.frameRL.Allow() {
-		c.sendErrorAndClose(frame.RequestID, protocol.ErrRateLimited, "too many frames (rate limit)",
-			websocket.StatusPolicyViolation, "frame flood")
-		return false
-	}
 	if frame.Type == protocol.MsgHello {
 		return c.handleHello(frame)
 	}
@@ -686,6 +700,10 @@ func (c *Client) handleWorldContext(ctx context.Context, frame protocol.Frame) {
 		MaxBackendsPerServer: c.hub.cfg.MaxBackendsPerServer,
 	})
 	if err != nil {
+		if errors.Is(err, storage.ErrLimitBackends) {
+			c.sendError(frame.RequestID, protocol.ErrLimitExceeded, err.Error())
+			return
+		}
 		c.hub.log.Error("failed to resolve WorldContext", "err", err)
 		c.sendError(frame.RequestID, protocol.ErrInternal, "failed to resolve world context")
 		return
@@ -851,6 +869,21 @@ func (c *Client) handleSubscribe(ctx context.Context, frame protocol.Frame) {
 		maxZ:   msg.MaxChunkZ,
 	}
 	c.mu.Unlock()
+
+	if c.hub.snapshotSem != nil {
+		semTimer := time.NewTimer(2 * time.Second)
+		select {
+		case c.hub.snapshotSem <- struct{}{}:
+			semTimer.Stop()
+			defer func() { <-c.hub.snapshotSem }()
+		case <-ctx.Done():
+			semTimer.Stop()
+			return
+		case <-semTimer.C:
+			c.sendError(frame.RequestID, protocol.ErrNodeBusy, "server snapshot generator busy, retry shortly")
+			return
+		}
+	}
 
 	layers, dbTruncated, err := c.hub.store.QueryLayersInChunksLimited(
 		ctx, w.serverID, w.backendID, w.dimensionID,
@@ -1137,8 +1170,12 @@ func (c *Client) handleRestore(ctx context.Context, frame protocol.Frame) {
 			entries[i] = protocol.DeletedEntry{
 				DrawingID: d.ID, Seq: d.Seq, AuthorName: d.AuthorName, DeletedByName: names[i], DeletedAt: d.DeletedAt,
 				Layers:  uint16(min(d.Layers, 65535)),
-				CenterX: (d.MinX + d.MaxX) / 2, CenterY: (d.MinY + d.MaxY) / 2, CenterZ: (d.MinZ + d.MaxZ) / 2,
-				SizeX: d.MaxX - d.MinX + 1, SizeY: d.MaxY - d.MinY + 1, SizeZ: d.MaxZ - d.MinZ + 1,
+				CenterX: clampInt32((int64(d.MinX) + int64(d.MaxX)) / 2),
+				CenterY: clampInt32((int64(d.MinY) + int64(d.MaxY)) / 2),
+				CenterZ: clampInt32((int64(d.MinZ) + int64(d.MaxZ)) / 2),
+				SizeX:   clampInt32(int64(d.MaxX) - int64(d.MinX) + 1),
+				SizeY:   clampInt32(int64(d.MaxY) - int64(d.MinY) + 1),
+				SizeZ:   clampInt32(int64(d.MaxZ) - int64(d.MinZ) + 1),
 			}
 		}
 		c.enqueueBoundedAck(frame.RequestID, "restore list", protocol.EncodeRestoreAck(frame.RequestID, protocol.RestoreAckMsg{Action: msg.Action, Entries: entries}))
@@ -1425,7 +1462,12 @@ func (c *Client) reserveSendBytes(n int) bool {
 		n = 0
 	}
 	c.sendBytesMu.Lock()
-	if c.sendBytes+n > maxClientSendQueueBytes {
+	if c.sendClosed || c.sendBytes+n > maxClientSendQueueBytes {
+		c.sendBytesMu.Unlock()
+		return false
+	}
+	if c.hub != nil && c.hub.totalSendBytes.Add(int64(n)) > maxGlobalSendBytes {
+		c.hub.totalSendBytes.Add(-int64(n))
 		c.sendBytesMu.Unlock()
 		return false
 	}
@@ -1439,11 +1481,26 @@ func (c *Client) releaseSendBytes(n int) {
 		return
 	}
 	c.sendBytesMu.Lock()
-	c.sendBytes -= n
-	if c.sendBytes < 0 {
-		c.sendBytes = 0
+	sub := n
+	if sub > c.sendBytes {
+		sub = c.sendBytes
 	}
+	c.sendBytes -= sub
 	c.sendBytesMu.Unlock()
+	if sub > 0 && c.hub != nil {
+		c.hub.totalSendBytes.Add(-int64(sub))
+	}
+}
+
+func (c *Client) releaseAllSendBytes() {
+	c.sendBytesMu.Lock()
+	rem := c.sendBytes
+	c.sendBytes = 0
+	c.sendClosed = true
+	c.sendBytesMu.Unlock()
+	if rem > 0 && c.hub != nil {
+		c.hub.totalSendBytes.Add(-int64(rem))
+	}
 }
 
 func (c *Client) tryEnqueueItem(item outboundItem) bool {
@@ -1564,6 +1621,16 @@ func toWireLayer(sl storage.StoredLayer) (protocol.WireLayer, error) {
 		BlockHash:   sl.BlockHash,
 		Texels:      sl.Texels,
 	}, nil
+}
+
+func clampInt32(v int64) int32 {
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if v < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(v)
 }
 
 func bytesToUUIDString(b [16]byte) string {

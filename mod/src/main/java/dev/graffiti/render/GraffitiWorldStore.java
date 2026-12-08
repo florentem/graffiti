@@ -64,6 +64,10 @@ public final class GraffitiWorldStore {
     }
 
     private static final int MAX_LAYERS_PER_SURFACE = 8;
+    private static final int MAX_SNAPSHOT_BATCHES = 1024;
+    private static final int MAX_SERVER_LAYERS = 32768;
+    private static final long PENDING_ACK_RETENTION_MS = 10_000L;
+    private static final long PENDING_UNACKED_TTL_MS = 60_000L;
 
     private SurfaceProjectionCanvas activeLiveCanvas;
     private PreviewTarget previewTarget;
@@ -71,7 +75,13 @@ public final class GraffitiWorldStore {
     private PreviewTarget hiddenTarget;
     private final List<GraffitiLayerData> localStandaloneDrawings = new ArrayList<>();
 
-    private record PendingUpload(int requestId, long ackedDrawingId, long ackedSeq, List<GraffitiLayerData> layers) {
+    private record PendingUpload(
+            int requestId,
+            long ackedDrawingId,
+            long ackedSeq,
+            long createdAtMs,
+            long ackedAtMs,
+            List<GraffitiLayerData> layers) {
     }
 
     private final List<PendingUpload> pendingUploads = new ArrayList<>();
@@ -229,6 +239,9 @@ public final class GraffitiWorldStore {
 
     public synchronized boolean removeLocalStandaloneDrawing(long drawingId) {
         boolean removed = localStandaloneDrawings.removeIf(l -> l.drawingId() == drawingId);
+        if (hiddenTarget != null && hiddenTarget.local() && hiddenTarget.drawingId() == drawingId) {
+            hiddenTarget = null;
+        }
         if (previewTarget != null && previewTarget.local() && previewTarget.drawingId() == drawingId) {
             previewTarget = null;
         }
@@ -286,7 +299,7 @@ public final class GraffitiWorldStore {
                     l.pixelsArgb(),
                     rev));
         }
-        pendingUploads.add(new PendingUpload(requestId, -1L, -1L, tagged));
+        pendingUploads.add(new PendingUpload(requestId, -1L, -1L, System.currentTimeMillis(), -1L, tagged));
         renderVersion++;
         staticStateVersion++;
     }
@@ -296,10 +309,11 @@ public final class GraffitiWorldStore {
     }
 
     public synchronized void markUploadAcked(int requestId, long drawingId, long seq) {
+        long nowMs = System.currentTimeMillis();
         for (int i = 0; i < pendingUploads.size(); i++) {
             PendingUpload p = pendingUploads.get(i);
             if (p.requestId() == requestId) {
-                pendingUploads.set(i, new PendingUpload(p.requestId(), drawingId, seq, p.layers()));
+                pendingUploads.set(i, new PendingUpload(p.requestId(), drawingId, seq, p.createdAtMs(), nowMs, p.layers()));
                 return;
             }
         }
@@ -316,7 +330,8 @@ public final class GraffitiWorldStore {
     }
 
     public synchronized void applySnapshotBatch(GraffitiProtocol.SnapshotBatch batch) {
-        if (batch.batchTotal() <= 0) {
+        if (batch.batchTotal() <= 0 || batch.batchTotal() > MAX_SNAPSHOT_BATCHES
+                || batch.batchIndex() < 0 || batch.batchIndex() >= batch.batchTotal()) {
             return;
         }
         if (batch.batchIndex() == 0) {
@@ -353,6 +368,9 @@ public final class GraffitiWorldStore {
                     continue;
                 }
                 for (GraffitiLayerData item : part) {
+                    if (dedup.size() >= MAX_SERVER_LAYERS && !dedup.containsKey(item.cacheKey())) {
+                        continue;
+                    }
                     dedup.put(item.cacheKey(), item);
                     receivedSeqs.add(item.seq());
                 }
@@ -373,9 +391,11 @@ public final class GraffitiWorldStore {
             serverLayers.clear();
             serverLayers.addAll(nextServerLayers);
             incomingSnapshotBatches.clear();
-            boolean prunedPending = !pendingUploads.isEmpty()
-                    && !receivedSeqs.isEmpty()
-                    && pendingUploads.removeIf(p -> p.ackedSeq() >= 0 && receivedSeqs.contains(p.ackedSeq()));
+            long nowMs = System.currentTimeMillis();
+            boolean prunedPending = !pendingUploads.isEmpty() && pendingUploads.removeIf(p ->
+                    (p.ackedSeq() >= 0 && !receivedSeqs.isEmpty() && receivedSeqs.contains(p.ackedSeq()))
+                            || (p.ackedSeq() >= 0 && p.ackedAtMs() > 0 && (nowMs - p.ackedAtMs()) > PENDING_ACK_RETENTION_MS)
+                            || (p.ackedSeq() < 0 && (nowMs - p.createdAtMs()) > PENDING_UNACKED_TTL_MS));
             if (contentChanged || prunedPending) {
                 storeVersion++;
                 renderVersion++;
@@ -388,22 +408,28 @@ public final class GraffitiWorldStore {
         if (pushed == null || pushed.isEmpty()) {
             return;
         }
-        boolean added = false;
+        boolean changed = false;
         for (GraffitiProtocol.WireLayer wl : pushed) {
             GraffitiLayerData layer = fromWireLayer(wl);
-            boolean exists = false;
-            for (GraffitiLayerData existing : serverLayers) {
-                if (existing.cacheKey().equals(layer.cacheKey())) {
-                    exists = true;
+            int matchIdx = -1;
+            for (int i = 0; i < serverLayers.size(); i++) {
+                if (serverLayers.get(i).cacheKey().equals(layer.cacheKey())) {
+                    matchIdx = i;
                     break;
                 }
             }
-            if (!exists) {
+            if (matchIdx >= 0) {
+                serverLayers.set(matchIdx, layer);
+                changed = true;
+            } else {
+                if (serverLayers.size() >= MAX_SERVER_LAYERS) {
+                    serverLayers.remove(0);
+                }
                 serverLayers.add(layer);
-                added = true;
+                changed = true;
             }
         }
-        if (added) {
+        if (changed) {
             serverLayers.sort(Comparator.comparingLong(GraffitiLayerData::seq));
             storeVersion++;
             renderVersion++;

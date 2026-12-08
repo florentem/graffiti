@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"graffiti-server/internal/e2e"
 )
@@ -42,15 +44,15 @@ type Config struct {
 	TLSEnabled                   bool             `json:"tls_enabled"`
 	TLSCertFile                  string           `json:"tls_cert_file"`
 	TLSKeyFile                   string           `json:"tls_key_file"`
-	DataDir                      string           `json:"data_dir"`
-	DBPath                       string           `json:"db_path"`
-	RelayDBPath                  string           `json:"relay_db_path"`
-	NodeKeyPath                  string           `json:"node_key_path"`
-	NodeStatePath                string           `json:"node_state_path"`
-	WhitelistPath                string           `json:"whitelist_path"`
-	AdminsPath                   string           `json:"admins_path"`
-	MirrorsPath                  string           `json:"mirrors_path"`
-	ControlSocketPath            string           `json:"control_socket_path"`
+	DataDir                      string           `json:"data_dir,omitempty"`
+	DBPath                       string           `json:"db_path,omitempty"`
+	RelayDBPath                  string           `json:"relay_db_path,omitempty"`
+	NodeKeyPath                  string           `json:"node_key_path,omitempty"`
+	NodeStatePath                string           `json:"node_state_path,omitempty"`
+	WhitelistPath                string           `json:"whitelist_path,omitempty"`
+	AdminsPath                   string           `json:"admins_path,omitempty"`
+	MirrorsPath                  string           `json:"mirrors_path,omitempty"`
+	ControlSocketPath            string           `json:"control_socket_path,omitempty"`
 	LogLevel                     string           `json:"log_level"`
 	RelayURL                     string           `json:"relay_url"`
 	Registration                 NodeRegistration `json:"registration"`
@@ -63,6 +65,7 @@ type Config struct {
 	RelayPollIntervalSeconds     int              `json:"relay_poll_interval_seconds"`
 	RelayForwardRealIP           bool             `json:"relay_forward_real_ip"`
 	RelayPublicHost              string           `json:"relay_public_host,omitempty"`
+	RelayTarget                  string           `json:"relay_target,omitempty"`
 	TrustedProxies               []string         `json:"trusted_proxies"`
 	MaxPreAuthConns              int              `json:"max_pre_auth_conns"`
 	RconEnabled                  bool             `json:"rcon_enabled"`
@@ -149,7 +152,7 @@ func Default() Config {
 		MaxTexelResolution:           64,
 		MaxSubscribeRadiusChunks:     64,
 		MaxSnapshotsPerMessage:       512,
-		MaxSnapshotBytesPerSubscribe: 64 * 1024 * 1024,
+		MaxSnapshotBytesPerSubscribe: 16 * 1024 * 1024,
 		MaxFingerprintsPerMsg:        64,
 		FingerprintMatchThreshold:    10,
 		FingerprintMismatchThreshold: 100,
@@ -164,50 +167,112 @@ func Default() Config {
 	}
 }
 
+// LoadOptions configures how config.json is loaded or created.
+type LoadOptions struct {
+	ModeOverride  string
+	CreateMissing bool
+}
+
+// ResolveConfigPath determines the effective path to config.json using explicit path,
+// GRAFFITI_CONFIG_PATH, GRAFFITI_DATA_DIR, or "./data/config.json".
+func ResolveConfigPath(configPath string) string {
+	dataDir := "./data"
+	if envDataDir := strings.TrimSpace(os.Getenv("GRAFFITI_DATA_DIR")); envDataDir != "" {
+		dataDir = envDataDir
+	} else if configPath != "" {
+		dataDir = filepath.Dir(configPath)
+	}
+	if configPath != "" {
+		return configPath
+	}
+	if envPath := strings.TrimSpace(os.Getenv("GRAFFITI_CONFIG_PATH")); envPath != "" {
+		return envPath
+	}
+	return filepath.Join(dataDir, "config.json")
+}
+
+// LoadReadOnly loads config.json without creating a new file when missing.
+func LoadReadOnly(configPath string) (*Config, error) {
+	return LoadOrCreateWithOptions(configPath, LoadOptions{CreateMissing: false})
+}
+
 // LoadOrCreate загружает конфигурацию из файла или создаёт файл со значениями по умолчанию,
 // затем применяет переопределения из переменных окружения.
 func LoadOrCreate(configPath string) (*Config, error) {
+	return LoadOrCreateWithOptions(configPath, LoadOptions{CreateMissing: true})
+}
+
+// LoadOrCreateWithOptions loads config.json (optionally creating a clean starter file if missing),
+// applies environment overrides and ModeOverride, fills derived in-memory paths, and validates bounds.
+func LoadOrCreateWithOptions(configPath string, opts LoadOptions) (*Config, error) {
 	cfg := Default()
+	dataDirHint := ""
 	if envDataDir := strings.TrimSpace(os.Getenv("GRAFFITI_DATA_DIR")); envDataDir != "" {
-		cfg.DataDir = envDataDir
+		dataDirHint = envDataDir
 	} else if configPath != "" {
-		cfg.DataDir = filepath.Dir(configPath)
+		dataDirHint = filepath.Dir(configPath)
 	}
+	resolvedPath := ResolveConfigPath(configPath)
 
-	if configPath == "" {
-		if envPath := strings.TrimSpace(os.Getenv("GRAFFITI_CONFIG_PATH")); envPath != "" {
-			configPath = envPath
-		} else {
-			configPath = filepath.Join(cfg.DataDir, "config.json")
-		}
-	}
-
-	raw, err := os.ReadFile(configPath)
+	listenSetInFile := false
+	raw, err := os.ReadFile(resolvedPath)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("read %s: %w", configPath, err)
+		if !errors.Is(err, os.ErrNotExist) || !opts.CreateMissing {
+			return nil, fmt.Errorf("read %s: %w", resolvedPath, err)
 		}
-		if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(resolvedPath), 0o700); err != nil {
 			return nil, fmt.Errorf("create config directory: %w", err)
 		}
-		cfg.fillDerivedPaths()
-		if err := writeJSONAtomic(configPath, &cfg); err != nil {
-			return nil, fmt.Errorf("write default %s: %w", configPath, err)
+		// Keep derived paths unset in the starter config.json so GRAFFITI_DATA_DIR changes remain dynamic.
+		starter := Default()
+		starter.DataDir = ""
+		if envMode := strings.TrimSpace(os.Getenv("GRAFFITI_MODE")); envMode != "" {
+			starter.Mode = strings.ToLower(envMode)
 		}
+		if trimmedMode := strings.ToLower(strings.TrimSpace(opts.ModeOverride)); trimmedMode != "" {
+			starter.Mode = trimmedMode
+		}
+		if strings.EqualFold(starter.Mode, ModeRelay) {
+			starter.ListenAddr = "0.0.0.0:8080"
+		}
+		if err := writeJSONAtomic(resolvedPath, &starter); err != nil {
+			return nil, fmt.Errorf("write default %s: %w", resolvedPath, err)
+		}
+		cfg = starter
 	} else {
 		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+		var rawFields map[string]json.RawMessage
+		if uErr := json.Unmarshal(raw, &rawFields); uErr == nil {
+			if val, exists := rawFields["listen_addr"]; exists && len(bytes.TrimSpace(val)) > 0 && string(bytes.TrimSpace(val)) != `""` && string(bytes.TrimSpace(val)) != "null" {
+				listenSetInFile = true
+			}
+		}
 		cfg.ConfigVersion = 0
 		if err := json.Unmarshal(raw, &cfg); err != nil {
-			return nil, fmt.Errorf("parse %s: %w", configPath, err)
+			return nil, fmt.Errorf("parse %s: %w", resolvedPath, err)
 		}
 		if cfg.migrateIfNeeded() {
-			if err := writeJSONAtomic(configPath, &cfg); err != nil {
-				return nil, fmt.Errorf("write migrated %s: %w", configPath, err)
+			if err := writeJSONAtomic(resolvedPath, &cfg); err != nil {
+				return nil, fmt.Errorf("write migrated %s: %w", resolvedPath, err)
 			}
 		}
 	}
 
+	if cfg.DataDir == "" && dataDirHint != "" {
+		cfg.DataDir = dataDirHint
+	}
 	cfg.applyEnv()
+	if trimmedMode := strings.ToLower(strings.TrimSpace(opts.ModeOverride)); trimmedMode != "" {
+		cfg.Mode = trimmedMode
+	}
+	listenSetInEnv := strings.TrimSpace(os.Getenv("GRAFFITI_LISTEN_ADDR")) != ""
+	if !listenSetInFile && !listenSetInEnv {
+		if strings.EqualFold(strings.TrimSpace(cfg.Mode), ModeRelay) {
+			cfg.ListenAddr = "0.0.0.0:8080"
+		} else {
+			cfg.ListenAddr = "127.0.0.1:8080"
+		}
+	}
 	cfg.fillDerivedPaths()
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -333,7 +398,7 @@ func (c *Config) fillDerivedPaths() {
 		c.MirrorsPath = filepath.Join(c.DataDir, "mirrors.json")
 	}
 	if c.ControlSocketPath == "" {
-		c.ControlSocketPath = filepath.Join(c.DataDir, "graffiti-ctl.sock")
+		c.ControlSocketPath = filepath.Join(c.DataDir, "ctl", "graffiti-ctl.sock")
 	}
 	if strings.TrimSpace(c.RconListenAddr) == "" {
 		c.RconListenAddr = "127.0.0.1:25575"
@@ -392,6 +457,9 @@ func (c *Config) applyEnv() {
 	if v := strings.TrimSpace(os.Getenv("GRAFFITI_RELAY_PUBLIC_HOST")); v != "" {
 		c.RelayPublicHost = v
 	}
+	if v := strings.TrimSpace(os.Getenv("GRAFFITI_RELAY_TARGET")); v != "" {
+		c.RelayTarget = v
+	}
 	if v := strings.TrimSpace(os.Getenv("GRAFFITI_TLS_ENABLED")); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.TLSEnabled = b
@@ -448,6 +516,17 @@ func (c *Config) validate() error {
 	if c.TLSEnabled && (c.TLSCertFile == "" || c.TLSKeyFile == "") {
 		return errors.New("tls_cert_file and tls_key_file must be set when tls_enabled=true")
 	}
+	if trimmedTarget := strings.TrimSpace(c.RelayTarget); trimmedTarget != "" {
+		if err := validateHostOrURL("relay_target", trimmedTarget); err != nil {
+			return err
+		}
+	}
+	if err := validateHTTPBaseURL("mojang_session_base_url", c.MojangSessionBaseURL); err != nil {
+		return err
+	}
+	if err := validateHTTPBaseURL("mojang_api_base_url", c.MojangAPIBaseURL); err != nil {
+		return err
+	}
 	if c.Mode == ModeNode {
 		lowerRelay := strings.ToLower(c.RelayURL)
 		if !strings.HasPrefix(lowerRelay, "ws://") && !strings.HasPrefix(lowerRelay, "wss://") {
@@ -478,7 +557,7 @@ func (c *Config) validate() error {
 	if c.AuthChallengeTTLSeconds <= 0 {
 		return errors.New("auth_challenge_ttl_seconds must be > 0")
 	}
-	if c.MaxMessageBytes < 1024 || c.MaxLayersPerDrawing <= 0 || c.MaxTexelsPerDrawing <= 0 {
+	if c.MaxMessageBytes < 1024 || c.MaxMessageBytes > 16*1024*1024 || c.MaxLayersPerDrawing <= 0 || c.MaxTexelsPerDrawing <= 0 {
 		return errors.New("invalid message or drawing size limits")
 	}
 	if c.MaxDrawingsPerPlayer <= 0 || c.MaxTexelsPerPlayer <= 0 || c.MaxLayersPerFace <= 0 ||
@@ -504,6 +583,44 @@ func (c *Config) validate() error {
 	return nil
 }
 
+func validateHTTPBaseURL(name, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("%s cannot be empty", name)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid %s %q: %w", name, raw, err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if (scheme != "http" && scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return fmt.Errorf("%s must be an http:// or https:// URL with a host", name)
+	}
+	return nil
+}
+
+func validateHostOrURL(name, raw string) error {
+	if strings.IndexFunc(raw, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
+		return fmt.Errorf("%s cannot contain whitespace or control characters", name)
+	}
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || strings.TrimSpace(u.Host) == "" {
+			return fmt.Errorf("invalid %s URL %q", name, raw)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "ws", "wss", "http", "https":
+			return nil
+		default:
+			return fmt.Errorf("unsupported %s scheme %q", name, u.Scheme)
+		}
+	}
+	if strings.ContainsAny(raw, "/?#") {
+		return fmt.Errorf("%s host cannot contain path or query separators", name)
+	}
+	return nil
+}
+
 func writeJSONAtomic(path string, v any) error {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
@@ -518,6 +635,10 @@ func writeJSONAtomic(path string, v any) error {
 	tmpPath := tmp.Name()
 	defer func() { _ = os.Remove(tmpPath) }()
 	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
 		return err
 	}

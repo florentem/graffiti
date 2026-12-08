@@ -68,8 +68,20 @@ type ControlServer struct {
 
 // StartControlServer открывает Unix-сокет с правами 0600, недоступный извне контейнера.
 func StartControlServer(ctx context.Context, sockPath string, exec *Executor, log *slog.Logger) (*ControlServer, error) {
-	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
+	sockDir := filepath.Dir(sockPath)
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
 		return nil, err
+	}
+	if runtime.GOOS != "windows" {
+		if info, statErr := os.Stat(sockDir); statErr == nil && (info.Mode().Perm()&0o077) != 0 {
+			if filepath.Base(sockDir) == "ctl" {
+				if chErr := os.Chmod(sockDir, 0o700); chErr != nil && log != nil {
+					log.Warn("failed to restrict control socket directory permissions", "dir", sockDir, "err", chErr)
+				}
+			} else if log != nil {
+				log.Warn("control socket parent directory has permissive permissions", "dir", sockDir, "mode", fmt.Sprintf("%04o", info.Mode().Perm()))
+			}
+		}
 	}
 	_ = os.Remove(sockPath)
 

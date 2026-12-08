@@ -26,6 +26,7 @@ public final class TemplateStore {
     public static final int MAX_NAME_LENGTH = 32;
     /** Больше этого шаблон не грузится: защита от случайно положенной огромной картинки. */
     public static final int MAX_TEMPLATE_SIDE = 512;
+    public static final long MAX_TEMPLATE_FILE_BYTES = 8L * 1024L * 1024L;
     private static final String EXT = ".png";
 
     private final Path dir;
@@ -59,10 +60,6 @@ public final class TemplateStore {
         return out;
     }
 
-    public boolean exists(String name) {
-        return Files.exists(fileFor(name));
-    }
-
     /** Имена шаблонов, новые сверху. */
     public List<String> list() {
         if (!Files.isDirectory(dir)) {
@@ -86,8 +83,13 @@ public final class TemplateStore {
     }
 
     public GraffitiTemplate load(String name) throws IOException {
+        Path file = resolveExistingFileFor(name);
+        long size = Files.size(file);
+        if (size > MAX_TEMPLATE_FILE_BYTES) {
+            throw new IOException("Template file exceeds " + MAX_TEMPLATE_FILE_BYTES + " bytes: " + name);
+        }
         // NativeImage (stb), а не ImageIO: AWT внутри LWJGL-процесса на macOS может зависнуть.
-        try (InputStream in = Files.newInputStream(fileFor(name)); NativeImage img = NativeImage.read(in)) {
+        try (InputStream in = Files.newInputStream(file); NativeImage img = NativeImage.read(in)) {
             int w = img.getWidth();
             int h = img.getHeight();
             if (w > MAX_TEMPLATE_SIDE || h > MAX_TEMPLATE_SIDE) {
@@ -112,24 +114,45 @@ public final class TemplateStore {
         Files.createDirectories(dir);
         Path target = fileFor(template.name());
         Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
-        try (NativeImage img = new NativeImage(template.width(), template.height(), true)) {
-            for (int y = 0; y < template.height(); y++) {
-                for (int x = 0; x < template.width(); x++) {
-                    img.setPixel(x, y, template.pixel(x, y));
+        try {
+            try (NativeImage img = new NativeImage(template.width(), template.height(), true)) {
+                for (int y = 0; y < template.height(); y++) {
+                    for (int x = 0; x < template.width(); x++) {
+                        img.setPixel(x, y, template.pixel(x, y));
+                    }
                 }
+                img.writeToFile(tmp);
             }
-            img.writeToFile(tmp);
+            Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(tmp);
         }
-        Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    public boolean exists(String name) {
+        return Files.exists(resolveExistingFileFor(name));
     }
 
     public boolean delete(String name) {
         try {
-            return Files.deleteIfExists(fileFor(name));
+            return Files.deleteIfExists(resolveExistingFileFor(name));
         } catch (IOException e) {
             LOGGER.warn("Failed to delete template {}: {}", name, e.getMessage());
             return false;
         }
+    }
+
+    private Path resolveExistingFileFor(String name) {
+        if (name != null && !name.isBlank()
+                && !name.contains("/") && !name.contains("\\")
+                && !name.equals(".") && !name.equals("..")) {
+            Path normDir = dir.toAbsolutePath().normalize();
+            Path direct = normDir.resolve(name + EXT).normalize();
+            if (direct.getParent() != null && direct.getParent().equals(normDir) && Files.isRegularFile(direct)) {
+                return direct;
+            }
+        }
+        return fileFor(name);
     }
 
     private Path fileFor(String name) {

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	_ "modernc.org/sqlite"
 
@@ -20,11 +22,11 @@ type Store struct {
 
 // Open открывает базу SQLite, включает WAL и применяет миграции схемы.
 func Open(ctx context.Context, dbPath string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create database directory: %w", err)
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)", dbPath)
+	dsn := e2e.BuildSQLiteURIDSN(dbPath, "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)")
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open SQLite: %w", err)
@@ -37,6 +39,9 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping SQLite: %w", err)
+	}
+	if runtime.GOOS != "windows" && dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file::memory:") {
+		_ = os.Chmod(dbPath, 0o600)
 	}
 
 	// Явно применяем PRAGMA на случай игнорирования параметров DSN драйвером.

@@ -327,5 +327,23 @@ class GraffitiWorldStoreTest {
         // Снимок с тем же ключом, но другими пикселями не переиспользует известный объект.
         store.applySnapshotBatch(new GraffitiProtocol.SnapshotBatch(0, 1, List.of(oldLayer)));
         assertEquals(red, store.collectRenderableLayers().get(0).data().pixelsArgb()[0]);
+
+        // applyUpdatePush replaces same cacheKey when edited instead of dropping update.
+        store.applyUpdatePush(List.of(newLayer));
+        assertEquals(blue, store.collectRenderableLayers().get(0).data().pixelsArgb()[0]);
+
+        // Invalid SnapshotBatch indices are safely ignored without clobbering existing layers.
+        store.applySnapshotBatch(new GraffitiProtocol.SnapshotBatch(-1, 1, List.of()));
+        store.applySnapshotBatch(new GraffitiProtocol.SnapshotBatch(5, 2, List.of()));
+        assertEquals(1, store.collectRenderableLayers().size());
+
+        // Deleting local drawing also clears its active hiddenTarget.
+        GraffitiLayerData local = GraffitiLayerData.fromQuadVerts48(
+                "local:1", 1L, 1L, "", new BlockPos(1, 64, 1), 0, 2, qv, 2, 2, 1L, oldPx, 1L);
+        store.addLocalStandaloneDrawing(List.of(local));
+        long localId = store.getDrawingSummaries(false, true).get(0).drawingId();
+        store.setHiddenTarget(new GraffitiWorldStore.PreviewTarget(true, localId));
+        assertTrue(store.removeLocalStandaloneDrawing(localId));
+        assertNull(store.getHiddenTarget());
     }
 }

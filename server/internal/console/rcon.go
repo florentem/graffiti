@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"graffiti-server/internal/e2e"
 )
@@ -372,6 +373,13 @@ func writeRconChunked(w net.Conn, reqID int32, text string) error {
 		n := len(text)
 		if n > rconMaxBodyChunk {
 			n = rconMaxBodyChunk
+			for n > 0 && !utf8.RuneStart(text[n]) {
+				n--
+			}
+			if n == 0 {
+				_, size := utf8.DecodeRuneInString(text)
+				n = max(1, size)
+			}
 		}
 		if err := writeRconPacket(w, reqID, rconPacketRespValue, text[:n]); err != nil {
 			return err

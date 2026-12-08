@@ -160,6 +160,9 @@ func TestValidateRejectsInvalidBounds(t *testing.T) {
 		{name: "zero max layers per block", mutate: func(c *Config) { c.MaxLayersPerBlock = 0 }},
 		{name: "zero max snapshot bytes", mutate: func(c *Config) { c.MaxSnapshotBytesPerSubscribe = 0 }},
 		{name: "zero fingerprint consensus", mutate: func(c *Config) { c.FingerprintConsensusPlayers = 0 }},
+		{name: "oversized max message bytes", mutate: func(c *Config) { c.MaxMessageBytes = 32 * 1024 * 1024 }},
+		{name: "invalid mojang session url", mutate: func(c *Config) { c.MojangSessionBaseURL = "ftp://bad" }},
+		{name: "whitespace relay target", mutate: func(c *Config) { c.RelayTarget = "evil host" }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -169,5 +172,41 @@ func TestValidateRejectsInvalidBounds(t *testing.T) {
 				t.Fatalf("expected validate() error for case %q", tc.name)
 			}
 		})
+	}
+}
+
+func TestLoadReadOnlyModeRelayDefaultsAndDynamicDataDir(t *testing.T) {
+	missingPath := filepath.Join(t.TempDir(), "missing.json")
+	if _, err := LoadReadOnly(missingPath); err == nil {
+		t.Fatal("expected LoadReadOnly on missing config.json to fail without creating file")
+	}
+	if _, statErr := os.Stat(missingPath); !os.IsNotExist(statErr) {
+		t.Fatalf("LoadReadOnly must not create config.json, statErr=%v", statErr)
+	}
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	relayCfg, err := LoadOrCreateWithOptions(cfgPath, LoadOptions{
+		ModeOverride:  ModeRelay,
+		CreateMissing: true,
+	})
+	if err != nil {
+		t.Fatalf("LoadOrCreateWithOptions relay: %v", err)
+	}
+	if relayCfg.ListenAddr != "0.0.0.0:8080" || relayCfg.MaxSnapshotBytesPerSubscribe != 16*1024*1024 {
+		t.Fatalf("unexpected relay defaults: listen=%q snapshotCap=%d", relayCfg.ListenAddr, relayCfg.MaxSnapshotBytesPerSubscribe)
+	}
+
+	// Relocating GRAFFITI_DATA_DIR must recompute derived paths because starter config.json omits them.
+	newDataDir := filepath.Join(t.TempDir(), "custom-data")
+	t.Setenv("GRAFFITI_DATA_DIR", newDataDir)
+	reloaded, err := LoadReadOnly(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadReadOnly after GRAFFITI_DATA_DIR change: %v", err)
+	}
+	if reloaded.DBPath != filepath.Join(newDataDir, "graffiti.db") ||
+		reloaded.ControlSocketPath != filepath.Join(newDataDir, "ctl", "graffiti-ctl.sock") {
+		t.Fatalf("derived paths did not follow updated GRAFFITI_DATA_DIR: db=%q ctl=%q",
+			reloaded.DBPath, reloaded.ControlSocketPath)
 	}
 }

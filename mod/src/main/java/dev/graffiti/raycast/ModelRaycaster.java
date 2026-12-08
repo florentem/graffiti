@@ -274,7 +274,17 @@ public final class ModelRaycaster {
             return null;
         }
         TexelHit hit = raycastVisibleTexel(client, level, origin, dir, maxDistance);
-        if (hit == null) {
+        return sampleHitTexelArgb(client, level, hit);
+    }
+
+    /**
+     * Samples the block/BlockEntity sprite texel color at an already-resolved raycast hit without re-raycasting.
+     */
+    public static Integer sampleHitTexelArgb(
+            Minecraft client,
+            ClientLevel level,
+            TexelHit hit) {
+        if (client == null || level == null || hit == null) {
             return null;
         }
         BlockState state = level.getBlockState(hit.pos());

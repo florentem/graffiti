@@ -24,11 +24,14 @@ import (
 )
 
 const (
-	defaultMaxClients      = 1024
-	defaultMaxClientsPerIP = 16
-	defaultMaxPreAuthPerIP = 3
-	defaultPreAuthTimeout  = 12 * time.Second
-	defaultIdleReadTimeout = 180 * time.Second
+	defaultMaxClients         = 1024
+	defaultMaxClientsPerIP    = 16
+	defaultMaxPreAuthPerIP    = 3
+	defaultFirstFrameTimeout  = 8 * time.Second
+	defaultPreAuthTimeout     = 35 * time.Second
+	defaultIdleReadTimeout    = 180 * time.Second
+	defaultMaxSnapshotWorkers = 4
+	maxGlobalSendBytes        = 64 * 1024 * 1024
 )
 
 // Hub manages WebSocket connections, chunk subscriptions, and graffiti broadcasts.
@@ -65,18 +68,15 @@ type Hub struct {
 	preAuthConns           int
 	preAuthIPConns         map[string]int
 	ipConns                map[string]int
-	connectRL              map[string]*ipConnBucket
+	connectRL              *e2e.IPRateLimiter
+	snapshotSem            chan struct{}
+	totalSendBytes         atomic.Int64
 	lastUntrustedProxyWarn atomic.Int64
 }
 
-type ipConnBucket struct {
-	tokens    float64
-	lastCheck time.Time
-}
-
 const (
-	hubConnectRatePerMin = 60.0
-	hubConnectBurst      = 24.0
+	hubConnectRatePerMin = 60
+	hubConnectBurst      = 24
 )
 
 // NewHub creates the graffiti WebSocket server.
@@ -130,6 +130,13 @@ func NewHub(
 		trusted, _ = e2e.ParseTrustedProxies(e2e.DefaultTrustedProxies())
 	}
 
+	preAuthTimeout := defaultPreAuthTimeout
+	if cfg != nil && cfg.AuthChallengeTTLSeconds > 0 {
+		if ttl := time.Duration(cfg.AuthChallengeTTLSeconds+5) * time.Second; ttl > preAuthTimeout {
+			preAuthTimeout = ttl
+		}
+	}
+
 	h := &Hub{
 		cfg:             cfg,
 		log:             log,
@@ -144,14 +151,15 @@ func NewHub(
 		maxClientsPerIP: defaultMaxClientsPerIP,
 		maxPreAuthConns: maxPreAuth,
 		maxPreAuthPerIP: defaultMaxPreAuthPerIP,
-		preAuthTimeout:  defaultPreAuthTimeout,
+		preAuthTimeout:  preAuthTimeout,
 		idleReadTimeout: defaultIdleReadTimeout,
 		trustedProxies:  trusted,
 		nodeName:        initNodeName,
 		clients:         make(map[*Client]struct{}),
 		preAuthIPConns:  make(map[string]int),
 		ipConns:         make(map[string]int),
-		connectRL:       make(map[string]*ipConnBucket),
+		connectRL:       e2e.NewIPRateLimiter(hubConnectRatePerMin, hubConnectBurst),
+		snapshotSem:     make(chan struct{}, defaultMaxSnapshotWorkers),
 	}
 
 	mux := http.NewServeMux()
@@ -588,8 +596,7 @@ func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		Subprotocols:       []string{"graffiti.v1"},
-		InsecureSkipVerify: true, // Non-browser Java clients may send arbitrary or empty Origin headers.
+		Subprotocols: []string{"graffiti.v1"},
 	})
 	if err != nil {
 		h.releaseConnSlot(clientIP, nil)
@@ -613,34 +620,7 @@ func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) allowConnectRate(clientIP string) bool {
-	key := e2e.NormalizeIPLimitKey(clientIP)
-	now := time.Now()
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.connectRL) > 4096 {
-		for k, v := range h.connectRL {
-			if now.Sub(v.lastCheck) > 10*time.Minute {
-				delete(h.connectRL, k)
-			}
-		}
-	}
-	b, ok := h.connectRL[key]
-	if !ok {
-		b = &ipConnBucket{tokens: hubConnectBurst, lastCheck: now}
-		h.connectRL[key] = b
-	} else {
-		elapsed := now.Sub(b.lastCheck).Seconds()
-		b.lastCheck = now
-		b.tokens += elapsed * (hubConnectRatePerMin / 60.0)
-		if b.tokens > hubConnectBurst {
-			b.tokens = hubConnectBurst
-		}
-	}
-	if b.tokens < 1.0 {
-		return false
-	}
-	b.tokens -= 1.0
-	return true
+	return h.connectRL.Allow(clientIP)
 }
 
 func (h *Hub) reserveConnSlot(clientIP string) (int, string) {

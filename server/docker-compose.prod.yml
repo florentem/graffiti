@@ -26,8 +26,8 @@ services:
       GRAFFITI_LISTEN_ADDR: "0.0.0.0:8080"
       GRAFFITI_DATA_DIR: "/data"
       GRAFFITI_LOG_LEVEL: "${GRAFFITI_LOG_LEVEL:-info}"
-      GRAFFITI_TRUSTED_PROXIES: "${GRAFFITI_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.16.0.0/12,10.88.0.0/16,10.89.0.0/16}"
-      GRAFFITI_RELAY_PUBLIC_HOST: "${GRAFFITI_RELAY_PUBLIC_HOST:-}"
+      GRAFFITI_TRUSTED_PROXIES: "${GRAFFITI_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.28.0.0/24}"
+      GRAFFITI_RELAY_PUBLIC_HOST: "${GRAFFITI_RELAY_PUBLIC_HOST:-grfft.mooo.com:8443}"
     expose:
       - "8080"
     volumes:
@@ -71,6 +71,7 @@ services:
       GRAFFITI_LISTEN_ADDR: "127.0.0.1:8080"
       GRAFFITI_DATA_DIR: "/data"
       GRAFFITI_RELAY_URL: "ws://graffiti-relay:8080"
+      GRAFFITI_RELAY_TARGET: "${GRAFFITI_RELAY_PUBLIC_HOST:-grfft.mooo.com:8443}"
       GRAFFITI_LOG_LEVEL: "${GRAFFITI_LOG_LEVEL:-info}"
       GRAFFITI_RCON_ENABLED: "${GRAFFITI_RCON_ENABLED:-false}"
       GRAFFITI_RCON_LISTEN_ADDR: "${GRAFFITI_RCON_LISTEN_ADDR:-127.0.0.1:25575}"
@@ -112,10 +113,10 @@ services:
         condition: service_healthy
     environment:
       GRAFFITI_DOMAIN: "${GRAFFITI_DOMAIN:-grfft.mooo.com}"
-      GRAFFITI_TLS_PORT: "${GRAFFITI_TLS_PORT:-443}"
+      GRAFFITI_TLS_PORT: "${GRAFFITI_TLS_PORT:-8443}"
     ports:
       - "80:80"
-      - "${GRAFFITI_TLS_PORT:-443}:${GRAFFITI_TLS_PORT:-443}"
+      - "${GRAFFITI_TLS_PORT:-8443}:${GRAFFITI_TLS_PORT:-8443}"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro,z
       - caddy_data:/data
@@ -136,3 +137,7 @@ volumes:
 
 networks:
   graffiti_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24

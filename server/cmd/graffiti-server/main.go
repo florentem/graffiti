@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -29,9 +30,15 @@ import (
 	"graffiti-server/internal/ws"
 )
 
+// version is injected at build time via -ldflags="-X main.version=...".
+var version = "dev"
+
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "--version", "-version", "version":
+			fmt.Println(version)
+			return
 		case "ctl":
 			os.Exit(runCtl(os.Args[2:]))
 		case "healthcheck":
@@ -55,7 +62,7 @@ func runCtl(args []string) int {
 
 	sock := *socketPath
 	if sock == "" {
-		cfg, err := config.LoadOrCreate(*configPath)
+		cfg, err := config.LoadReadOnly(*configPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Failed to load config: %v\n", err)
 			return 1
@@ -123,7 +130,7 @@ func runHealthcheck(args []string) int {
 		return 2
 	}
 
-	cfg, err := config.LoadOrCreate(*configPath)
+	cfg, err := config.LoadReadOnly(*configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "healthcheck config error: %v\n", err)
 		return 1
@@ -166,28 +173,43 @@ func runServer(args []string) int {
 		return 2
 	}
 
-	cfg, err := config.LoadOrCreate(*configPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to initialize configuration: %v\n", err)
-		return 1
-	}
-	if trimmed := strings.ToLower(strings.TrimSpace(*modeFlag)); trimmed != "" {
-		switch trimmed {
+	trimmedMode := strings.ToLower(strings.TrimSpace(*modeFlag))
+	if trimmedMode != "" {
+		switch trimmedMode {
 		case config.ModeNode, config.ModeRelay, config.ModeStandalone:
-			cfg.Mode = trimmed
 		default:
-			fmt.Fprintf(os.Stderr, "Invalid --mode %q (expected node, relay, or standalone)\n", trimmed)
+			fmt.Fprintf(os.Stderr, "Invalid --mode %q (expected node, relay, or standalone)\n", trimmedMode)
 			return 2
 		}
 	}
 
+	cfg, err := config.LoadOrCreateWithOptions(*configPath, config.LoadOptions{
+		ModeOverride:  trimmedMode,
+		CreateMissing: true,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to initialize configuration: %v\n", err)
+		return 1
+	}
+
 	log := logging.NewLogger(cfg.LogLevel)
 	log.Info("starting graffiti-server",
+		"version", version,
 		"mode", cfg.Mode,
 		"listen", cfg.ListenAddr,
 		"data_dir", cfg.DataDir,
 		"log_level", cfg.LogLevel,
 	)
+
+	if cfg.RconEnabled && cfg.RconPassword != "" && runtime.GOOS != "windows" {
+		resolvedCfgPath := config.ResolveConfigPath(*configPath)
+		if info, statErr := os.Stat(resolvedCfgPath); statErr == nil && (info.Mode().Perm()&0o077) != 0 {
+			log.Warn("config file containing rcon_password has permissive POSIX permissions; consider chmod 600",
+				"path", resolvedCfgPath,
+				"mode", fmt.Sprintf("%04o", info.Mode().Perm()),
+			)
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
@@ -299,6 +321,7 @@ func runNodeOrStandaloneMode(
 	exec := console.NewExecutor(whitelist, admins, mirrorsStore, store, mojangClient, hub, stop)
 	exec.SetDataDir(cfg.DataDir)
 
+	var bgWG sync.WaitGroup
 	if cfg.DeletedRetentionDays > 0 {
 		retentionMs := int64(cfg.DeletedRetentionDays) * 24 * 3600 * 1000
 		if n, pErr := store.PurgeExpiredDeletedDrawings(ctx, retentionMs); pErr != nil {
@@ -306,7 +329,9 @@ func runNodeOrStandaloneMode(
 		} else if n > 0 {
 			log.Info("purged expired deleted drawings on startup", "count", n)
 		}
+		bgWG.Add(1)
 		go func() {
+			defer bgWG.Done()
 			ticker := time.NewTicker(10 * time.Minute)
 			defer ticker.Stop()
 			for {
@@ -351,7 +376,11 @@ func runNodeOrStandaloneMode(
 				log.Info("startup --resubmit result", "message", msg)
 			}
 		}
-		go nc.Run(ctx)
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			nc.Run(ctx)
+		}()
 	}
 
 	return serveConsoleAndWait(ctx, cfg, exec, log, func() {
@@ -360,6 +389,16 @@ func runNodeOrStandaloneMode(
 			log.Warn("error shutting down WebSocket server", "err", err)
 		}
 		cancel()
+		bgWaitDone := make(chan struct{})
+		go func() {
+			bgWG.Wait()
+			close(bgWaitDone)
+		}()
+		select {
+		case <-bgWaitDone:
+		case <-time.After(10 * time.Second):
+			log.Warn("timed out waiting for background node/purge goroutines during shutdown")
+		}
 		if !hubStarted {
 			log.Debug("hub HTTP listener was inactive during shutdown; active relay streams drained")
 		}

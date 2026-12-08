@@ -141,4 +141,34 @@ func TestAdminCodecRejectsMalformedPayloads(t *testing.T) {
 	if _, err := DecodeMirror(over.Bytes()); err == nil {
 		t.Fatal("expected error when mirror address count exceeds limit")
 	}
+
+	// EncodeMirrorAck truncates lists > maxMirrorInputCnt (64) so server acks always decode cleanly.
+	many := make([]string, 70)
+	for i := range many {
+		many[i] = "mirror.example:25565"
+	}
+	cappedFrame := EncodeMirrorAck(101, MirrorAckMsg{
+		Action:       AdminActionList,
+		TargetServer: "srv",
+		Addresses:    many,
+		Servers:      []MirrorServerWire{{Name: "srv", Addresses: many}},
+	})
+	cf, err := DecodeFrame(cappedFrame)
+	if err != nil {
+		t.Fatalf("DecodeFrame capped ack: %v", err)
+	}
+	cappedAck, err := DecodeMirrorAck(cf.Payload)
+	if err != nil {
+		t.Fatalf("DecodeMirrorAck capped ack: %v", err)
+	}
+	if len(cappedAck.Addresses) != 64 || len(cappedAck.Servers[0].Addresses) != 64 {
+		t.Fatalf("expected capped mirror lists length 64, got %d / %d", len(cappedAck.Addresses), len(cappedAck.Servers[0].Addresses))
+	}
+
+	// DecodeWorldContext rejects invalid / control-char dimension IDs.
+	badWC := EncodeFrame(MsgWorldContext, 5, append([]byte{0, 1, 'a', 0, 5, 'a', ':', 'b', '\n', 'c'}, make([]byte, 20)...))
+	bwf, _ := DecodeFrame(badWC)
+	if _, err := DecodeWorldContext(bwf.Payload, 64); err == nil {
+		t.Fatal("expected error for control character in dimension_id")
+	}
 }

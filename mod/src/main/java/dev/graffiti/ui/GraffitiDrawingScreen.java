@@ -19,6 +19,7 @@ import dev.graffiti.selection.ScreenSelection;
 import dev.graffiti.selection.SelectionController;
 import dev.graffiti.template.GraffitiTemplate;
 import dev.graffiti.template.TemplateStore;
+import dev.graffiti.world.WorldContextManager;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
@@ -93,6 +94,7 @@ public final class GraffitiDrawingScreen extends Screen {
 
     // Кэш и состояние вкладки «Слои».
     private long lastZoneRefreshVersion = -1L;
+    private long lastZoneRefreshAtMs = 0L;
     private boolean lastZoneOnlineSync = false;
     private boolean lastZoneOnlineSynced = false;
     private boolean lastZoneIsAdmin = false;
@@ -183,6 +185,20 @@ public final class GraffitiDrawingScreen extends Screen {
     private Rect panelsToggleRect = new Rect(0, 0, 0, 0);
     private boolean systemCursorHidden = false;
 
+    private boolean layoutInitialized = false;
+    private int lastLayoutWidth = -1;
+    private int lastLayoutHeight = -1;
+    private boolean lastLayoutPanelsVisible = false;
+    private boolean lastLayoutCanLayers = false;
+    private int lastLayoutZoneCount = -1;
+    private boolean lastLayoutPanelMove = false;
+    private boolean lastLayoutHasCustomPos = false;
+    private int lastLayoutCustomX = 0;
+    private int lastLayoutCustomY = 0;
+    private long lastLayoutCustomXRatioBits = 0L;
+    private long lastLayoutCustomYRatioBits = 0L;
+    private FrozenCameraSnapshot.NormalizedWindow lastLayoutViewWindow = null;
+
     public GraffitiDrawingScreen(
             GraffitiConfig config,
             SelectionController controller,
@@ -260,12 +276,22 @@ public final class GraffitiDrawingScreen extends Screen {
     }
 
     public List<GraffitiLayerData> consumeUnsavedLayersForDisconnect() {
+        WorldContextManager.PendingExitSave save = consumeUnsavedSaveForDisconnect();
+        return save == null ? List.of() : save.layers();
+    }
+
+    public WorldContextManager.PendingExitSave consumeUnsavedSaveForDisconnect() {
         if (submittedOrSaved || !surfaceCanvas.hasPaintedPixels()) {
-            return List.of();
+            return null;
+        }
+        if (editingTarget != null && (!surfaceCanvas.canUndo() || editingTarget.local())) {
+            return null;
         }
         submittedOrSaved = true;
-        // При правке сохраняем полную копию (с нетронутыми слоями вне холста), чтобы работа не пропала.
-        return editingTarget != null ? surfaceCanvas.exportForEdit() : surfaceCanvas.exportPaintedLayers();
+        if (editingTarget != null) {
+            return new WorldContextManager.PendingExitSave(editingTarget.drawingId(), surfaceCanvas.exportForEdit());
+        }
+        return new WorldContextManager.PendingExitSave(0L, surfaceCanvas.exportPaintedLayers());
     }
 
     @Override
@@ -721,6 +747,14 @@ public final class GraffitiDrawingScreen extends Screen {
                 && lastZoneIsAdmin == isAdmin) {
             return;
         }
+        long nowMs = System.currentTimeMillis();
+        boolean immediateZoneRefresh = activeTab == PanelTab.LAYERS
+                || selectedPreviewTarget != null
+                || lastZoneRefreshVersion < 0L;
+        if (!immediateZoneRefresh && (nowMs - lastZoneRefreshAtMs) < 200L) {
+            return;
+        }
+        lastZoneRefreshAtMs = nowMs;
         boolean adminJustRevoked = lastZoneIsAdmin && !isAdmin;
         lastZoneRefreshVersion = version;
         lastZoneOnlineSync = onlineSync;
@@ -936,21 +970,17 @@ public final class GraffitiDrawingScreen extends Screen {
         // Оба источника без мирового освещения: цвет слоя из палитры, текстура — из спрайта.
         ModelRaycaster.TexelHit hit = ModelRaycaster.raycastVisibleTexel(
                 minecraft, minecraft.level, selection.cameraSnapshot().position(), dir, config.getMaxRaycastDistance());
-        if (hit != null) {
-            long blockHash = SurfaceProjectionCanvas.computeBlockStateHash(minecraft.level.getBlockState(hit.pos()));
-            Integer painted = worldStore.sampleTopVisibleColor(hit.pos(), hit.surfaceId(), hit.quadU(), hit.quadV(), blockHash);
-            if (painted != null) {
-                applyPickedColor(painted);
-                return;
-            }
+        if (hit == null) {
+            return;
+        }
+        long blockHash = SurfaceProjectionCanvas.computeBlockStateHash(minecraft.level.getBlockState(hit.pos()));
+        Integer painted = worldStore.sampleTopVisibleColor(hit.pos(), hit.surfaceId(), hit.quadU(), hit.quadV(), blockHash);
+        if (painted != null) {
+            applyPickedColor(painted);
+            return;
         }
 
-        Integer worldRgb = ModelRaycaster.sampleVisibleTexelArgb(
-                minecraft,
-                minecraft.level,
-                selection.cameraSnapshot().position(),
-                dir,
-                config.getMaxRaycastDistance());
+        Integer worldRgb = ModelRaycaster.sampleHitTexelArgb(minecraft, minecraft.level, hit);
         if (worldRgb != null) {
             applyPickedColor(worldRgb);
             return;
@@ -1895,6 +1925,27 @@ public final class GraffitiDrawingScreen extends Screen {
     }
 
     private void recomputeLayout() {
+        boolean canLayers = controller.canManageLayers();
+        boolean panelMoving = dragTarget == UiDragTarget.PANEL_MOVE;
+        int zoneCount = zoneDrawingsDesc.size();
+        long xRatioBits = Double.doubleToLongBits(customPanelXRatio);
+        long yRatioBits = Double.doubleToLongBits(customPanelYRatio);
+        if (layoutInitialized
+                && lastLayoutWidth == width
+                && lastLayoutHeight == height
+                && lastLayoutPanelsVisible == panelsVisible
+                && lastLayoutCanLayers == canLayers
+                && lastLayoutZoneCount == zoneCount
+                && lastLayoutPanelMove == panelMoving
+                && lastLayoutHasCustomPos == hasCustomPanelPos
+                && lastLayoutCustomX == customPanelX
+                && lastLayoutCustomY == customPanelY
+                && lastLayoutCustomXRatioBits == xRatioBits
+                && lastLayoutCustomYRatioBits == yRatioBits
+                && Objects.equals(lastLayoutViewWindow, viewWindow)) {
+            return;
+        }
+
         // Рабочая рамка на экране с учётом зума/панорамы (может выходить за край экрана).
         FrozenCameraSnapshot.NormalizedWindow zb = selection.window().boundsOnScreen(viewWindow);
         zoomX1 = (int) Math.round(zb.left() * width);
@@ -2049,6 +2100,20 @@ public final class GraffitiDrawingScreen extends Screen {
         int actW = (innerW - 4) / 2;
         reframeBtnRect = new Rect(innerX, bottomAreaTop + 18, actW, 15);
         cancelBtnRect = new Rect(innerX + actW + 4, bottomAreaTop + 18, innerW - actW - 4, 15);
+
+        layoutInitialized = true;
+        lastLayoutWidth = width;
+        lastLayoutHeight = height;
+        lastLayoutPanelsVisible = panelsVisible;
+        lastLayoutCanLayers = canLayers;
+        lastLayoutZoneCount = zoneCount;
+        lastLayoutPanelMove = panelMoving;
+        lastLayoutHasCustomPos = hasCustomPanelPos;
+        lastLayoutCustomX = customPanelX;
+        lastLayoutCustomY = customPanelY;
+        lastLayoutCustomXRatioBits = Double.doubleToLongBits(customPanelXRatio);
+        lastLayoutCustomYRatioBits = Double.doubleToLongBits(customPanelYRatio);
+        lastLayoutViewWindow = viewWindow;
     }
 
     private String ellipsize(String text, int maxWidth) {
@@ -2178,16 +2243,17 @@ public final class GraffitiDrawingScreen extends Screen {
     }
 
     private void updateSystemCursorVisibility(boolean hide) {
-        if (hide == systemCursorHidden) {
+        boolean shouldHide = hide && (minecraft == null || minecraft.isWindowActive());
+        if (shouldHide == systemCursorHidden) {
             return;
         }
         try {
-            if (hide) {
+            if (shouldHide) {
                 SDLMouse.SDL_HideCursor();
             } else {
                 SDLMouse.SDL_ShowCursor();
             }
-            systemCursorHidden = hide;
+            systemCursorHidden = shouldHide;
         } catch (Throwable ignored) {
         }
     }

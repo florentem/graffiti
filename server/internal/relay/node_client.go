@@ -224,6 +224,12 @@ func NewNodeClient(
 }
 
 func (nc *NodeClient) relayTargetHost() string {
+	if nc.cfg == nil {
+		return ""
+	}
+	if target := NormalizeRelayTarget(nc.cfg.RelayTarget); target != "" {
+		return target
+	}
 	return RelayTargetFromURL(nc.cfg.RelayURL)
 }
 
@@ -855,10 +861,24 @@ func (nc *NodeClient) tunnelReadLoop(ctx context.Context, conn *websocket.Conn) 
 				nc.log.Info("updated approved node metadata from relay", "name", nodeName, "max_clients", maxClients)
 			}
 		case TunnelKindOpen:
+			if frame.StreamID == 0 {
+				nc.enqueueCtrl(EncodeCloseStream(frame.StreamID, uint16(websocket.StatusProtocolError), "invalid stream id 0"))
+				continue
+			}
 			clientAddr, err := DecodeOpenStream(frame.Payload)
 			if err != nil {
 				nc.enqueueCtrl(EncodeCloseStream(frame.StreamID, uint16(websocket.StatusProtocolError), "malformed open"))
 				continue
+			}
+			maxStreams := 64
+			if nc.cfg != nil && nc.cfg.RelayDefaultMaxClients > 0 {
+				maxStreams = nc.cfg.RelayDefaultMaxClients + 16
+			}
+			if meta := nc.SnapshotMeta(); meta.MaxClients > 0 {
+				maxStreams = meta.MaxClients + 16
+			}
+			if maxStreams < 64 {
+				maxStreams = 64
 			}
 			vs := &VirtualStream{
 				StreamID:     frame.StreamID,
@@ -871,6 +891,16 @@ func (nc *NodeClient) tunnelReadLoop(ctx context.Context, conn *websocket.Conn) 
 				creditWakeCh: make(chan struct{}, 1),
 			}
 			nc.mu.Lock()
+			if _, exists := nc.streams[frame.StreamID]; exists {
+				nc.mu.Unlock()
+				nc.log.Warn("ignoring duplicate open for active stream", "stream_id", frame.StreamID)
+				continue
+			}
+			if len(nc.streams) >= maxStreams {
+				nc.mu.Unlock()
+				nc.enqueueCtrl(EncodeCloseStream(frame.StreamID, uint16(websocket.StatusTryAgainLater), "node virtual stream limit reached"))
+				continue
+			}
 			nc.streams[frame.StreamID] = vs
 			nc.mu.Unlock()
 			if nc.onStream != nil {
